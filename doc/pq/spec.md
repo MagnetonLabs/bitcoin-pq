@@ -50,7 +50,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are four differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are five differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -68,6 +68,12 @@ There are four differences from Bitcoin Core v32.1 that do not depend on the dep
    have it: `getopenrpcinfo true` and `help dump_all_command_conversions`.
 4. The option `-p2mrspend` exists (Part 3). It is a debug option: `-help` does not list it and
    `-help-debug` does. v32.1 refuses to start with it.
+5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
+   * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
+     with a sum of output amounts above that, with "Transaction output amount must be valid"
+     (bitcoin/bitcoin#36342). v32.1 answers "Transaction amounts must not be negative" for a
+     negative amount, and for some amounts and sums above the limit it stops the node with a
+     failed assertion.
 
 ## Part 1: P2MR
 
