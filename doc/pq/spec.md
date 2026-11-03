@@ -74,6 +74,9 @@ There are five differences from Bitcoin Core v32.1 that do not depend on the dep
      (bitcoin/bitcoin#36342). v32.1 answers "Transaction amounts must not be negative" for a
      negative amount, and for some amounts and sums above the limit it stops the node with a
      failed assertion.
+   * `sendall` refuses a list of inputs that names one output twice, with "Invalid parameter,
+     duplicated input" (bitcoin/bitcoin#36344). v32.1 answers with the txid of a transaction
+     that no block can hold and counts the coin as spent until `abandontransaction`.
 
 ## Part 1: P2MR
 
