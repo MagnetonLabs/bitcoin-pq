@@ -1,5 +1,16 @@
 # Security Policy
 
+## bitcoin-pq (this fork)
+
+Report vulnerabilities in the post-quantum code of this fork (P2MR outputs,
+SLH-DSA signature checking and anything else not present in Bitcoin Core) using
+GitHub private vulnerability reporting: open the "Security" tab of this
+repository and choose "Report a vulnerability". Do not open a public issue.
+
+Do not send reports about this fork's post-quantum code to the Bitcoin Core
+security contacts below. If an issue also affects unmodified Bitcoin Core,
+report it upstream as described in the remainder of this file.
+
 ## Supported Versions
 
 See our website for versions of Bitcoin Core that are currently supported with

@@ -1,3 +1,19 @@
+bitcoin-pq: Bitcoin Core with post-quantum signatures (experimental)
+=====================================================================
+
+This repository is a fork of Bitcoin Core (base: v32.1) that adds
+post-quantum signature support as a soft-fork-style extension. It keeps the
+existing chain, transaction history and supply rules unchanged.
+
+- The post-quantum rules are **experimental** and are **not active on mainnet,
+  testnet or signet**. They are only active on regtest.
+- This is not a Bitcoin Core release and is not published by the Bitcoin Core
+  project. Do not use it to secure real funds.
+- Report security issues in the post-quantum code as described in
+  [SECURITY.md](SECURITY.md).
+
+The upstream README follows.
+
 Bitcoin Core integration/staging tree
 =====================================
 
