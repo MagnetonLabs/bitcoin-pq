@@ -1,0 +1,94 @@
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or https://opensource.org/license/mit.
+
+# Slim CI for the bitcoin-pq fork. It reuses the upstream CI scripts and
+# composite actions. The full upstream workflow (ci.yml) is kept unmodified to
+# avoid merge conflicts and is disabled in this repository's settings.
+name: PQ CI
+on:
+  pull_request:
+  push:
+    branches:
+      - 'feature/pq-*'
+  workflow_dispatch:
+
+concurrency:
+  group: pq-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI_FAILFAST_TEST_LEAVE_DANGLING: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: 'lint'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CONTAINER_NAME: "bitcoin-linter"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Configure Docker
+        uses: ./.github/actions/configure-docker
+        with:
+          provider: 'gha'
+
+      - name: CI script
+        run: |
+          git worktree add ../lint-worktree HEAD
+          ../lint-worktree/ci/lint.py
+
+  sanitizers:
+    name: 'ASan + LSan + UBSan + integer, unit and functional tests'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      DANGER_CI_ON_HOST_FOLDERS: 1
+      FILE_ENV: './ci/test/00_setup_env_native_asan.sh'
+    steps: &CI_STEPS
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Configure environment
+        uses: ./.github/actions/configure-environment
+
+      - name: Restore caches
+        id: restore-cache
+        uses: ./.github/actions/cache/restore
+        with:
+          provider: 'gha'
+
+      - name: Configure Docker
+        uses: ./.github/actions/configure-docker
+        with:
+          provider: 'gha'
+
+      - name: Clear unnecessary files
+        uses: ./.github/actions/clear-files
+
+      - name: CI script
+        run: ./ci/test_run_all.sh
+
+      - name: Save caches
+        uses: ./.github/actions/cache/save
+        with:
+          provider: 'gha'
+
+  fuzz:
+    name: 'fuzzer,address,undefined,integer'
+    # The corpus run is long, so it is started by hand.
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      DANGER_CI_ON_HOST_FOLDERS: 1
+      FILE_ENV: './ci/test/00_setup_env_native_fuzz.sh'
+    steps: *CI_STEPS
