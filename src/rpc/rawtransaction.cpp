@@ -11,7 +11,9 @@
 #include <coins.h>
 #include <common/types.h>
 #include <consensus/amount.h>
+#include <consensus/params.h>
 #include <core_io.h>
+#include <deploymentstatus.h>
 #include <crypto/common.h>
 #include <crypto/hex_base.h>
 #include <hash.h>
@@ -814,8 +816,11 @@ static RPCMethod signrawtransactionwithkey()
     // Parse the prevtxs array
     ParsePrevouts(request.params[2], &keystore, coins);
 
+    const ChainstateManager& chainman{EnsureChainman(node)};
+    const bool p2mr_active{WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ))};
+
     UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result);
+    SignTransaction(mtx, &keystore, coins, request.params[3], result, p2mr_active);
     return result;
 },
     };

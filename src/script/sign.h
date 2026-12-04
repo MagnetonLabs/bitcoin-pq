@@ -33,6 +33,9 @@ struct SignatureData;
 
 struct SignOptions {
     int sighash_type{SIGHASH_DEFAULT};
+    //! Whether the P2MR rules apply to the next block. If so, SignTransaction() checks inputs that
+    //! spend a P2MR output against those rules and leaves them as they are: it cannot sign for them.
+    bool p2mr_active{false};
 };
 
 /** Interface for signature creators. */

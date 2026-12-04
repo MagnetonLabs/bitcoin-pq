@@ -62,6 +62,7 @@ ERR_MISMATCH = "Witness program hash mismatch"
 ERR_WITNESS_SIZE = "P2MR witness must contain a script and a control block"
 ERR_WITNESS_EMPTY = "Witness program was passed an empty witness"
 ERR_UNKNOWN_LEAF = "Taproot version reserved for soft-fork upgrades"
+ERR_UNDEFINED_WITNESS_VERSION = "Witness version reserved for soft-fork upgrades"
 
 
 class P2MRTest(BitcoinTestFramework):
@@ -340,8 +341,47 @@ class P2MRTest(BitcoinTestFramework):
         self.check_mempool_rejected(node, tx, "bad-txns-nonstandard-inputs")
         self.check_block_accepted(node, tx)
 
+    def test_signrawtransaction(self, tree, keys):
+        self.log.info("signrawtransactionwithkey keeps the witness of a P2MR input while the rules are active")
+        leaf = tree.leaves["a"]
+        txs = []
+        for node, wallet in zip(self.nodes[:2], self.wallets[:2]):
+            utxo = self.fund(wallet, node, tree.scriptPubKey)
+            self.generate(wallet, 1, sync_fun=self.no_op)
+            tx = self.spend(wallet, utxo)
+            self.set_witness(tx, [self.sign(tx, utxo, leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)])
+            txs.append((tx, utxo))
+
+        node = self.nodes[0]
+        tx, utxo = txs[0]
+        res = node.signrawtransactionwithkey(tx.serialize().hex(), [])
+        assert_equal(res["complete"], True)
+        assert "errors" not in res
+        assert_equal(res["hex"], tx.serialize().hex())
+
+        self.log.info("- an invalid witness is reported with its script error and is not removed")
+        sig = tx.wit.vtxinwit[0].scriptWitness.stack[0]
+        self.set_witness(tx, [sig[:-1] + bytes([sig[-1] ^ 1]), leaf.script, p2mr_control_block(leaf)])
+        res = node.signrawtransactionwithkey(tx.serialize().hex(), [])
+        assert_equal(res["complete"], False)
+        assert_equal(res["errors"][0]["error"], ERR_SIG)
+        assert_equal(res["hex"], tx.serialize().hex())
+        tx.wit.vtxinwit = []
+        res = node.signrawtransactionwithkey(tx.serialize().hex(), [])
+        assert_equal(res["complete"], False)
+        assert_equal(res["errors"][0]["error"], ERR_WITNESS_EMPTY)
+
+        self.log.info("- with the deployment off, the input is treated as any undefined witness program")
+        node = self.nodes[1]
+        tx, utxo = txs[1]
+        res = node.signrawtransactionwithkey(tx.serialize().hex(), [])
+        assert_equal(res["complete"], False)
+        assert_equal(res["errors"][0]["error"], ERR_UNDEFINED_WITNESS_VERSION)
+        assert_equal(res["errors"][0]["witness"], [])
+        assert_equal(node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
+
     def run_test(self):
-        wallets = [MiniWallet(node) for node in self.nodes]
+        wallets = self.wallets = [MiniWallet(node) for node in self.nodes]
 
         keys = {"a": (1).to_bytes(32, "big"), "b": (2).to_bytes(32, "big")}
         pubkeys = {name: compute_xonly_pubkey(key)[0] for name, key in keys.items()}
@@ -363,6 +403,7 @@ class P2MRTest(BitcoinTestFramework):
         self.test_nonstandard_spends(self.nodes[0], wallets[0], tree, keys)
         self.test_depth_zero(self.nodes[0], wallets[0], keys)
         self.test_pq_off(self.nodes[1], wallets[1], tree, keys)
+        self.test_signrawtransaction(tree, keys)
 
 
 if __name__ == '__main__':

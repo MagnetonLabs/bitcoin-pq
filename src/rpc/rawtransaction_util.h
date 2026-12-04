@@ -32,8 +32,9 @@ class SigningProvider;
  * @param  coins         Map of unspent outputs
  * @param  hashType      The signature hash type
  * @param result         JSON object where signed transaction results accumulate
+ * @param  p2mr_active   Whether the P2MR rules apply to the next block (see SignOptions)
  */
-void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, const std::map<COutPoint, Coin>& coins, const UniValue& hashType, UniValue& result);
+void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, const std::map<COutPoint, Coin>& coins, const UniValue& hashType, UniValue& result, bool p2mr_active = false);
 void SignTransactionResultToJSON(CMutableTransaction& mtx, bool complete, const std::map<COutPoint, Coin>& coins, const std::map<int, bilingual_str>& input_errors, UniValue& result);
 
 /**

@@ -1058,6 +1058,23 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         const CScript& prevPubKey = coin->second.out.scriptPubKey;
         const CAmount& amount = coin->second.out.nValue;
 
+        if (options.p2mr_active) {
+            std::vector<std::vector<unsigned char>> solutions;
+            if (Solver(prevPubKey, solutions) == TxoutType::WITNESS_V2_P2MR) {
+                // Nothing here can sign for a P2MR output, and the code below would replace the witness
+                // with an empty one. Only report whether the input is valid as it is.
+                ScriptError serror{SCRIPT_ERR_OK};
+                if (amount == MAX_MONEY && !txin.scriptWitness.IsNull()) {
+                    input_errors[i] = _("Missing amount");
+                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+                    input_errors.erase(i);
+                } else {
+                    input_errors[i] = Untranslated(ScriptErrorString(serror));
+                }
+                continue;
+            }
+        }
+
         SignatureData sigdata = DataFromTransaction(mtx, i, coin->second.out);
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mtx.vout.size())) {
