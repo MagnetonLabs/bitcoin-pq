@@ -12,9 +12,11 @@ on:
       - 'feature/pq-*'
   workflow_dispatch:
 
+# A run in progress is left to finish, and the newest push waits for it. The sanitizer job
+# takes more than an hour, so cancelling on every push meant it never completed.
 concurrency:
   group: pq-ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CI_FAILFAST_TEST_LEAVE_DANGLING: 1
