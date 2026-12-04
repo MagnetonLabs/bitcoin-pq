@@ -738,6 +738,21 @@ RPCMethod gethdkeys()
     };
 }
 
+/** The extended keys of the active descriptors from which an HD key is chosen when the caller
+ *  names none. The extended key in a P2MR descriptor of this wallet is a child of the HD key, not
+ *  another HD key: a key that only P2MR descriptors have is left out. */
+static HDPubKeyMap ActiveHDPubKeys(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    HDPubKeyMap active_xpubs{wallet.GetHDPubKeys(HDKeyFilter::Active)};
+    std::erase_if(active_xpubs, [](const auto& entry) {
+        return std::ranges::all_of(entry.second, [](const DescriptorScriptPubKeyMan* spkm) {
+            LOCK(spkm->cs_desc_man);
+            return spkm->GetWalletDescriptor().descriptor->GetOutputType() == OutputType::P2MR;
+        });
+    });
+    return active_xpubs;
+}
+
 static RPCMethod createwalletdescriptor()
 {
     return RPCMethod{"createwalletdescriptor",
@@ -790,15 +805,7 @@ static RPCMethod createwalletdescriptor()
 
             CExtPubKey xpub;
             if (hdkey.isNull()) {
-                HDPubKeyMap active_xpubs = pwallet->GetHDPubKeys(HDKeyFilter::Active);
-                // The extended key in a P2MR descriptor of this wallet is a child of the HD key,
-                // not another HD key
-                std::erase_if(active_xpubs, [](const auto& entry) {
-                    return std::ranges::all_of(entry.second, [](const DescriptorScriptPubKeyMan* spkm) {
-                        LOCK(spkm->cs_desc_man);
-                        return spkm->GetWalletDescriptor().descriptor->GetOutputType() == OutputType::P2MR;
-                    });
-                });
+                const HDPubKeyMap active_xpubs{ActiveHDPubKeys(*pwallet)};
                 if (active_xpubs.size() != 1) {
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'");
                 }
@@ -1044,7 +1051,7 @@ RPCMethod derivehdkey()
                 } else if (wallet_xpubs.size() == 1) {
                     xpub = wallet_xpubs.begin()->first;
                 } else {
-                    HDPubKeyMap active_xpubs = wallet->GetHDPubKeys(HDKeyFilter::Active);
+                    const HDPubKeyMap active_xpubs{ActiveHDPubKeys(*wallet)};
                     if (active_xpubs.empty()) {
                         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "No active or unused(KEY) descriptor found");
                     }

@@ -147,6 +147,8 @@ class WalletP2MRTest(BitcoinTestFramework):
         # The address types that a new address has without being asked for one stay as they are.
         assert wallet.getnewaddress().startswith("bcrt1q")
         assert wallet.getrawchangeaddress().startswith("bcrt1q")
+        # What the wallet derives from its master key when it is not told from which key.
+        self.derived_before = wallet.derivehdkey("m/7h")
 
     def test_addresses(self):
         self.log.info("createwalletdescriptor \"p2mr\" adds a receiving and a change descriptor")
@@ -155,6 +157,9 @@ class WalletP2MRTest(BitcoinTestFramework):
         res = wallet.createwalletdescriptor("p2mr")
         assert_equal(res, {"descs": [self.keys.descriptor(False), self.keys.descriptor(True)]})
         assert_raises_rpc_error(RPC_WALLET_ERROR, "Descriptor already exists", wallet.createwalletdescriptor, "p2mr")
+        # The extended key in the new descriptors is a key of the wallet's one master key, not a
+        # second master key: what is derived without naming a key is what it was.
+        assert_equal(wallet.derivehdkey("m/7h"), self.derived_before)
 
         listed = {d["desc"]: d for d in mr_descriptors(wallet)}
         assert_equal(sorted(listed), sorted(res["descs"]))
