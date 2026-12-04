@@ -572,6 +572,13 @@ class P2MRTest(BitcoinTestFramework):
         def pq():
             return node.getdeploymentinfo()["deployments"]["pq"]
 
+        self.log.info("- while the deployment is started, blocks signal with bit 3")
+        assert_equal((pq()["bip9"]["status_next"], pq()["bip9"]["bit"]), ("started", 3))
+        template = node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(template["vbavailable"]["pq"], 3)
+        assert_equal(template["version"] & (1 << 3), 1 << 3)
+        assert "pq" not in template["rules"]
+
         leaf = tree.leaves["a"]
         utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(5)]
         self.generate(wallet, PQ_ACTIVATION_HEIGHT - 2 - node.getblockcount(), sync_fun=self.no_op)

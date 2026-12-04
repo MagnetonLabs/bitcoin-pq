@@ -190,6 +190,7 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
         CTxOut{11*CENT, CScript() << OP_CHECKLOCKTIMEVERIFY << OP_DROP << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG},
         CTxOut{11*CENT, CScript() << OP_CHECKSEQUENCEVERIFY << OP_DROP << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG},
         CTxOut{11*CENT, p2tr_scriptPubKey},
+        CTxOut{11*CENT, CScript() << OP_2 << std::vector<unsigned char>(32, 0x42)}, // P2MR
     };
 
     // Sign, with a non-DER signature
@@ -343,6 +344,34 @@ BOOST_FIXTURE_TEST_CASE(checkinputs_test, Dersig100Setup)
 
         // A valid Taproot key-path spend is valid under all flags
         ValidateCheckInputsForAllFlags(CTransaction(tr_tx), 0, true, m_node.chainman->ActiveChainstate().CoinsTip(), m_node.chainman->m_validation_cache);
+    }
+
+    // Test a spend of a P2MR output (witness v2) with a witness of one element. It is valid for a witness
+    // program of an undefined version and invalid once SCRIPT_VERIFY_P2MR defines the program, so a
+    // result that was stored for one set of flags must never be used for another.
+    {
+        CMutableTransaction p2mr_tx;
+        p2mr_tx.vin = {CTxIn{spend_tx.GetHash(), 5}};
+        p2mr_tx.vout = {CTxOut{11*CENT, p2pk_scriptPubKey}};
+        p2mr_tx.vin[0].scriptWitness.stack = {{0x01}};
+        const CTransaction tx{p2mr_tx};
+        PrecomputedTransactionData txdata;
+        FastRandomContext rng{true};
+        int accepted{0}, rejected{0};
+        for (int count{0}; count < 10000; ++count) {
+            script_verify_flags flags{script_verify_flags::from_int(rng.randrange(MAX_SCRIPT_VERIFY_FLAGS))};
+            if (flags & SCRIPT_VERIFY_CLEANSTACK) flags |= SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS;
+            if (flags & SCRIPT_VERIFY_TAPROOT) flags |= SCRIPT_VERIFY_WITNESS;
+            if (flags & SCRIPT_VERIFY_WITNESS) flags |= SCRIPT_VERIFY_P2SH;
+            // Without SCRIPT_VERIFY_WITNESS the witness is not looked at. With it, the program is either
+            // defined by SCRIPT_VERIFY_P2MR, or undefined and possibly discouraged.
+            const bool expected{!(flags & SCRIPT_VERIFY_WITNESS) || !(flags & (SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM))};
+            TxValidationState state;
+            BOOST_CHECK_EQUAL(CheckInputScripts(tx, state, &m_node.chainman->ActiveChainstate().CoinsTip(), flags, true, /*cacheFullScriptStore=*/true, txdata, m_node.chainman->m_validation_cache, nullptr), expected);
+            ++(expected ? accepted : rejected);
+        }
+        BOOST_CHECK_GT(accepted, 1000);
+        BOOST_CHECK_GT(rejected, 1000);
     }
 
     {

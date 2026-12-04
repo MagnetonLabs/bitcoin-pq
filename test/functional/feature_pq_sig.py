@@ -225,9 +225,13 @@ class PQSignatureTest(BitcoinTestFramework):
         self.log.info("- the signature is accepted by the mempool and mined")
         self.set_witness(tx, [sig, leaf.script, control])
         res = self.check_standard(node, wallet, tx)
-        # The signature is in the witness, so its bytes count once and all others four times.
-        assert_equal(tx.get_weight(), 4 * len(tx.serialize_without_witness()) + len(tx.serialize()) - len(tx.serialize_without_witness()))
-        assert_equal(res["vsize"], tx.get_vsize())
+        # The signature is in the witness, so its bytes count once and all others four times. The
+        # weight the node reports is compared with one counted here from the parts of the witness:
+        # marker and flag, the number of elements, and each element with its length.
+        base_size = len(tx.serialize_without_witness())
+        witness_size = 2 + 1 + (3 + SIGNATURE_SIZE) + (1 + len(leaf.script)) + (1 + len(control))
+        assert_equal(node.decoderawtransaction(tx.serialize().hex())["weight"], 4 * base_size + witness_size)
+        assert_equal(res["vsize"], (4 * base_size + witness_size + 3) // 4)
         assert 2_000 < res["vsize"] < 2_100, res["vsize"]
 
         self.log.info("- a signature with a hash type is accepted too")

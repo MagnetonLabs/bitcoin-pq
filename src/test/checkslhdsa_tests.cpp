@@ -471,6 +471,9 @@ BOOST_AUTO_TEST_CASE(large_stack_elements)
         {"OP_ROLL", (CScript() << OP_2 << OP_ROLL) + is_a() + is_small(7) + is_b(), {large_a, large_b, valtype{7}}},
         {"OP_ROLL of the top element", (CScript() << OP_0 << OP_ROLL) + is_b() + is_a(), {large_a, large_b}},
         {"OP_NIP", (CScript() << OP_NIP) + is_b(), {large_a, large_b}},
+        // Opcodes that copy are allowed when the elements they copy are small, whatever is next to them.
+        {"OP_2OVER of small elements under large ones", (CScript() << OP_2OVER) + is_small(8) + is_small(7) + is_b() + is_a() + is_small(8) + is_small(7), {valtype{7}, valtype{8}, large_a, large_b}},
+        {"OP_TUCK of a small element under a large one", (CScript() << OP_TUCK) + is_small(7) + is_a() + is_small(7), {large_a, valtype{7}}},
         {"OP_TOALTSTACK", (CScript() << OP_TOALTSTACK << OP_TOALTSTACK) + is_small(7) + (CScript() << OP_FROMALTSTACK) + is_a() + (CScript() << OP_FROMALTSTACK) + is_b(), {valtype{7}, large_a, large_b}},
         {"OP_SIZE", is_b() + is_a(), {large_a, large_b}},
         {"OP_EQUAL", CScript() << OP_EQUAL << OP_VERIFY, {large_a, large_a}},
@@ -747,6 +750,25 @@ BOOST_AUTO_TEST_CASE(signature_cache)
     uint256 schnorr_entry;
     cache.ComputeEntrySchnorr(schnorr_entry, sighash, sig, XOnlyPubKey{Key().pk});
     BOOST_CHECK(entry != schnorr_entry);
+    {
+        // The three kinds of entry differ when they hash the same bytes. The ECDSA entry gets a
+        // 33-byte public key that ends with the first byte of the signature, and the rest of the
+        // signature, so that after its own prefix each kind hashes one and the same string.
+        std::array<unsigned char, 32> key32;
+        key32.fill(7);
+        key32[0] = 0x02;
+        std::vector<unsigned char> key33{key32.begin(), key32.end()};
+        key33.push_back(sig[0]);
+        const CPubKey ecdsa_key{key33};
+        BOOST_REQUIRE_EQUAL(ecdsa_key.size(), 33U);
+        uint256 slhdsa_same, schnorr_same, ecdsa_same;
+        cache.ComputeEntrySLHDSA(slhdsa_same, sighash, sig, key32);
+        cache.ComputeEntrySchnorr(schnorr_same, sighash, sig, XOnlyPubKey{key32});
+        cache.ComputeEntryECDSA(ecdsa_same, sighash, std::vector<unsigned char>{sig.begin() + 1, sig.end()}, ecdsa_key);
+        BOOST_CHECK(slhdsa_same != schnorr_same);
+        BOOST_CHECK(slhdsa_same != ecdsa_same);
+        BOOST_CHECK(schnorr_same != ecdsa_same);
+    }
 
     const CTransaction tx{spend.tx};
     PrecomputedTransactionData txdata;
