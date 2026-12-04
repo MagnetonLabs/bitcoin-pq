@@ -23,6 +23,10 @@ The rules are one version bits deployment named `pq` (bit 3).
 | main, testnet3, testnet4, signet | Never active |
 | regtest | Always active. Override with `-vbparams=pq:<start>:<timeout>`; `-vbparams=pq:-2:9223372036854775807` turns the rules off. |
 
+`-vbparams` cannot change the `pq` deployment on any other network: the node refuses to start
+("The pq deployment can only be changed on regtest."). A node that enforced these rules where the
+rest of the network does not would reject blocks that everyone else accepts.
+
 `getdeploymentinfo` lists the deployment, except where it is never active: there its output is the
 same as Bitcoin Core's. While the deployment is active for a block, the script verification flag
 `SCRIPT_VERIFY_P2MR` (shown as `P2MR`) is part of that block's consensus flags.
@@ -31,7 +35,15 @@ The rules are a soft fork: every spend that is valid with them is valid without 
 deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 
 * a P2MR output is a witness program of an undefined version, spendable by anyone by consensus;
-* spending one is non-standard and rejected from the mempool with `bad-txns-nonstandard-inputs`.
+* spending one is non-standard and rejected from the mempool with `bad-txns-nonstandard-inputs`;
+* `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
+  program.
+
+There is one difference from Bitcoin Core v32.1 that does not depend on the deployment: RPCs that
+print a scriptPubKey (`decodescript`, `decoderawtransaction`, `getrawtransaction`, `gettxout`)
+report the type of such an output as `witness_v2_p2mr` where v32.1 reports `witness_unknown`, and
+their help lists that type. The name says what the output would be under these rules, not that the
+rules are in force.
 
 ## Part 1: P2MR
 
@@ -71,8 +83,12 @@ names the script error it produces.
 7. Compute `k = TapLeaf(leaf version, s)`, then for each of the `m` 32-byte nodes `e` of `c`, in
    order, `k = TapBranch(k, e)`. If `k` is not equal to the witness program, fail
    (`SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH`).
-8. If `m == 0`, succeed without executing `s`. An output whose tree is a single leaf can
-   therefore be spent by anyone who knows the leaf script. Wallets must not create such outputs.
+8. If `m == 0`, succeed without executing `s`. This is the rule of BIP 360 since its version
+   0.12.0 ("If m = 0, succeed immediately"; "script trees of depth 0 - those with a single leaf
+   script - are considered anyone-can-spend in P2MR"), which keeps such trees free for a later
+   soft fork. An output whose tree is a single leaf can therefore be spent by anyone who knows
+   the leaf script, without a signature. **Never pay to a tree with a single leaf.** A node cannot
+   warn about it: the output only shows the Merkle root.
 9. If the leaf version is `0xc0`, execute `s` with the initial stack under the tapscript rules of
    [BIP 342](https://github.com/bitcoin/bips/blob/master/bip-0342.mediawiki), including its
    resource limits, `OP_SUCCESSx` handling and signature validation weight budget (the size of the
@@ -103,7 +119,12 @@ already are in Bitcoin Core v32.1.
 
 ### Not provided yet
 
-The wallet does not create, track or sign for P2MR outputs. Until part 2 exists, the only
+The wallet does not create, track or sign for P2MR outputs. `signrawtransactionwithkey` cannot
+sign for one either; while the deployment is active it checks an input that spends a P2MR output
+against these rules and leaves its witness as it is. `signrawtransactionwithwallet` and PSBTs do
+not do that yet: they treat the input as an undefined witness program and remove its witness.
+
+Until part 2 exists, the only
 signatures available in a P2MR leaf are the Schnorr signatures of BIP 340, so a P2MR output today
 removes the exposed Taproot output key but is not yet secured by a post-quantum signature.
 
@@ -111,7 +132,13 @@ removes the exposed Taproot output key but is not yet secured by a post-quantum 
 
 | What | Where |
 |---|---|
-| BIP 360 construction and spending vectors (7 trees, 12 valid spends, 10 invalid spends) | `src/test/p2mr_tests.cpp`, `src/test/data/bip360_p2mr_*.json` |
+| BIP 360 construction and spending vectors (7 trees, 12 valid spends, 10 invalid spends). The two files are unchanged copies of `p2mr_construction.json` and `p2mr_spending.json` from the BIP repository. | `src/test/p2mr_tests.cpp`, `src/test/data/bip360_p2mr_*.json` |
 | Every invalid vector is valid without the `P2MR` flag (soft fork property) | `src/test/p2mr_tests.cpp` |
+| Control blocks of every depth from 0 to 130 and of sizes that are not `1 + 32 * m`; a branch presented as a leaf | `src/test/p2mr_tests.cpp` |
+| The flag changes nothing for P2SH-wrapped programs, other program sizes and other witness versions | `src/test/p2mr_tests.cpp` |
+| Tapscript limits, `OP_SUCCESSx` and the signature validation weight budget in a leaf | `src/test/p2mr_tests.cpp` |
+| `-vbparams=pq` is refused on main, testnet3, testnet4 and signet | `src/test/p2mr_tests.cpp` |
 | End to end on regtest, with the deployment on and off | `test/functional/feature_p2mr.py` |
+| Activation through version bits: the last block before, the first block with the rules, and that block disconnected | `test/functional/feature_p2mr.py` |
+| A P2MR output spent together with an output of another type | `test/functional/feature_p2mr.py` |
 | Upstream behaviour with the deployment off | `test/functional/feature_taproot.py`, `test/functional/p2p_segwit.py` |

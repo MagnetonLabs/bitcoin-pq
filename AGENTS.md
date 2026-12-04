@@ -29,7 +29,7 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    |---|---|---|
    | One unit suite | `build/bin/test_bitcoin --run_test=p2mr_tests` | under 1 s |
    | One functional test | `build/test/functional/feature_p2mr.py` | 2 s |
-   | All unit tests (375) | `ctest --test-dir build -j18` | 8 s |
+   | All unit tests (376) | `ctest --test-dir build -j18` | 8 s |
    | All functional tests | `build/test/functional/test_runner.py -j18` | 137 s |
 4. **Before every commit, run both full suites.** The expected functional result on this Mac
    is 4 failures and no others: `feature_bind_extra.py` and `rpc_bind.py --ipv4`, `--ipv6`,
@@ -67,9 +67,11 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    rejects must be valid without the new script flag.
 3. **With the `pq` deployment off, behaviour is identical to v32.1,** including mempool reject
    reasons and RPC output. `feature_taproot.py` and `p2p_segwit.py` run with it off for this
-   reason; do not rewrite them.
-4. **The `pq` deployment is never active on main, testnet3, testnet4 or signet.** Changing
-   that is the repository owner's decision, not part of any other change.
+   reason; do not rewrite them. The one exception is listed in `doc/pq/spec.md` (the output type
+   name `witness_v2_p2mr`); do not add another without listing it there.
+4. **The `pq` deployment is never active on main, testnet3, testnet4 or signet,** and
+   `-vbparams` cannot change it there. Changing that is the repository owner's decision, not
+   part of any other change.
 5. **Change `doc/pq/spec.md` in the same pull request as the rule.**
 6. **Do not rename the client, the programs or the data directory.**
 
