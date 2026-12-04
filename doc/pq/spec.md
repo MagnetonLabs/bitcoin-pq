@@ -42,12 +42,17 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There is one difference from Bitcoin Core v32.1 that does not depend on the deployment: every RPC
-and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
-`getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
-reports the type of such an output as `witness_v2_p2mr` where v32.1 reports `witness_unknown`, and
-their help lists that type. The name says what the output would be under these rules, not that the
-rules are in force.
+There are two differences from Bitcoin Core v32.1 that do not depend on the deployment:
+
+1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
+   `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
+   reports the type of such an output as `witness_v2_p2mr` where v32.1 reports `witness_unknown`,
+   and their help lists that type. The name says what the output would be under these rules, not
+   that the rules are in force.
+2. Wallet RPCs that list addresses in the order of the address book (`getaddressesbylabel`,
+   `listreceivedbyaddress`, `listaddressgroupings`) put a P2MR address before every other
+   address of an undefined witness program. v32.1 sorts all of those by witness version and
+   program. Only the order of entries differs, and only in a wallet that holds both kinds.
 
 ## Part 1: P2MR
 
