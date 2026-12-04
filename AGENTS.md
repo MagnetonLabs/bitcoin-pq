@@ -40,8 +40,14 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    lockf -k ~/Library/Caches/bitcoin-pq-build.lock build/test/functional/test_runner.py -j18
    ```
    Running two at once has not been measured here.
-6. **Build the fuzz binary in its own tree, only when a change touches `src/test/fuzz/`.**
-   `cmake -B build_fuzz -G Ninja -DBUILD_FUZZ_BINARY=ON -DENABLE_IPC=OFF` (2.2 GB).
+6. **Build the fuzz binary in its own tree, only when a change touches `src/test/fuzz/` or a
+   type the fuzz helpers enumerate** (script flags, destination types). It takes 51 s and 2.2 GB.
+   ```sh
+   cmake -B build_fuzz -G Ninja -DBUILD_FOR_FUZZING=ON -DENABLE_IPC=OFF
+   cmake --build build_fuzz -j18
+   FUZZ=slhdsa build_fuzz/bin/fuzz <directory of inputs>
+   ```
+   A fuzz binary built without `BUILD_FOR_FUZZING` compiles the targets but refuses to run them.
 7. **Remove a worktree as soon as its branch is merged**, with its 1.8 GB build tree:
    `git worktree remove <path> && git worktree prune`.
 8. **Lint runs in CI, not locally.** `clang-format` and `flake8` are not installed here. The
