@@ -54,9 +54,10 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    ```sh
    for f in test/lint/lint-*.py; do python3 "$f" > /dev/null || echo "FAILED: $f"; done
    ```
-   `lint-shell.py` fails here because `shellcheck` is not installed, and `lint-python.py` skips
-   itself because `lief` is not. Those two, `flake8` and the remaining checks only run in the
-   `lint` job of the `PQ CI` workflow (about 3 minutes); check it after every push.
+   `lint-shell.py` always fails on macOS (`shellcheck` cannot follow `/etc/os-release`, SC1091),
+   and `lint-python.py` skips itself because `lief` is not installed. Those two, `flake8` and the
+   remaining checks only run in the `lint` job of the `PQ CI` workflow (about 3 minutes); check
+   it after every push.
 
 ## Consensus and policy changes
 
