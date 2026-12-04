@@ -449,7 +449,10 @@ class P2MRTest(BitcoinTestFramework):
     def test_psbt_and_wallet(self, tree, keys):
         self.log.info("PSBT RPCs accept a finished P2MR input while the rules are active")
         leaf = tree.leaves["a"]
-        witness = lambda tx, utxo: [self.sign(tx, utxo, leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)]
+
+        def witness(tx, utxo):
+            return [self.sign(tx, utxo, leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)]
+
         txs = []
         for node, wallet in zip(self.nodes[:2], self.wallets[:2]):
             utxo = self.fund(wallet, node, tree.scriptPubKey)
