@@ -19,6 +19,8 @@ from test_framework.blocktools import (
     create_block,
     create_coinbase,
 )
+from test_framework.descriptors import descsum_create
+from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.key import (
     compute_xonly_pubkey,
     sign_schnorr,
@@ -42,13 +44,16 @@ from test_framework.script import (
     ANNEX_TAG,
     CScript,
     OP_CHECKSIG,
+    OP_CHECKSLHDSA,
     OP_DROP,
     OP_RETURN,
     SIGHASH_DEFAULT,
     TaprootSignatureHash,
+    hash160,
     p2mr_construct,
     p2mr_control_block,
 )
+from test_framework.slhdsa import derive_from_bip32_child
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -566,6 +571,82 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(off_node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
         assert_equal(off_w.walletprocesspsbt(off_psbt)["complete"], False)
 
+    def test_descriptors(self):
+        self.log.info("mr() descriptors with pk() and slh() leaves are read while the deployment is active")
+        node, node_off = self.nodes[0], self.nodes[1]
+
+        # The keys as the test framework derives them: Schnorr keys below m/360h/1h/0h/0, and
+        # SLH-DSA keys made from the hardened children of m/360h/1h/1h/0h.
+        master = ExtendedPrivateKey.from_seed(bytes(range(16)))
+        fingerprint = master._fingerprint().hex()
+        account = master.derive_path("360h/1h/0h")
+        slh_node = master.derive_path("360h/1h/1h/0h")
+        xonly, slh, scripts = [], [], []
+        for i in range(3):
+            xonly.append(compute_xonly_pubkey(account.derive_path(f"0/{i}").key.get_bytes())[0])
+            slh.append(derive_from_bip32_child(slh_node.derive_path(f"{i}h").key.get_bytes())[1])
+            scripts.append(p2mr_construct([
+                ("pk", CScript([xonly[i], OP_CHECKSIG])),
+                ("slh", CScript([slh[i], OP_CHECKSLHDSA])),
+            ]).scriptPubKey)
+        addresses = [merkle_root_to_p2mr(script[2:]) for script in scripts]
+
+        pk_origin = f"[{fingerprint}/360h/1h/0h]"
+        private = f"mr({{pk({pk_origin}{account.to_string()}/0/*),slh({master.to_string()}/360h/1h/1h/0h/*h)}})"
+        public = (f"mr({{pk({pk_origin}{account.pubkey().to_string()}/0/*),"
+                  f"slh([{fingerprint}/360h/1h/1h/0h]{hash160(slh_node.key.get_pubkey().get_bytes()).hex()}:{slh_node.chaincode.hex()}/*h)}})")
+        fixed = [f"mr({{pk({xonly[i].hex()}),slh({slh[i].hex()})}})" for i in range(3)]
+
+        assert_equal(node.deriveaddresses(descsum_create(private), [0, 2]), addresses)
+        assert_equal(node.deriveaddresses(descsum_create(fixed[1])), [addresses[1]])
+        info = node.getdescriptorinfo(private)
+        assert_equal(info["descriptor"], descsum_create(public))
+        assert_equal((info["isrange"], info["issolvable"], info["hasprivatekeys"]), (True, True, True))
+        info = node.getdescriptorinfo(fixed[1])
+        assert_equal(info["descriptor"], descsum_create(fixed[1]))
+        assert_equal((info["isrange"], info["issolvable"], info["hasprivatekeys"]), (False, True, False))
+
+        self.log.info("Without the private key, SLH-DSA public keys cannot be derived")
+        assert_equal(node.getdescriptorinfo(public)["descriptor"], descsum_create(public))
+        assert_raises_rpc_error(-5, "Cannot derive script without private keys", node.deriveaddresses, descsum_create(public), [0, 0])
+
+        self.log.info("The descriptor never shows an extended public key at or above the SLH-DSA keys")
+        for ancestor in ("", "360h", "360h/1h", "360h/1h/1h", "360h/1h/1h/0h"):
+            assert master.derive_path(ancestor).pubkey().to_string() not in public
+        assert slh_node.key.get_pubkey().get_bytes()[1:].hex() not in public
+        assert_raises_rpc_error(-5, "slh(): an extended public key is not allowed", node.getdescriptorinfo,
+                                f"mr({{pk({xonly[0].hex()}),slh({slh_node.pubkey().to_string()}/*h)}})")
+        assert_raises_rpc_error(-5, "mr(): the key in pk() must not be above, at or below the node of the slh() keys", node.getdescriptorinfo,
+                                f"mr({{pk({master.to_string()}/360h/1h/0h/0/*),slh({master.to_string()}/360h/1h/1h/0h/*h)}})")
+        assert_raises_rpc_error(-5, "mr() needs at least two leaves", node.getdescriptorinfo, f"mr(pk({xonly[0].hex()}))")
+
+        self.log.info("Mine to an mr() descriptor and find the output again")
+        blockhash = self.generatetodescriptor(node, 1, descsum_create(fixed[1]), sync_fun=self.no_op)[0]
+        coinbase = node.getblock(blockhash, 2)["tx"][0]
+        assert_equal(coinbase["vout"][0]["scriptPubKey"]["hex"], scripts[1].hex())
+        assert_equal(coinbase["vout"][0]["scriptPubKey"]["address"], addresses[1])
+        for scan_object in (descsum_create(fixed[1]), {"desc": descsum_create(private), "range": [0, 2]}):
+            found = node.scantxoutset("start", [scan_object])
+            assert_equal([(utxo["txid"], utxo["scriptPubKey"]) for utxo in found["unspents"]], [(coinbase["txid"], scripts[1].hex())])
+            # The output is described by its tree, without any extended public key.
+            desc = found["unspents"][0]["desc"]
+            assert desc.startswith("mr({") and f"{slh[1].hex()})" in desc and "pub" not in desc, desc
+            assert_equal(node.deriveaddresses(desc), [addresses[1]])
+        assert_equal(node.scantxoutset("start", [descsum_create(fixed[0])])["unspents"], [])
+
+        self.log.info("With the deployment off, mr() is an unknown function as it is in Bitcoin Core")
+        for desc in (fixed[1], private, public):
+            unknown = "zz" + desc[2:]
+            for text in (desc, unknown):
+                text_sum = descsum_create(text)
+                error = f"'{text}' is not a valid descriptor function"
+                assert_raises_rpc_error(-5, error, node_off.getdescriptorinfo, text_sum)
+                assert_raises_rpc_error(-5, error, node_off.deriveaddresses, text_sum)
+                assert_raises_rpc_error(-5, error, node_off.generatetodescriptor, 1, text_sum, called_by_framework=True)
+                assert_raises_rpc_error(-5, error, node_off.scantxoutset, "start", [text_sum])
+        # An address of the type is still an address there.
+        assert_equal(node_off.deriveaddresses(descsum_create(f"addr({addresses[1]})")), [addresses[1]])
+
     def test_activation(self, node, wallet, tree, keys):
         self.log.info("The rules apply from the activation height on, in blocks and in the mempool")
 
@@ -671,6 +752,7 @@ class P2MRTest(BitcoinTestFramework):
         self.test_pq_off(self.nodes[1], wallets[1], tree, keys)
         self.test_signrawtransaction(tree, keys)
         self.test_psbt_and_wallet(tree, keys)
+        self.test_descriptors()
         self.test_activation(self.nodes[2], wallets[2], tree, keys)
 
 

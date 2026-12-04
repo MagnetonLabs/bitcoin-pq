@@ -14,6 +14,7 @@
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
+#include <rpc/server_util.h>
 #include <rpc/util.h>
 #include <script/descriptor.h>
 #include <script/script.h>
@@ -205,7 +206,7 @@ static RPCMethod getdescriptorinfo()
         {
             FlatSigningProvider provider;
             std::string error;
-            auto descs = Parse(self.Arg<std::string_view>("descriptor"), provider, error);
+            auto descs = Parse(self.Arg<std::string_view>("descriptor"), provider, error, /*require_checksum=*/false, /*allow_p2mr=*/P2MRActive(request.context));
             if (descs.empty()) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
             }
@@ -322,7 +323,7 @@ static RPCMethod deriveaddresses()
 
             FlatSigningProvider key_provider;
             std::string error;
-            auto descs = Parse(desc_str, key_provider, error, /* require_checksum = */ true);
+            auto descs = Parse(desc_str, key_provider, error, /* require_checksum = */ true, /*allow_p2mr=*/P2MRActive(request.context));
             if (descs.empty()) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
             }

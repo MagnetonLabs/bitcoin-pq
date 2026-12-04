@@ -149,8 +149,9 @@ UniValue JSONRPCTransactionError(node::TransactionError terr, const std::string&
 //! Parse a JSON range specified as int64, or [int64, int64]
 std::pair<int64_t, int64_t> ParseDescriptorRange(const UniValue& value);
 
-/** Evaluate a descriptor given as a string, or as a {"desc":...,"range":...} object, with default range of 1000. */
-std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, bool expand_priv = false);
+/** Evaluate a descriptor given as a string, or as a {"desc":...,"range":...} object, with default range of 1000.
+ *  mr() descriptors are read only if allow_p2mr is set, see Parse(). */
+std::vector<CScript> EvalDescriptorStringOrObject(const UniValue& scanobject, FlatSigningProvider& provider, bool expand_priv = false, bool allow_p2mr = false);
 
 //! Parse BIP32 path
 std::vector<uint32_t> ParsePathBIP32(const std::string& path);

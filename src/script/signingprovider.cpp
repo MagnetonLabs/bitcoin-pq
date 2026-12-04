@@ -58,6 +58,20 @@ bool HidingSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tap
 {
     return m_provider->GetTaprootBuilder(output_key, builder);
 }
+bool HidingSigningProvider::GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const
+{
+    return m_provider->GetP2MRSpendData(merkle_root, spenddata);
+}
+bool HidingSigningProvider::GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetSLHDSAKey(pubkey, key);
+}
+bool HidingSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    if (m_hide_origin) return false;
+    return m_provider->GetSLHDSAKeyOrigin(pubkey, info);
+}
 std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
     if (m_hide_origin) return {};
@@ -157,7 +171,67 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
     aggregate_pubkeys.merge(b.aggregate_pubkeys);
     // We shouldn't be merging 2 different sessions, just overwrite with b's sessions.
     if (!musig2_secnonces) musig2_secnonces = b.musig2_secnonces;
+    mr_trees.merge(b.mr_trees);
+    slh_keys.merge(b.slh_keys);
+    slh_origins.merge(b.slh_origins);
     return *this;
+}
+
+bool FlatSigningProvider::GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const
+{
+    return LookupHelper(mr_trees, merkle_root, spenddata);
+}
+bool FlatSigningProvider::GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const
+{
+    return LookupHelper(slh_keys, pubkey, key);
+}
+bool FlatSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    return LookupHelper(slh_origins, pubkey, info);
+}
+
+std::optional<P2MRSpendData> BuildP2MRTree(const std::vector<std::tuple<int, std::vector<unsigned char>, int>>& leaves)
+{
+    // The tree is a Taproot script tree without an internal key. The builder wants a key for
+    // its control blocks; that part of each control block is cut out again below.
+    TaprootBuilder builder;
+    for (const auto& [depth, script, leaf_ver] : leaves) {
+        if (depth < 0 || depth > int{TAPROOT_CONTROL_MAX_NODE_COUNT} || leaf_ver < 0 || leaf_ver >= 0x100 || (leaf_ver & ~TAPROOT_LEAF_MASK) != 0) return std::nullopt;
+        builder.Add(depth, script, leaf_ver);
+    }
+    if (leaves.empty() || !builder.IsValid() || !builder.IsComplete()) return std::nullopt;
+    builder.Finalize(XOnlyPubKey::NUMS_H);
+    const TaprootSpendData taproot{builder.GetSpendData()};
+
+    P2MRSpendData ret;
+    ret.merkle_root = taproot.merkle_root;
+    for (const auto& [leaf, controls] : taproot.scripts) {
+        const auto& shortest{*controls.begin()};
+        std::vector<unsigned char> control{static_cast<unsigned char>(leaf.second | 1)};
+        control.insert(control.end(), shortest.begin() + TAPROOT_CONTROL_BASE_SIZE, shortest.end());
+        ret.scripts.emplace(leaf, std::move(control));
+    }
+    return ret;
+}
+
+std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferP2MRTree(const P2MRSpendData& spenddata)
+{
+    // The reverse of BuildP2MRTree: put the key back into the control blocks, and let the
+    // inference for Taproot trees do the work.
+    TaprootSpendData taproot;
+    taproot.internal_key = XOnlyPubKey::NUMS_H;
+    taproot.merkle_root = spenddata.merkle_root;
+    if (spenddata.merkle_root.IsNull()) return std::nullopt;
+    for (const auto& [leaf, control] : spenddata.scripts) {
+        if (control.size() < P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE) continue;
+        std::vector<unsigned char> with_key{control[0]};
+        with_key.insert(with_key.end(), XOnlyPubKey::NUMS_H.begin(), XOnlyPubKey::NUMS_H.end());
+        with_key.insert(with_key.end(), control.begin() + P2MR_CONTROL_BASE_SIZE, control.end());
+        taproot.scripts[leaf].insert(std::move(with_key));
+    }
+    const auto tweak{taproot.internal_key.CreateTapTweak(&taproot.merkle_root)};
+    if (!tweak) return std::nullopt;
+    return InferTaprootTree(taproot, tweak->first);
 }
 
 void FillableSigningProvider::ImplicitlyLearnRelatedKeyScripts(const CPubKey& pubkey)
@@ -351,6 +425,30 @@ bool MultiSigningProvider::GetTaprootBuilder(const XOnlyPubKey& output_key, Tapr
 {
     for (const auto& provider: m_providers) {
         if (provider->GetTaprootBuilder(output_key, builder)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetP2MRSpendData(merkle_root, spenddata)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetSLHDSAKey(pubkey, key)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetSLHDSAKeyOrigin(pubkey, info)) return true;
     }
     return false;
 }

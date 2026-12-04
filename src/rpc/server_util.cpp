@@ -5,14 +5,18 @@
 #include <rpc/server_util.h>
 
 #include <chain.h>
+#include <consensus/params.h>
+#include <deploymentstatus.h>
 #include <node/context.h>
 #include <node/miner.h>
 #include <pow.h>
 #include <primitives/block.h>
 #include <rpc/protocol.h>
 #include <rpc/request.h>
+#include <sync.h>
 #include <uint256.h>
 #include <util/any.h>
+#include <validation.h>
 
 #include <any>
 #include <memory>
@@ -135,6 +139,12 @@ AddrMan& EnsureAddrman(const NodeContext& node)
 AddrMan& EnsureAnyAddrman(const std::any& context)
 {
     return EnsureAddrman(EnsureAnyNodeContext(context));
+}
+
+bool P2MRActive(const std::any& context)
+{
+    const ChainstateManager& chainman{EnsureChainman(EnsureAnyNodeContext(context))};
+    return WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ));
 }
 
 void NextEmptyBlockIndex(CBlockIndex& tip, const Consensus::Params& consensusParams, CBlockIndex& next_index)

@@ -151,13 +151,6 @@ static std::vector<RPCArg> CreateTxDoc()
     };
 }
 
-//! Whether the P2MR rules apply to the next block.
-static bool P2MRActive(const std::any& context)
-{
-    const ChainstateManager& chainman{EnsureChainman(EnsureAnyNodeContext(context))};
-    return WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ));
-}
-
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
 PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, std::optional<int> sighash_type, bool finalize)
@@ -1906,7 +1899,7 @@ static RPCMethod utxoupdatepsbt()
     if (!request.params[1].isNull()) {
         auto descs = request.params[1].get_array();
         for (size_t i = 0; i < descs.size(); ++i) {
-            EvalDescriptorStringOrObject(descs[i], provider);
+            EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/false, /*allow_p2mr=*/P2MRActive(request.context));
         }
     }
 
@@ -2163,7 +2156,7 @@ RPCMethod descriptorprocesspsbt()
 
     auto descs = request.params[1].get_array();
     for (size_t i = 0; i < descs.size(); ++i) {
-        EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/true);
+        EvalDescriptorStringOrObject(descs[i], provider, /*expand_priv=*/true, /*allow_p2mr=*/P2MRActive(request.context));
     }
 
     std::optional<int> sighash_type = ParseSighashString(request.params[2]);

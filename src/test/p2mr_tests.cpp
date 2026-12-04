@@ -17,6 +17,7 @@
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/script_error.h>
+#include <script/signingprovider.h>
 #include <script/solver.h>
 #include <streams.h>
 #include <test/util/common.h>
@@ -29,8 +30,11 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <map>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -86,6 +90,17 @@ void CollectLeaves(const UniValue& tree, std::map<int, const UniValue*>& leaves)
         for (const auto& child : tree.getValues()) CollectLeaves(child, leaves);
     } else if (tree.isObject()) {
         leaves[tree["id"].getInt<int>()] = &tree;
+    }
+}
+
+//! The leaves of a script tree of the BIP 360 vectors as BuildP2MRTree takes them, with their ids.
+void CollectLeavesWithDepth(const UniValue& tree, int depth, std::vector<std::tuple<int, std::vector<unsigned char>, int>>& leaves, std::vector<int>& ids)
+{
+    if (tree.isArray()) {
+        for (const auto& child : tree.getValues()) CollectLeavesWithDepth(child, depth + 1, leaves, ids);
+    } else if (tree.isObject()) {
+        leaves.emplace_back(depth, ParseHex(tree["script"].get_str()), tree["leafVersion"].getInt<int>());
+        ids.push_back(tree["id"].getInt<int>());
     }
 }
 
@@ -186,6 +201,104 @@ BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
         ++checked;
     }
     BOOST_CHECK_EQUAL(checked, 7U);
+}
+
+BOOST_AUTO_TEST_CASE(bip360_construction_vectors_tree_builder)
+{
+    UniValue tests;
+    Assert(tests.read(json_tests::bip360_p2mr_construction));
+
+    unsigned int checked{0}, with_duplicates{0};
+    for (const auto& vec : tests["test_vectors"].getValues()) {
+        const auto& expected{vec["expected"]};
+        if (!expected.exists("scriptPathControlBlocks")) continue; // Vectors about wallet-side errors
+        const std::string id{vec["id"].get_str()};
+        const auto& control_blocks{expected["scriptPathControlBlocks"].getValues()};
+
+        std::vector<std::tuple<int, std::vector<unsigned char>, int>> leaves;
+        std::vector<int> ids;
+        CollectLeavesWithDepth(vec["given"]["scriptTree"], 0, leaves, ids);
+        BOOST_REQUIRE_EQUAL(leaves.size(), control_blocks.size());
+
+        const auto tree{BuildP2MRTree(leaves)};
+        BOOST_REQUIRE_MESSAGE(tree, id);
+        BOOST_CHECK_EQUAL(HexStr(tree->merkle_root), vec["intermediary"]["merkleRoot"].get_str());
+        BOOST_CHECK_EQUAL(HexStr(GetScriptForDestination(WitnessV2P2MR{tree->merkle_root})), expected["scriptPubKey"].get_str());
+
+        // The control block of every leaf is the one of the vector. A script that is in the tree
+        // more than once has the shortest of its control blocks.
+        std::map<std::pair<std::vector<unsigned char>, int>, std::vector<std::string>> expected_controls;
+        for (size_t i{0}; i < leaves.size(); ++i) {
+            const auto& [depth, script, leaf_version] = leaves[i];
+            expected_controls[{script, leaf_version}].push_back(control_blocks[ids[i]].get_str());
+            BOOST_CHECK_EQUAL(control_blocks[ids[i]].get_str().size(), 2 * (P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * depth));
+        }
+        BOOST_CHECK_EQUAL(tree->scripts.size(), expected_controls.size());
+        for (auto& [leaf, controls] : expected_controls) {
+            std::ranges::sort(controls, {}, [](const std::string& control) { return control.size(); });
+            BOOST_REQUIRE_MESSAGE(tree->scripts.contains(leaf), id);
+            BOOST_CHECK_EQUAL(HexStr(tree->scripts.at(leaf)), controls.front());
+        }
+
+        // The tree is found again from the control blocks, unless one of several for a script
+        // was left out.
+        const auto inferred{InferP2MRTree(*tree)};
+        if (expected_controls.size() == leaves.size()) {
+            BOOST_REQUIRE_MESSAGE(inferred, id);
+            BOOST_CHECK_EQUAL(inferred->size(), leaves.size());
+            const auto again{BuildP2MRTree(*inferred)};
+            BOOST_REQUIRE_MESSAGE(again, id);
+            BOOST_CHECK(again->merkle_root == tree->merkle_root);
+            BOOST_CHECK(again->scripts == tree->scripts);
+        } else {
+            ++with_duplicates;
+        }
+        ++checked;
+    }
+    BOOST_CHECK_EQUAL(checked, 7U);
+    BOOST_CHECK_EQUAL(with_duplicates, 1U);
+}
+
+BOOST_AUTO_TEST_CASE(tree_builder_refuses_what_is_not_a_tree)
+{
+    const std::vector<unsigned char> script{OP_TRUE};
+    using Leaves = std::vector<std::tuple<int, std::vector<unsigned char>, int>>;
+    BOOST_CHECK(!BuildP2MRTree(Leaves{}));
+    // One leaf is a tree; its control block is the control byte alone.
+    const auto single{BuildP2MRTree(Leaves{{0, script, 0xc0}})};
+    BOOST_REQUIRE(single);
+    BOOST_CHECK(single->merkle_root == ComputeTapleafHash(0xc0, script));
+    BOOST_CHECK_EQUAL(HexStr(single->scripts.at({script, 0xc0})), "c1");
+    // Depths that do not make a tree.
+    BOOST_CHECK(!BuildP2MRTree(Leaves{{1, script, 0xc0}}));
+    BOOST_CHECK(!BuildP2MRTree(Leaves{{0, script, 0xc0}, {0, script, 0xc0}}));
+    BOOST_CHECK(!BuildP2MRTree(Leaves{{1, script, 0xc0}, {2, script, 0xc0}}));
+    BOOST_CHECK(!BuildP2MRTree(Leaves{{-1, script, 0xc0}}));
+    BOOST_CHECK(!BuildP2MRTree(Leaves{{129, script, 0xc0}}));
+    BOOST_CHECK(BuildP2MRTree(Leaves{{1, script, 0xc0}, {2, script, 0xc0}, {2, script, 0xc2}}));
+    // Leaf versions with the lowest bit set, or that are not a byte.
+    for (const int leaf_version : {0xc1, 0x01, 0x100, 0x1c0, -2}) {
+        BOOST_CHECK(!BuildP2MRTree(Leaves{{0, script, leaf_version}}));
+        BOOST_CHECK(!BuildP2MRTree(Leaves{{1, script, 0xc0}, {1, script, leaf_version}}));
+    }
+
+    // Inference refuses data that is not the tree of its Merkle root.
+    auto tree{*Assert(BuildP2MRTree(Leaves{{1, script, 0xc0}, {1, {OP_FALSE}, 0xc0}}))};
+    BOOST_CHECK_EQUAL(Assert(InferP2MRTree(tree))->size(), 2U);
+    P2MRSpendData other_root{tree};
+    other_root.merkle_root = uint256::ONE;
+    BOOST_CHECK(!InferP2MRTree(other_root));
+    other_root.merkle_root = uint256::ZERO;
+    BOOST_CHECK(!InferP2MRTree(other_root));
+    P2MRSpendData one_missing{tree};
+    one_missing.scripts.erase(std::pair<std::vector<unsigned char>, int>{script, 0xc0});
+    BOOST_CHECK(!InferP2MRTree(one_missing));
+    // Control blocks of impossible sizes are passed over.
+    for (const size_t size : {size_t{0}, size_t{2}, size_t{32}, P2MR_CONTROL_MAX_SIZE + 32}) {
+        P2MRSpendData bad_control{tree};
+        bad_control.scripts.at({script, 0xc0}).resize(size);
+        BOOST_CHECK(!InferP2MRTree(bad_control));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(bip360_valid_spending_vectors)

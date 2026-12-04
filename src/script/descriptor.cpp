@@ -13,6 +13,7 @@
 #include <key.h>
 #include <key_io.h>
 #include <musig.h>
+#include <pqkey.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
@@ -412,6 +413,180 @@ public:
         return std::make_unique<ConstPubkeyProvider>(m_expr_index, m_pubkey, m_xonly);
     }
     bool CanSelfExpand() const final { return true; }
+};
+
+/** The form in which an SLH-DSA public key passes through the functions that were written for
+ *  secp256k1 keys: like an x-only key, with a byte in front. It is not a point on the curve, and
+ *  nothing may use it as one or put it among the public keys of a signing provider.
+ *  SLHDescriptor takes the byte off again. */
+CPubKey SLHDSAAsCPubKey(const SLHDSAPubKey& pubkey)
+{
+    unsigned char full[CPubKey::COMPRESSED_SIZE] = {0x02};
+    std::ranges::copy(pubkey.Bytes(), full + 1);
+    return CPubKey{std::span<const unsigned char>{full}};
+}
+
+//! The key origin as slh() prints it. Hardened steps are always written with h.
+std::string SLHOriginString(const KeyOriginInfo& origin)
+{
+    return "[" + HexStr(origin.fingerprint) + FormatHDKeypath(origin.path) + "]";
+}
+
+/** A fixed SLH-DSA public key in slh(), with the key origin if one was given. */
+class SLHConstPubkeyProvider final : public PubkeyProvider
+{
+    SLHDSAPubKey m_pubkey;
+    std::optional<KeyOriginInfo> m_origin;
+
+public:
+    SLHConstPubkeyProvider(uint32_t exp_index, const SLHDSAPubKey& pubkey, std::optional<KeyOriginInfo> origin) : PubkeyProvider(exp_index), m_pubkey(pubkey), m_origin(std::move(origin)) {}
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider&, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (m_origin) out.slh_origins.emplace(m_pubkey, *m_origin);
+        return SLHDSAAsCPubKey(m_pubkey);
+    }
+    bool IsRange() const override { return false; }
+    size_t GetSize() const override { return SLHDSAPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override { return (m_origin ? SLHOriginString(*m_origin) : "") + HexStr(m_pubkey.Bytes()); }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        // There is no text form for an SLH-DSA private key.
+        ret = ToString(StringType::PUBLIC);
+        return false;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        SLHDSAKey key;
+        if (arg.GetSLHDSAKey(m_pubkey, key)) out.slh_keys.emplace(m_pubkey, std::move(key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        SLHDSAKey key;
+        return arg.GetSLHDSAKey(m_pubkey, key);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<SLHConstPubkeyProvider>(m_expr_index, m_pubkey, m_origin);
+    }
+    bool CanSelfExpand() const final { return true; }
+};
+
+/** SLH-DSA keys in slh() that are made from hardened children of a BIP 32 key, the node.
+ *
+ *  Only the private key of the node gives the keys, public ones included. So what this holds, and
+ *  prints, is what finds that private key in a signing provider: the identifier of the node's
+ *  public key, with the chain code and the key origin. The public key of the node, or an extended
+ *  public key of it or of a key above it, must never be shown: a quantum computer gets the
+ *  private key from it, and with that every SLH-DSA key. Without the private key the public keys
+ *  come from the cache. */
+class SLHDerivedPubkeyProvider final : public PubkeyProvider
+{
+    //! The identifier of the public key of the node.
+    CKeyID m_node_id;
+    //! The chain code of the node.
+    ChainCode m_chaincode;
+    //! The key origin of the node.
+    KeyOriginInfo m_origin;
+    //! The hardened child number for a single key; nothing for a range of them (*h).
+    std::optional<uint32_t> m_index;
+
+    uint32_t ChildNumber(int pos) const { return m_index ? *m_index : (static_cast<uint32_t>(pos) | 0x80000000U); }
+    uint32_t CacheIndex(int pos) const { return m_index ? 0 : static_cast<uint32_t>(pos); }
+    std::string StepString() const { return m_index ? FormatHDKeypath(KeyPath{*m_index}) : "/*h"; }
+
+    std::optional<SLHDSAKey> DeriveKey(int pos, const SigningProvider& arg) const
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid() || node.GetPubKey().GetID() != m_node_id) return std::nullopt;
+        CKey child;
+        ChainCode child_chaincode;
+        if (!node.Derive(child, child_chaincode, ChildNumber(pos), m_chaincode)) return std::nullopt;
+        SLHDSAKey key{SLHDSAKey::FromBIP32Child(child)};
+        if (!key.IsValid()) return std::nullopt;
+        return key;
+    }
+
+public:
+    SLHDerivedPubkeyProvider(uint32_t exp_index, const CKeyID& node_id, const ChainCode& chaincode, KeyOriginInfo origin, std::optional<uint32_t> index) : PubkeyProvider(exp_index), m_node_id(node_id), m_chaincode(chaincode), m_origin(std::move(origin)), m_index(index)
+    {
+        // The children of a node are hardened, so that its extended public key gives none of them.
+        Assert(!m_index || (*m_index >> 31));
+    }
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider& arg, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (pos < 0) return std::nullopt;
+        SLHDSAPubKey pubkey;
+        if (read_cache) {
+            if (!read_cache->GetCachedSLHDSAPubKey(m_expr_index, CacheIndex(pos), pubkey)) return std::nullopt;
+        } else {
+            const auto key{DeriveKey(pos, arg)};
+            if (!key) return std::nullopt;
+            pubkey = key->GetPubKey();
+        }
+        if (write_cache) write_cache->CacheSLHDSAPubKey(m_expr_index, CacheIndex(pos), pubkey);
+        KeyOriginInfo info{m_origin};
+        info.path.push_back(ChildNumber(pos));
+        out.slh_origins.emplace(pubkey, std::move(info));
+        return SLHDSAAsCPubKey(pubkey);
+    }
+    bool IsRange() const override { return !m_index; }
+    size_t GetSize() const override { return SLHDSAPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override
+    {
+        return SLHOriginString(m_origin) + HexStr(m_node_id) + ":" + HexStr(m_chaincode) + StepString();
+    }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid()) {
+            ret = ToString(StringType::PUBLIC);
+            return false;
+        }
+        // The node as an extended private key. Its place in the tree is in the key origin; the
+        // fingerprint of its parent is not known and is written as zero.
+        CExtKey extkey;
+        extkey.nDepth = static_cast<unsigned char>(std::min<size_t>(m_origin.path.size(), 255));
+        extkey.fingerprint = {};
+        extkey.nChild = m_origin.path.empty() ? 0 : m_origin.path.back();
+        extkey.chaincode = m_chaincode;
+        extkey.key = node;
+        ret = SLHOriginString(m_origin) + EncodeExtKey(extkey) + StepString();
+        return true;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        if (pos < 0) return;
+        auto key{DeriveKey(pos, arg)};
+        if (!key) return;
+        const SLHDSAPubKey pubkey{key->GetPubKey()};
+        out.slh_keys.emplace(pubkey, std::move(*key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        CKey node;
+        return arg.GetKey(m_node_id, node);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<SLHDerivedPubkeyProvider>(m_expr_index, m_node_id, m_chaincode, m_origin, m_index);
+    }
+    bool CanSelfExpand() const final { return false; }
 };
 
 enum class DeriveType {
@@ -1253,6 +1428,36 @@ public:
     }
 };
 
+/** A parsed slh(KEY) descriptor: a leaf of mr() that an SLH-DSA signature satisfies. */
+class SLHDescriptor final : public DescriptorImpl
+{
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>& keys, std::span<const CScript>, FlatSigningProvider&) const override
+    {
+        // The key is an SLH-DSA public key with a byte in front, see SLHDSAAsCPubKey.
+        return Vector(CScript() << std::vector<unsigned char>(keys[0].begin() + 1, keys[0].end()) << OP_CHECKSLHDSA);
+    }
+public:
+    SLHDescriptor(std::unique_ptr<PubkeyProvider> prov) : DescriptorImpl(Vector(std::move(prov)), "slh") {}
+    bool IsSingleType() const final { return true; }
+
+    std::optional<int64_t> ScriptSize() const override { return 1 + SLHDSA_PUBKEY_SIZE + 1; }
+
+    std::optional<int64_t> MaxSatSize(bool) const override
+    {
+        // The signature with a hash type byte.
+        const int64_t sig_size{SLHDSA_SIGNATURE_SIZE + 1};
+        return GetSizeOfCompactSize(sig_size) + sig_size;
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override { return 1; }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        return std::make_unique<SLHDescriptor>(m_pubkey_args.at(0)->Clone());
+    }
+};
+
 /** A parsed pkh(P) descriptor. */
 class PKHDescriptor final : public DescriptorImpl
 {
@@ -1612,6 +1817,101 @@ public:
         subdescs.reserve(m_subdescriptor_args.size());
         std::transform(m_subdescriptor_args.begin(), m_subdescriptor_args.end(), std::back_inserter(subdescs), [](const std::unique_ptr<DescriptorImpl>& d) { return d->Clone(); });
         return std::make_unique<TRDescriptor>(m_pubkey_args.at(0)->Clone(), std::move(subdescs), m_depths);
+    }
+};
+
+/** A parsed mr(TREE) descriptor: a P2MR output (BIP 360), which commits to a script tree and has
+ *  no key. TREE is written like the tree of tr(). Its leaves are pk() and slh(). */
+class MRDescriptor final : public DescriptorImpl
+{
+    std::vector<int> m_depths;
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, std::span<const CScript> scripts, FlatSigningProvider& out) const override
+    {
+        assert(m_depths.size() == scripts.size());
+        std::vector<std::tuple<int, std::vector<unsigned char>, int>> leaves;
+        leaves.reserve(scripts.size());
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            leaves.emplace_back(m_depths[pos], std::vector<unsigned char>(scripts[pos].begin(), scripts[pos].end()), TAPROOT_LEAF_TAPSCRIPT);
+        }
+        auto tree{BuildP2MRTree(leaves)};
+        if (!tree) return {};
+        const WitnessV2P2MR output{tree->merkle_root};
+        out.mr_trees[tree->merkle_root] = std::move(*tree);
+        return Vector(GetScriptForDestination(output));
+    }
+    bool ToStringSubScriptHelper(const SigningProvider* arg, std::string& ret, const StringType type, const DescriptorCache* cache = nullptr) const override
+    {
+        std::vector<bool> path;
+        bool is_private{type == StringType::PRIVATE};
+        // For private string output, track if at least one key has a private key available.
+        // Initialize to true for non-private types.
+        bool any_success{!is_private};
+
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            if (pos) ret += ',';
+            while ((int)path.size() <= m_depths[pos]) {
+                if (path.size()) ret += '{';
+                path.push_back(false);
+            }
+            std::string tmp;
+            bool subscript_res{m_subdescriptor_args[pos]->ToStringHelper(arg, tmp, type, cache)};
+            if (!is_private && !subscript_res) return false;
+            any_success = any_success || subscript_res;
+            ret += tmp;
+            while (!path.empty() && path.back()) {
+                if (path.size() > 1) ret += '}';
+                path.pop_back();
+            }
+            if (!path.empty()) path.back() = true;
+        }
+        return any_success;
+    }
+public:
+    MRDescriptor(std::vector<std::unique_ptr<DescriptorImpl>> leaves, std::vector<int> depths) :
+        DescriptorImpl({}, std::move(leaves), "mr"), m_depths(std::move(depths))
+    {
+        assert(m_subdescriptor_args.size() == m_depths.size());
+        // A tree of one leaf is not described with mr().
+        assert(m_depths.size() >= 2);
+    }
+    bool IsSingleType() const final { return true; }
+
+    std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }
+
+    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override
+    {
+        // The leaf that is the most expensive to spend with. Which one a spender uses is not
+        // known here.
+        int64_t max_size{0};
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            const auto sat_size{m_subdescriptor_args[pos]->MaxSatSize(use_max_sig)};
+            const auto script_size{m_subdescriptor_args[pos]->ScriptSize()};
+            if (!sat_size || !script_size) return {};
+            const int64_t control_size{static_cast<int64_t>(P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * m_depths[pos])};
+            max_size = std::max<int64_t>(max_size, *sat_size + GetSizeOfCompactSize(*script_size) + *script_size + GetSizeOfCompactSize(control_size) + control_size);
+        }
+        return max_size;
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override
+    {
+        int64_t max_elems{0};
+        for (const auto& leaf : m_subdescriptor_args) {
+            const auto elems{leaf->MaxSatisfactionElems()};
+            if (!elems) return {};
+            max_elems = std::max(max_elems, *elems);
+        }
+        // And the leaf script and the control block.
+        return max_elems + 2;
+    }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        std::vector<std::unique_ptr<DescriptorImpl>> leaves;
+        leaves.reserve(m_subdescriptor_args.size());
+        std::transform(m_subdescriptor_args.begin(), m_subdescriptor_args.end(), std::back_inserter(leaves), [](const std::unique_ptr<DescriptorImpl>& d) { return d->Clone(); });
+        return std::make_unique<MRDescriptor>(std::move(leaves), m_depths);
     }
 };
 
@@ -2795,6 +3095,319 @@ std::vector<std::unique_ptr<DescriptorImpl>> ParseScript(uint32_t& key_exp_index
     return {};
 }
 
+/** What is known about the place of a key of mr() in a BIP 32 tree. */
+struct MRKeyPlace {
+    //! The key origin given with the key and, for an extended key, the key itself as the start of
+    //! a path. For slh() made from an extended private key, both end at the node of the keys.
+    std::vector<KeyOriginInfo> origins;
+    //! The identifiers of the key. For slh() made from an extended private key, those of every
+    //! key from that one to the node.
+    std::vector<CKeyID> ids;
+};
+
+//! Whether two key origins name keys of which one is the other or is above it.
+bool OnOnePath(const KeyOriginInfo& a, const KeyOriginInfo& b)
+{
+    if (a.fingerprint != b.fingerprint) return false;
+    const size_t common{std::min(a.path.size(), b.path.size())};
+    return std::equal(a.path.begin(), a.path.begin() + common, b.path.begin());
+}
+
+/** Whether a key of pk() is, as far as its origin and its identifier tell, the node of slh()
+ *  keys or a key above or below that node. */
+bool OnOnePath(const MRKeyPlace& pk, const MRKeyPlace& slh)
+{
+    for (const CKeyID& id : pk.ids) {
+        if (std::ranges::find(slh.ids, id) != slh.ids.end()) return true;
+    }
+    for (const KeyOriginInfo& a : pk.origins) {
+        for (const KeyOriginInfo& b : slh.origins) {
+            if (OnOnePath(a, b)) return true;
+        }
+    }
+    return false;
+}
+
+/** Read the "[fingerprint/path]" in front of a key of mr(), if there is one, and move sp past it. */
+[[nodiscard]] bool ParseMRKeyOrigin(std::span<const char>& sp, std::optional<KeyOriginInfo>& origin, std::string& error)
+{
+    if (sp.empty() || sp.front() != '[') return true;
+    const auto origin_split{Split(sp, ']')};
+    if (origin_split.size() != 2) {
+        error = "key origin: ']' expected";
+        return false;
+    }
+    const auto slash_split{Split(origin_split[0].subspan(1), '/')};
+    if (slash_split[0].size() != 8) {
+        error = strprintf("Fingerprint is not 4 bytes (%u characters instead of 8 characters)", slash_split[0].size());
+        return false;
+    }
+    const std::string fpr_hex{slash_split[0].begin(), slash_split[0].end()};
+    if (!IsHex(fpr_hex)) {
+        error = strprintf("Fingerprint '%s' is not hex", fpr_hex);
+        return false;
+    }
+    const auto fpr_bytes{ParseHex(fpr_hex)};
+    std::vector<KeyPath> path;
+    bool apostrophe{false};
+    if (!ParseKeyPath(slash_split, path, apostrophe, error, /*allow_multipath=*/false)) return false;
+    origin.emplace();
+    std::copy_n(fpr_bytes.begin(), origin->fingerprint.size(), origin->fingerprint.begin());
+    origin->path = path.at(0);
+    sp = origin_split[1];
+    return true;
+}
+
+/** Parse the key in slh(). It is one of:
+ *  - 64 hex characters: a fixed SLH-DSA public key;
+ *  - an extended private key and a path that ends with a hardened step or with *h: the keys made
+ *    from those children. The key before that last step is the node;
+ *  - KEYID:CHAINCODE and one hardened step or *h, the same without the private key: the HASH160
+ *    of the public key of the node and its chain code, in hex. This form needs a key origin.
+ *  An extended public key is refused. */
+std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<const char> sp, FlatSigningProvider& out, MRKeyPlace& place, std::string& error)
+{
+    if (sp.empty()) {
+        error = "no key provided";
+        return nullptr;
+    }
+    std::optional<KeyOriginInfo> origin;
+    if (!ParseMRKeyOrigin(sp, origin, error)) return nullptr;
+    auto split{Split(sp, '/')};
+    const std::string str{split[0].begin(), split[0].end()};
+    if (str.empty()) {
+        error = "no key provided";
+        return nullptr;
+    }
+
+    if (str.size() == 2 * SLHDSAPubKey::SIZE && IsHex(str)) {
+        if (split.size() > 1) {
+            error = "a fixed key has no key path";
+            return nullptr;
+        }
+        const auto bytes{ParseHex(str)};
+        if (origin) place.origins.push_back(*origin);
+        return std::make_unique<SLHConstPubkeyProvider>(key_exp_index++, SLHDSAPubKey{std::span<const uint8_t, SLHDSAPubKey::SIZE>{bytes}}, std::move(origin));
+    }
+
+    // The node, by its identifier or as a private key.
+    const bool by_id{str.find(':') != std::string::npos};
+    CKeyID node_id;
+    ChainCode chaincode;
+    CExtKey extkey;
+    if (by_id) {
+        const std::string id_hex{str.substr(0, str.find(':'))}, chaincode_hex{str.substr(str.find(':') + 1)};
+        if (id_hex.size() != 2 * CKeyID::size() || chaincode_hex.size() != 2 * ChainCode::size() || !IsHex(id_hex) || !IsHex(chaincode_hex)) {
+            error = strprintf("'%s' is not a valid key", str);
+            return nullptr;
+        }
+        if (!origin) {
+            error = "a key identifier needs a key origin";
+            return nullptr;
+        }
+        node_id = CKeyID{uint160{std::span<const unsigned char>{ParseHex(id_hex)}}};
+        chaincode = ChainCode{std::span<const unsigned char>{ParseHex(chaincode_hex)}};
+    } else {
+        extkey = DecodeExtKey(str);
+        if (!extkey.key.IsValid()) {
+            error = DecodeExtPubKey(str).pubkey.IsValid() ? "an extended public key is not allowed" : strprintf("'%s' is not a valid key", str);
+            return nullptr;
+        }
+    }
+
+    // The path to the node, and the last step.
+    bool apostrophe{false};
+    const DeriveType type{ParseDeriveType(split, apostrophe)};
+    std::vector<KeyPath> paths;
+    if (!ParseKeyPath(split, paths, apostrophe, error, /*allow_multipath=*/true)) return nullptr;
+    if (paths.size() != 1) {
+        error = "multipath key expressions are not supported";
+        return nullptr;
+    }
+    KeyPath path{std::move(paths[0])};
+    std::optional<uint32_t> index;
+    if (type == DeriveType::NON_RANGED && !path.empty() && (path.back() >> 31)) {
+        index = path.back();
+        path.pop_back();
+    } else if (type != DeriveType::HARDENED_RANGED) {
+        error = "the key path must end with a hardened step";
+        return nullptr;
+    }
+
+    if (by_id) {
+        if (!path.empty()) {
+            error = "only one step is allowed after the key identifier";
+            return nullptr;
+        }
+        place.ids.push_back(node_id);
+    } else {
+        const CKeyID given_id{extkey.key.GetPubKey().GetID()};
+        place.ids.push_back(given_id);
+        CExtKey node{extkey};
+        for (const uint32_t step : path) {
+            if (!node.Derive(node, step)) {
+                error = "the key cannot be derived";
+                return nullptr;
+            }
+            place.ids.push_back(node.key.GetPubKey().GetID());
+        }
+        KeyOriginInfo from_given;
+        from_given.fingerprint = given_id.fingerprint();
+        from_given.path = path;
+        if (origin) {
+            origin->path.insert(origin->path.end(), path.begin(), path.end());
+            place.origins.push_back(std::move(from_given));
+        } else {
+            origin = std::move(from_given);
+        }
+        node_id = place.ids.back();
+        chaincode = node.chaincode;
+        out.keys.emplace(node_id, node.key);
+    }
+    place.origins.push_back(*origin);
+    return std::make_unique<SLHDerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
+}
+
+/** Parse a leaf of mr(): pk(KEY) with an x-only key as in tr(), or slh(KEY). */
+// NOLINTNEXTLINE(misc-no-recursion)
+std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::vector<MRKeyPlace>& pk_places, std::vector<MRKeyPlace>& slh_places, std::string& error)
+{
+    using namespace script;
+    if (Func("pk", expr)) {
+        std::span<const char> key{expr};
+        if (Const("musig(", key, /*skip=*/false)) {
+            error = "mr(): musig() is not supported";
+            return nullptr;
+        }
+        auto providers{ParsePubkey(key_exp_index, expr, ParseScriptContext::P2TR, out, error)};
+        if (providers.empty()) {
+            error = strprintf("pk(): %s", error);
+            return nullptr;
+        }
+        if (providers.size() > 1) {
+            error = "mr(): multipath key expressions are not supported";
+            return nullptr;
+        }
+        MRKeyPlace& place{pk_places.emplace_back()};
+        std::optional<KeyOriginInfo> origin;
+        std::string ignored;
+        if (ParseMRKeyOrigin(key, origin, ignored) && origin) place.origins.push_back(std::move(*origin));
+        if (const auto extpub{providers[0]->GetRootExtPubKey()}) {
+            place.ids.push_back(extpub->pubkey.GetID());
+        } else if (const auto pubkey{providers[0]->GetRootPubKey()}) {
+            // The script has the key without its sign, so it may be either of two keys.
+            place.ids = XOnlyPubKey{*pubkey}.GetKeyIDs();
+        }
+        for (const CKeyID& id : place.ids) {
+            KeyOriginInfo own;
+            own.fingerprint = id.fingerprint();
+            place.origins.push_back(std::move(own));
+        }
+        return std::make_unique<PKDescriptor>(std::move(providers[0]), /*xonly=*/true);
+    }
+    if (Func("slh", expr)) {
+        auto provider{ParseSLHKey(key_exp_index, expr, out, slh_places.emplace_back(), error)};
+        if (!provider) {
+            error = strprintf("slh(): %s", error);
+            return nullptr;
+        }
+        return std::make_unique<SLHDescriptor>(std::move(provider));
+    }
+    error = "mr(): only pk() and slh() are allowed as leaves";
+    return nullptr;
+}
+
+/** Parse what is inside mr(...): a script tree written as the one of tr(). */
+// NOLINTNEXTLINE(misc-no-recursion)
+std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::string& error)
+{
+    using namespace script;
+    std::vector<std::unique_ptr<DescriptorImpl>> leaves;
+    std::vector<int> depths;
+    std::vector<MRKeyPlace> pk_places, slh_places;
+    /** The path from the top of the tree to the leaf that is being read: false for a left
+     *  branch, true for a right one. */
+    std::vector<bool> branches;
+    while (!expr.empty()) {
+        while (Const("{", expr)) {
+            branches.push_back(false);
+            if (branches.size() > TAPROOT_CONTROL_MAX_NODE_COUNT) {
+                error = strprintf("mr() supports at most %i nesting levels", TAPROOT_CONTROL_MAX_NODE_COUNT);
+                return nullptr;
+            }
+        }
+        auto leaf{ParseMRLeaf(key_exp_index, Expr(expr), out, pk_places, slh_places, error)};
+        if (!leaf) return nullptr;
+        leaves.push_back(std::move(leaf));
+        depths.push_back(branches.size());
+        // One closing brace for every right branch that ends here.
+        while (branches.size() && branches.back()) {
+            if (!Const("}", expr)) {
+                error = "mr(): expected '}' after a leaf";
+                return nullptr;
+            }
+            branches.pop_back();
+        }
+        // At the end of a left branch, a comma and then the right one.
+        if (branches.size() && !branches.back()) {
+            if (!Const(",", expr)) {
+                error = "mr(): expected ',' after a leaf";
+                return nullptr;
+            }
+            branches.back() = true;
+        }
+        if (branches.empty()) break;
+    }
+    if (!branches.empty()) {
+        error = "mr(): expected a leaf";
+        return nullptr;
+    }
+    if (expr.size()) {
+        error = "mr(): expected ')' after the tree";
+        return nullptr;
+    }
+    // BIP 360 allows a tree of one leaf. Its control block is one byte, the same for every such
+    // output, and the output shows nothing but the hash of the script. It is not described here.
+    if (leaves.size() < 2) {
+        error = "mr() needs at least two leaves";
+        return nullptr;
+    }
+    assert(TaprootBuilder::ValidDepths(depths));
+
+    // The public key in pk() is in the script, and an extended public key is in the descriptor.
+    // A quantum computer gets their private keys, and from an extended private key the keys
+    // below it. So none of them may be the node of slh() keys or above it. Nor below it, where
+    // the keys are that the SLH-DSA keys are made from.
+    for (const MRKeyPlace& pk : pk_places) {
+        for (const MRKeyPlace& slh : slh_places) {
+            if (OnOnePath(pk, slh)) {
+                error = "mr(): the key in pk() must not be above, at or below the node of the slh() keys";
+                return nullptr;
+            }
+        }
+    }
+    return std::make_unique<MRDescriptor>(std::move(leaves), std::move(depths));
+}
+
+/** A leaf of a P2MR script tree as pk() or slh(), or nullptr if it is neither. */
+std::unique_ptr<DescriptorImpl> InferMRLeaf(std::span<const unsigned char> script, const SigningProvider& provider)
+{
+    if (script.size() != 34 || script[0] != 32) return nullptr;
+    const auto key{script.subspan(1, 32)};
+    if (script[33] == OP_CHECKSIG) {
+        const XOnlyPubKey xonly{key};
+        if (!xonly.IsFullyValid()) return nullptr;
+        return std::make_unique<PKDescriptor>(InferXOnlyPubkey(xonly, ParseScriptContext::P2TR, provider), /*xonly=*/true);
+    }
+    if (script[33] == OP_CHECKSLHDSA) {
+        const SLHDSAPubKey pubkey{key.first<SLHDSAPubKey::SIZE>()};
+        std::optional<KeyOriginInfo> origin;
+        if (KeyOriginInfo info; provider.GetSLHDSAKeyOrigin(pubkey, info)) origin = std::move(info);
+        return std::make_unique<SLHDescriptor>(std::make_unique<SLHConstPubkeyProvider>(0, pubkey, std::move(origin)));
+    }
+    return nullptr;
+}
+
 std::unique_ptr<DescriptorImpl> InferMultiA(const CScript& script, ParseScriptContext ctx, const SigningProvider& provider)
 {
     auto match = MatchMultiA(script);
@@ -2925,6 +3538,28 @@ std::unique_ptr<DescriptorImpl> InferScript(const CScript& script, ParseScriptCo
         }
     }
 
+    if (txntype == TxoutType::WITNESS_V2_P2MR && ctx == ParseScriptContext::TOP) {
+        // mr() describes a tree that is known and whose leaves are all pk() or slh(). Any other
+        // P2MR output is described by its address, below.
+        const uint256 merkle_root{std::span<const unsigned char>{data[0]}};
+        P2MRSpendData spenddata;
+        if (provider.GetP2MRSpendData(merkle_root, spenddata) && spenddata.merkle_root == merkle_root) {
+            if (const auto tree{InferP2MRTree(spenddata)}; tree && tree->size() >= 2) {
+                std::vector<std::unique_ptr<DescriptorImpl>> leaves;
+                std::vector<int> depths;
+                for (const auto& [depth, leaf_script, leaf_ver] : *tree) {
+                    auto leaf{leaf_ver == TAPROOT_LEAF_TAPSCRIPT ? InferMRLeaf(leaf_script, provider) : nullptr};
+                    if (!leaf) break;
+                    leaves.push_back(std::move(leaf));
+                    depths.push_back(depth);
+                }
+                if (leaves.size() == tree->size()) {
+                    return std::make_unique<MRDescriptor>(std::move(leaves), std::move(depths));
+                }
+            }
+        }
+    }
+
     if (ctx == ParseScriptContext::P2WSH || ctx == ParseScriptContext::P2TR) {
         const auto script_ctx{ctx == ParseScriptContext::P2WSH ? miniscript::MiniscriptContext::P2WSH : miniscript::MiniscriptContext::TAPSCRIPT};
         uint32_t key_exp_index = 0;
@@ -2991,12 +3626,21 @@ bool CheckChecksum(std::span<const char>& sp, bool require_checksum, std::string
     return true;
 }
 
-std::vector<std::unique_ptr<Descriptor>> Parse(std::string_view descriptor, FlatSigningProvider& out, std::string& error, bool require_checksum)
+std::vector<std::unique_ptr<Descriptor>> Parse(std::string_view descriptor, FlatSigningProvider& out, std::string& error, bool require_checksum, bool allow_p2mr)
 {
     std::span<const char> sp{descriptor};
     if (!CheckChecksum(sp, require_checksum, error)) return {};
     uint32_t key_exp_index = 0;
-    auto ret = ParseScript(key_exp_index, sp, ParseScriptContext::TOP, out, error);
+    std::vector<std::unique_ptr<DescriptorImpl>> ret;
+    // mr() is read here and not in ParseScript: it is a top level function only, and where it is
+    // not allowed the answer has to be what it was before mr() existed.
+    std::span<const char> rest{sp};
+    if (auto expr{script::Expr(rest)}; allow_p2mr && script::Func("mr", expr)) {
+        sp = rest;
+        if (auto desc{ParseMR(key_exp_index, expr, out, error)}) ret.push_back(std::move(desc));
+    } else {
+        ret = ParseScript(key_exp_index, sp, ParseScriptContext::TOP, out, error);
+    }
     if (sp.empty() && !ret.empty()) {
         std::vector<std::unique_ptr<Descriptor>> descs;
         descs.reserve(ret.size());
@@ -3110,7 +3754,40 @@ DescriptorCache DescriptorCache::MergeAndDiff(const DescriptorCache& other)
         CacheLastHardenedExtPubKey(lh_xpub_pair.first, lh_xpub_pair.second);
         diff.CacheLastHardenedExtPubKey(lh_xpub_pair.first, lh_xpub_pair.second);
     }
+    for (const auto& [key_exp_pos, pubkeys] : other.m_slhdsa_pubkeys) {
+        for (const auto& [der_index, other_pubkey] : pubkeys) {
+            SLHDSAPubKey pubkey;
+            if (GetCachedSLHDSAPubKey(key_exp_pos, der_index, pubkey)) {
+                if (pubkey != other_pubkey) {
+                    throw std::runtime_error(std::string(__func__) + ": New cached SLH-DSA public key does not match already cached SLH-DSA public key");
+                }
+                continue;
+            }
+            CacheSLHDSAPubKey(key_exp_pos, der_index, other_pubkey);
+            diff.CacheSLHDSAPubKey(key_exp_pos, der_index, other_pubkey);
+        }
+    }
     return diff;
+}
+
+void DescriptorCache::CacheSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const SLHDSAPubKey& pubkey)
+{
+    m_slhdsa_pubkeys[key_exp_pos][der_index] = pubkey;
+}
+
+bool DescriptorCache::GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, SLHDSAPubKey& pubkey) const
+{
+    const auto key_exp_it{m_slhdsa_pubkeys.find(key_exp_pos)};
+    if (key_exp_it == m_slhdsa_pubkeys.end()) return false;
+    const auto der_it{key_exp_it->second.find(der_index)};
+    if (der_it == key_exp_it->second.end()) return false;
+    pubkey = der_it->second;
+    return true;
+}
+
+std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> DescriptorCache::GetCachedSLHDSAPubKeys() const
+{
+    return m_slhdsa_pubkeys;
 }
 
 ExtPubKeyMap DescriptorCache::GetCachedParentExtPubKeys() const

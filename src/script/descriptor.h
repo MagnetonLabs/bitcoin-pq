@@ -6,6 +6,7 @@
 #define BITCOIN_SCRIPT_DESCRIPTOR_H
 
 #include <outputtype.h>
+#include <pqkey.h>
 #include <pubkey.h>
 #include <uint256.h>
 
@@ -34,6 +35,8 @@ private:
     ExtPubKeyMap m_parent_xpubs;
     /** Map key expression index -> last hardened xpub */
     ExtPubKeyMap m_last_hardened_xpubs;
+    /** Map key expression index -> map of (key derivation index -> SLH-DSA public key) */
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> m_slhdsa_pubkeys;
 
 public:
     /** Cache a parent xpub
@@ -81,6 +84,24 @@ public:
     std::unordered_map<uint32_t, ExtPubKeyMap> GetCachedDerivedExtPubKeys() const;
     /** Retrieve all cached last hardened xpubs */
     ExtPubKeyMap GetCachedLastHardenedExtPubKeys() const;
+
+    /** Cache an SLH-DSA public key derived at an index. Such keys cannot be derived from public
+     *  data, so a descriptor without private keys expands them from this cache only.
+     *
+     * @param[in] key_exp_pos Position of the key expression within the descriptor
+     * @param[in] der_index Derivation index of the key
+     * @param[in] pubkey The SLH-DSA public key to cache
+     */
+    void CacheSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const SLHDSAPubKey& pubkey);
+    /** Retrieve a cached SLH-DSA public key derived at an index
+     *
+     * @param[in] key_exp_pos Position of the key expression within the descriptor
+     * @param[in] der_index Derivation index of the key
+     * @param[out] pubkey The SLH-DSA public key to get from cache
+     */
+    bool GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, SLHDSAPubKey& pubkey) const;
+    /** Retrieve all cached SLH-DSA public keys */
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> GetCachedSLHDSAPubKeys() const;
 
     /** Combine another DescriptorCache into this one.
      * Returns a cache containing the items from the other cache unknown to current cache
@@ -217,8 +238,12 @@ struct Descriptor {
  *
  * If a parse error occurs, or the checksum is missing/invalid, or anything
  * else is wrong, an empty vector is returned.
+ *
+ * mr(), the descriptor of P2MR outputs (BIP 360), is read only if `allow_p2mr` is set. Without
+ * it the function behaves as it did before mr() existed. Callers set it when the pq deployment
+ * is active, and when they read a descriptor that this software wrote.
  */
-std::vector<std::unique_ptr<Descriptor>> Parse(std::string_view descriptor, FlatSigningProvider& out, std::string& error, bool require_checksum = false);
+std::vector<std::unique_ptr<Descriptor>> Parse(std::string_view descriptor, FlatSigningProvider& out, std::string& error, bool require_checksum = false, bool allow_p2mr = false);
 
 /** Get the checksum for a `descriptor`.
  *

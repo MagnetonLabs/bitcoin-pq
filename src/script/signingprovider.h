@@ -9,6 +9,7 @@
 #include <addresstype.h>
 #include <attributes.h>
 #include <key.h>
+#include <pqkey.h>
 #include <pubkey.h>
 #include <script/keyorigin.h>
 #include <script/script.h>
@@ -163,6 +164,26 @@ public:
  */
 std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferTaprootTree(const TaprootSpendData& spenddata, const XOnlyPubKey& output);
 
+/** What is needed to spend a P2MR (BIP 360) output through its script tree. */
+struct P2MRSpendData
+{
+    /** The Merkle root of the script tree, which is the witness program. */
+    uint256 merkle_root;
+    /** Map from (script, leaf_version) to the control block of that leaf: the control byte
+     *  followed by the Merkle path. A script that is in the tree twice has its shortest one. */
+    std::map<std::pair<std::vector<unsigned char>, int>, std::vector<unsigned char>> scripts;
+};
+
+/** Build the spending data of a P2MR script tree from its leaves, given as (depth, script,
+ *  leaf_ver) tuples in the order of a depth-first traversal. Returns std::nullopt if that is
+ *  not a tree. */
+std::optional<P2MRSpendData> BuildP2MRTree(const std::vector<std::tuple<int, std::vector<unsigned char>, int>>& leaves);
+
+/** Given a P2MRSpendData, reconstruct its script tree as BuildP2MRTree takes it (the order of
+ *  two siblings is not known, and does not matter). Returns std::nullopt if the data does not
+ *  match its Merkle root or is incomplete. */
+std::optional<std::vector<std::tuple<int, std::vector<unsigned char>, int>>> InferP2MRTree(const P2MRSpendData& spenddata);
+
 /** An interface to be implemented by keystores that support signing. */
 class SigningProvider
 {
@@ -176,6 +197,9 @@ public:
     virtual bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const { return false; }
     virtual bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const { return false; }
     virtual bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const { return false; }
+    virtual bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const { return false; }
+    virtual bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const { return false; }
+    virtual bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const { return false; }
     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
     virtual void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const {}
@@ -224,6 +248,9 @@ public:
     bool GetKeyOrigin(const CKeyID& keyid, KeyOriginInfo& info) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
+    bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -240,6 +267,9 @@ struct FlatSigningProvider final : public SigningProvider
     std::map<XOnlyPubKey, TaprootBuilder> tr_trees; /** Map from output key to Taproot tree (which can then make the TaprootSpendData */
     std::map<CPubKey, std::vector<CPubKey>> aggregate_pubkeys; /** MuSig2 aggregate pubkeys */
     std::map<uint256, MuSig2SecNonce>* musig2_secnonces{nullptr};
+    std::map<uint256, P2MRSpendData> mr_trees; /** Map from Merkle root to the P2MR script tree */
+    std::map<SLHDSAPubKey, SLHDSAKey> slh_keys;
+    std::map<SLHDSAPubKey, KeyOriginInfo> slh_origins;
 
     bool GetCScript(const CScriptID& scriptid, CScript& script) const override;
     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
@@ -248,6 +278,9 @@ struct FlatSigningProvider final : public SigningProvider
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
+    bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -346,6 +379,9 @@ public:
     bool GetKey(const CKeyID& keyid, CKey& key) const override;
     bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const override;
     bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const override;
+    bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
+    bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
+    bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
 };
 
 #endif // BITCOIN_SCRIPT_SIGNINGPROVIDER_H

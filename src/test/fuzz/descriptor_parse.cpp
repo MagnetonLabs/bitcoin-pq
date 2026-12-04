@@ -11,8 +11,24 @@
 #include <util/chaintype.h>
 #include <util/strencodings.h>
 
+#include <optional>
+#include <string>
+#include <string_view>
+
 //! The converter of mocked descriptors, needs to be initialized when the target is.
 MockedDescriptorConverter MOCKED_DESC_CONVERTER;
+
+//! Making an SLH-DSA key from a private key takes about 10 ms, a thousand times more than a
+//! secp256k1 key. Whether a descriptor has more slh() keys than are useful to try.
+static bool HasTooManySLHKeys(std::string_view descriptor)
+{
+    static constexpr std::string_view SLH{"slh("};
+    int count{0};
+    for (size_t pos{descriptor.find(SLH)}; pos != std::string_view::npos; pos = descriptor.find(SLH, pos + SLH.size())) {
+        if (++count > 2) return true;
+    }
+    return false;
+}
 
 /** Test a successfully parsed descriptor. */
 static void TestDescriptor(const Descriptor& desc, FlatSigningProvider& sig_provider, std::string& dummy, std::optional<bool>& is_ranged, std::optional<bool>& is_solvable)
@@ -90,12 +106,15 @@ FUZZ_TARGET(mocked_descriptor_parse, .init = initialize_mocked_descriptor_parse)
         if (IsTooExpensive(MakeUCharSpan(*descriptor))) return;
         FlatSigningProvider signing_provider;
         std::string error;
-        const auto desc = Parse(*descriptor, signing_provider, error);
-        std::optional<bool> is_ranged;
-        std::optional<bool> is_solvable;
-        for (const auto& d : desc) {
-            assert(d);
-            TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
+        for (const bool allow_p2mr : {false, true}) {
+            if (allow_p2mr && HasTooManySLHKeys(*descriptor)) continue;
+            const auto desc = Parse(*descriptor, signing_provider, error, /*require_checksum=*/false, allow_p2mr);
+            std::optional<bool> is_ranged;
+            std::optional<bool> is_solvable;
+            for (const auto& d : desc) {
+                assert(d);
+                TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
+            }
         }
     }
 }
@@ -107,13 +126,18 @@ FUZZ_TARGET(descriptor_parse, .init = initialize_descriptor_parse)
     const std::string descriptor(buffer.begin(), buffer.end());
     FlatSigningProvider signing_provider;
     std::string error;
-    for (const bool require_checksum : {true, false}) {
-        const auto desc = Parse(descriptor, signing_provider, error, require_checksum);
-        std::optional<bool> is_ranged;
-        std::optional<bool> is_solvable;
-        for (const auto& d : desc) {
-            assert(d);
-            TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
+    for (const bool allow_p2mr : {false, true}) {
+        if (allow_p2mr && HasTooManySLHKeys(descriptor)) continue;
+        for (const bool require_checksum : {true, false}) {
+            const auto desc = Parse(descriptor, signing_provider, error, require_checksum, allow_p2mr);
+            // mr() is read only where it is allowed.
+            assert(allow_p2mr || !descriptor.starts_with("mr(") || desc.empty());
+            std::optional<bool> is_ranged;
+            std::optional<bool> is_solvable;
+            for (const auto& d : desc) {
+                assert(d);
+                TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
+            }
         }
     }
 }

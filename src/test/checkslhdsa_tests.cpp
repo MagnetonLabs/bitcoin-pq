@@ -41,11 +41,11 @@ struct SpendResult {
     ScriptError err;
 };
 
-struct SLHDSAKey {
+struct SLHDSATestKey {
     std::array<uint8_t, slhdsa::SECRET_KEY_SIZE> sk;
     std::array<uint8_t, slhdsa::PUBLIC_KEY_SIZE> pk;
 
-    explicit SLHDSAKey(uint8_t seed)
+    explicit SLHDSATestKey(uint8_t seed)
     {
         const std::array<uint8_t, slhdsa::N> sk_seed{seed, 1}, sk_prf{seed, 2}, pk_seed{seed, 3};
         slhdsa::KeyGenInternal(sk_seed, sk_prf, pk_seed, sk, pk);
@@ -54,9 +54,9 @@ struct SLHDSAKey {
     valtype PubKey() const { return {pk.begin(), pk.end()}; }
 };
 
-const SLHDSAKey& Key()
+const SLHDSATestKey& Key()
 {
-    static const SLHDSAKey key{1};
+    static const SLHDSATestKey key{1};
     return key;
 }
 
@@ -131,7 +131,7 @@ struct P2MRSpend {
     uint256 SigHash(uint8_t hash_type, uint8_t key_version) const { return SigHash(hash_type, key_version, prevout); }
 
     //! An SLH-DSA signature for the input, followed by the hash type unless that is SIGHASH_DEFAULT.
-    valtype Sign(const SLHDSAKey& key, uint8_t hash_type = SIGHASH_DEFAULT, uint8_t key_version = SLHDSA_KEY_VERSION) const
+    valtype Sign(const SLHDSATestKey& key, uint8_t hash_type = SIGHASH_DEFAULT, uint8_t key_version = SLHDSA_KEY_VERSION) const
     {
         std::array<uint8_t, slhdsa::SIGNATURE_SIZE> signature;
         BOOST_REQUIRE(slhdsa::Sign(SigHash(hash_type, key_version), key.sk, /*ctx=*/{}, /*addrnd=*/{}, signature));
@@ -209,7 +209,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures)
         spend.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG, "bit flipped at " + util::ToString(pos));
     }
 
-    spend.CheckInvalid({spend.Sign(SLHDSAKey{2})}, SCRIPT_ERR_SLHDSA_SIG, "signature by another key");
+    spend.CheckInvalid({spend.Sign(SLHDSATestKey{2})}, SCRIPT_ERR_SLHDSA_SIG, "signature by another key");
     spend.CheckInvalid({valtype(slhdsa::SIGNATURE_SIZE, 0)}, SCRIPT_ERR_SLHDSA_SIG, "zero signature");
 
     // The message of a BIP 342 signature (key version 0) is not the message of OP_CHECKSLHDSA.
@@ -833,7 +833,7 @@ BOOST_AUTO_TEST_CASE(sigcache_bound_to_key_and_message)
         return VerifyScript(signed_tx.vin[0].scriptSig, spend.prevout.scriptPubKey, &signed_tx.vin[0].scriptWitness, PQ_FLAGS, checker);
     };
     BOOST_CHECK(verify(sig, Key().PubKey())); // now in the cache
-    BOOST_CHECK_MESSAGE(!verify(sig, SLHDSAKey{2}.PubKey()), "cached signature accepted for another public key");
+    BOOST_CHECK_MESSAGE(!verify(sig, SLHDSATestKey{2}.PubKey()), "cached signature accepted for another public key");
     spend.tx.vout[0].nValue -= 1;
     BOOST_CHECK_MESSAGE(!verify(sig, Key().PubKey()), "cached signature accepted for another transaction");
 }

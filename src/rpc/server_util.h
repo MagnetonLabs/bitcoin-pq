@@ -44,6 +44,10 @@ PeerManager& EnsurePeerman(const node::NodeContext& node);
 AddrMan& EnsureAddrman(const node::NodeContext& node);
 AddrMan& EnsureAnyAddrman(const std::any& context);
 
+/** Whether the rules of the pq deployment (P2MR outputs and their signatures) apply to the next
+ *  block. RPCs read mr() descriptors only then. */
+bool P2MRActive(const std::any& context);
+
 /** Return an empty block index on top of the tip, with height, time and nBits set */
 void NextEmptyBlockIndex(CBlockIndex& tip, const Consensus::Params& consensusParams, CBlockIndex& next_index);
 

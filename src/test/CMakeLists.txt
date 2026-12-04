@@ -77,6 +77,7 @@ add_executable(test_bitcoin
   node_init_tests.cpp
   node_warnings_tests.cpp
   orphanage_tests.cpp
+  p2mr_descriptor_tests.cpp
   p2mr_tests.cpp
   pcp_tests.cpp
   peerman_tests.cpp

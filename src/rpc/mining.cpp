@@ -212,10 +212,10 @@ static UniValue generateBlocks(ChainstateManager& chainman, Mining& miner, const
     return blockHashes;
 }
 
-static bool getScriptFromDescriptor(std::string_view descriptor, CScript& script, std::string& error)
+static bool getScriptFromDescriptor(std::string_view descriptor, CScript& script, std::string& error, bool allow_p2mr)
 {
     FlatSigningProvider key_provider;
-    const auto descs = Parse(descriptor, key_provider, error, /* require_checksum = */ false);
+    const auto descs = Parse(descriptor, key_provider, error, /* require_checksum = */ false, allow_p2mr);
     if (descs.empty()) return false;
     if (descs.size() > 1) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Multipath descriptor not accepted");
@@ -272,7 +272,7 @@ static RPCMethod generatetodescriptor()
 
     CScript coinbase_output_script;
     std::string error;
-    if (!getScriptFromDescriptor(self.Arg<std::string_view>("descriptor"), coinbase_output_script, error)) {
+    if (!getScriptFromDescriptor(self.Arg<std::string_view>("descriptor"), coinbase_output_script, error, P2MRActive(request.context))) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
     }
 
@@ -366,7 +366,7 @@ static RPCMethod generateblock()
     CScript coinbase_output_script;
     std::string error;
 
-    if (!getScriptFromDescriptor(address_or_descriptor, coinbase_output_script, error)) {
+    if (!getScriptFromDescriptor(address_or_descriptor, coinbase_output_script, error, P2MRActive(request.context))) {
         const auto destination = DecodeDestination(address_or_descriptor);
         if (!IsValidDestination(destination)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address or descriptor");

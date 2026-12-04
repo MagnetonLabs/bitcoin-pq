@@ -2449,9 +2449,10 @@ static RPCMethod scantxoutset()
         CAmount total_in = 0;
 
         // loop through the scan objects
+        const bool p2mr_active{P2MRActive(request.context)};
         for (const UniValue& scanobject : scanobjects->get_array().getValues()) {
             FlatSigningProvider provider;
-            auto scripts = EvalDescriptorStringOrObject(scanobject, provider);
+            auto scripts = EvalDescriptorStringOrObject(scanobject, provider, /*expand_priv=*/false, p2mr_active);
             for (CScript& script : scripts) {
                 std::string inferred = InferDescriptor(script, provider)->ToString();
                 needles.emplace(script);
@@ -2684,9 +2685,10 @@ static RPCMethod scanblocks()
 
         // loop through the scan objects, add scripts to the needle_set
         GCSFilter::ElementSet needle_set;
+        const bool p2mr_active{P2MRActive(request.context)};
         for (const UniValue& scanobject : scanobjects->get_array().getValues()) {
             FlatSigningProvider provider;
-            std::vector<CScript> scripts = EvalDescriptorStringOrObject(scanobject, provider);
+            std::vector<CScript> scripts = EvalDescriptorStringOrObject(scanobject, provider, /*expand_priv=*/false, p2mr_active);
             for (const CScript& script : scripts) {
                 needle_set.emplace(script.begin(), script.end());
             }
@@ -2843,9 +2845,10 @@ static RPCMethod getdescriptoractivity()
     std::set<CScript> scripts_to_watch;
 
     // Determine scripts to watch.
+    const bool p2mr_active{P2MRActive(request.context)};
     for (const UniValue& scanobject : request.params[1].get_array().getValues()) {
         FlatSigningProvider provider;
-        std::vector<CScript> scripts = EvalDescriptorStringOrObject(scanobject, provider);
+        std::vector<CScript> scripts = EvalDescriptorStringOrObject(scanobject, provider, /*expand_priv=*/false, p2mr_active);
 
         for (const CScript& script : scripts) {
             scripts_to_watch.insert(script);
