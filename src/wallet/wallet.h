@@ -677,6 +677,13 @@ public:
     /** That kind of leaf while the P2MR rules are active. Nothing while they are not: a P2MR
      *  output is then one that this wallet does not spend. */
     std::optional<common::P2MRLeaf> P2MRSpendLeaf() const { return IsP2MRActive() ? std::optional{m_p2mr_leaf} : std::nullopt; }
+
+    /** Show that this wallet can spend from a P2MR address through a Schnorr leaf and through an
+     *  SLH-DSA leaf: it signs a spend of an output that does not exist through each kind of
+     *  leaf, and checks both against the P2MR rules. The wallet must be unlocked.
+     *
+     *  migratetop2mr asks this of each address before it sends coins there. */
+    util::Result<void> VerifyP2MRSpendable(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Sign the tx given the input coins and sighash. */
     bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const;

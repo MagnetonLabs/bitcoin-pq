@@ -24,6 +24,10 @@
 
 #include <univalue.h>
 
+#include <list>
+#include <span>
+#include <tuple>
+
 using common::FeeModeFromString;
 using common::FeeModesDetail;
 using common::InvalidEstimateModeErrorMessage;
@@ -1583,6 +1587,196 @@ RPCMethod sendall()
             }
 
             return FinishTransaction(pwallet, options, rawTx);
+        }
+    };
+}
+
+RPCMethod migratetop2mr()
+{
+    return RPCMethod{"migratetop2mr",
+        "Move the coins of this wallet to P2MR (BIP 360) addresses of this wallet.\n"
+        "Without dry_run=false nothing is sent, and the result says which transactions would be made.\n"
+        "Only confirmed coins that are not locked are moved, and only coins that are worth a transaction of their own\n"
+        "at the fee rate. Each transaction pays to one new P2MR address of the wallet.\n"
+        "Before a transaction is made, the wallet signs a spend from that address through the Schnorr leaf and one through\n"
+        "the SLH-DSA leaf, and checks both. The call stops at the first transaction that cannot be made.\n"
+        "The wallet needs P2MR addresses (createwalletdescriptor \"p2mr\") and must be unlocked.\n",
+        {
+            {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",
+                {
+                    {"dry_run", RPCArg::Type::BOOL, RPCArg::Default{true}, "Send nothing, and say what would be sent."},
+                    {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::DefaultHint{"not set, fall back to wallet fee estimation"}, "Specify a fee rate in " + CURRENCY_ATOM + "/vB."},
+                    {"max_inputs", RPCArg::Type::NUM, RPCArg::Default{200}, "The largest number of coins that one transaction spends."},
+                },
+                RPCArgOptions{.oneline_description="options"}},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::ARR, "transactions", "The transactions, in the order in which they are made",
+                    {
+                        {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::STR_HEX, "txid", /*optional=*/true, "The transaction id. Not in a dry run."},
+                                {RPCResult::Type::NUM, "inputs", "The number of coins that the transaction spends"},
+                                {RPCResult::Type::STR_AMOUNT, "amount", "The amount in " + CURRENCY_UNIT + " that arrives at the address"},
+                                {RPCResult::Type::STR_AMOUNT, "fee", "The fee in " + CURRENCY_UNIT},
+                                {RPCResult::Type::STR, "address", "The P2MR address that the transaction pays to"},
+                            }},
+                    }},
+                {RPCResult::Type::NUM, "remaining", "The number of coins of the wallet that are not at a P2MR address after these transactions"},
+                {RPCResult::Type::BOOL, "complete", "Whether no such coin remains"},
+                {RPCResult::Type::BOOL, "dry_run", "Whether nothing was sent"},
+                {RPCResult::Type::STR, "error", /*optional=*/true, "Why the call stopped before it had made all transactions"},
+            }
+        },
+        RPCExamples{
+            "\nSee what would be sent\n"
+            + HelpExampleCli("migratetop2mr", "") +
+            "\nMove the coins, at most 100 in a transaction, at a fee rate of 2 " + CURRENCY_ATOM + "/vB\n"
+            + HelpExampleCli("-named migratetop2mr", "dry_run=false max_inputs=100 fee_rate=2")
+            + HelpExampleRpc("migratetop2mr", "{\"dry_run\": false}")
+        },
+        [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+        {
+            std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
+            if (!pwallet) return UniValue::VNULL;
+            // Make sure the results are valid at least up to the most recent block
+            // the user could have gotten from another RPC command prior to now
+            pwallet->BlockUntilSyncedToCurrentChain();
+
+            const UniValue options{request.params[0].isNull() ? UniValue::VOBJ : request.params[0]};
+            RPCTypeCheckObj(options,
+                {
+                    {"dry_run", UniValueType(UniValue::VBOOL)},
+                    {"fee_rate", UniValueType()}, // will be checked by AmountFromValue() in SetFeeEstimateMode()
+                    {"max_inputs", UniValueType(UniValue::VNUM)},
+                },
+                /*fAllowNull=*/true, /*fStrict=*/true);
+            const bool dry_run{options.exists("dry_run") ? options["dry_run"].get_bool() : true};
+            const int64_t max_inputs{options.exists("max_inputs") ? options["max_inputs"].getInt<int64_t>() : 200};
+            if (max_inputs < 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "max_inputs must be at least 1");
+
+            if (!pwallet->IsP2MRActive()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active");
+            }
+            if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "Error: Private keys are disabled for this wallet");
+            }
+
+            CCoinControl fee_control;
+            SetFeeEstimateMode(*pwallet, fee_control, /*conf_target=*/NullUniValue, /*estimate_mode=*/NullUniValue, options["fee_rate"], /*override_min_fee=*/false);
+            const CFeeRate fee_rate{GetMinimumFeeRate(*pwallet, fee_control).fee_rate};
+            if (fee_control.m_feerate && fee_rate > *fee_control.m_feerate) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Fee rate (%s) is lower than the minimum fee rate setting (%s).",
+                    fee_control.m_feerate->ToString(FeeRateFormat::SAT_VB), fee_rate.ToString(FeeRateFormat::SAT_VB)));
+            }
+
+            LOCK(pwallet->cs_wallet);
+            if (!pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no P2MR addresses. Make them with createwalletdescriptor \"p2mr\" first.");
+            }
+            EnsureWalletIsUnlocked(*pwallet);
+
+            // A transaction with one P2MR output and no input: its size, and the least amount
+            // that its output may hold.
+            const CTxOut p2mr_output{0, GetScriptForDestination(WitnessV2P2MR{uint256::ZERO})};
+            const int64_t empty_tx_bytes{10 + 1 + int64_t(GetSerializeSize(p2mr_output))};
+            const CAmount dust{GetDustThreshold(p2mr_output, pwallet->chain().relayDustFee())};
+
+            // The coins of the wallet that are not at a P2MR address, and of those the ones to
+            // move: confirmed, not locked, spendable, and each worth a transaction of its own.
+            // So every transaction below can be made, however the coins fall into it.
+            CCoinControl list_control;
+            list_control.m_min_depth = 0;
+            list_control.m_include_unsafe_inputs = true;
+            list_control.m_avoid_address_reuse = false;
+            CoinFilterParams list_params;
+            list_params.skip_locked = false;
+            list_params.include_immature_coinbase = true;
+            int64_t remaining{0};
+            std::vector<COutput> movable;
+            for (const COutput& coin : AvailableCoins(*pwallet, &list_control, fee_rate, list_params).All()) {
+                if (coin.txout.scriptPubKey.IsPayToMerkleRoot()) continue;
+                ++remaining;
+                if (coin.depth < 1 || coin.input_bytes < 0 || pwallet->IsLockedCoin(coin.outpoint)) continue;
+                if (const CWalletTx* wtx{pwallet->GetWalletTx(coin.outpoint.hash)}; !wtx || pwallet->IsTxImmatureCoinBase(*wtx)) continue;
+                if (coin.txout.nValue - fee_rate.GetFee(empty_tx_bytes + coin.input_bytes) < dust) continue;
+                movable.push_back(coin);
+            }
+            // The oldest coins first, and the same order in every call.
+            std::ranges::sort(movable, [](const COutput& a, const COutput& b) {
+                return std::tie(b.depth, a.outpoint) < std::tie(a.depth, b.outpoint);
+            });
+
+            UniValue transactions{UniValue::VARR};
+            std::string error;
+            // The addresses that the transactions pay to. One that no transaction was sent to
+            // is given back to the wallet, the last one first.
+            std::list<ReserveDestination> reserved;
+            for (size_t first{0}; first < movable.size() && error.empty(); first += max_inputs) {
+                const std::span chunk{std::span{movable}.subspan(first, std::min<size_t>(max_inputs, movable.size() - first))};
+
+                ReserveDestination& reserve{reserved.emplace_back(pwallet.get(), OutputType::P2MR)};
+                const auto dest{reserve.GetReservedDestination(/*internal=*/true)};
+                if (!dest) {
+                    error = util::ErrorString(dest).original;
+                    break;
+                }
+                // No coin goes to an address before the wallet has shown that it can spend from it.
+                if (const auto spendable{pwallet->VerifyP2MRSpendable(*dest)}; !spendable) {
+                    error = util::ErrorString(spendable).original;
+                    break;
+                }
+
+                CCoinControl coin_control{fee_control};
+                coin_control.m_allow_other_inputs = false;
+                // There is no change. Naming the address for it keeps the wallet from taking
+                // another address for change that it then does not use.
+                coin_control.destChange = *dest;
+                CAmount total{0};
+                for (const COutput& coin : chunk) {
+                    coin_control.Select(coin.outpoint);
+                    total += coin.txout.nValue;
+                }
+                // All of it to the one address; the fee is taken from the amount.
+                const std::vector<CRecipient> recipients{{*dest, total, /*fSubtractFeeFromAmount=*/true}};
+                const auto created{CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, coin_control, /*sign=*/!dry_run)};
+                if (!created) {
+                    error = util::ErrorString(created).original;
+                    break;
+                }
+                const CTransactionRef& tx{created->tx};
+                if (tx->vout.size() != 1 || tx->vin.size() != chunk.size() || tx->vout[0].scriptPubKey != GetScriptForDestination(*dest)) {
+                    error = "The transaction is not the one that was asked for";
+                    break;
+                }
+
+                UniValue entry{UniValue::VOBJ};
+                if (!dry_run) {
+                    pwallet->CommitTransaction(tx, /*replaces_txid=*/{}, /*comment=*/{}, /*comment_to=*/{});
+                    reserve.KeepDestination();
+                    entry.pushKV("txid", tx->GetHash().GetHex());
+                }
+                entry.pushKV("inputs", tx->vin.size());
+                entry.pushKV("amount", ValueFromAmount(tx->vout[0].nValue));
+                entry.pushKV("fee", ValueFromAmount(created->fee));
+                entry.pushKV("address", EncodeDestination(*dest));
+                transactions.push_back(std::move(entry));
+                remaining -= tx->vin.size();
+            }
+            while (!reserved.empty()) reserved.pop_back();
+
+            // Nothing was done: say why, as an error.
+            if (!error.empty() && transactions.empty()) throw JSONRPCError(RPC_WALLET_ERROR, error);
+
+            UniValue result{UniValue::VOBJ};
+            result.pushKV("transactions", std::move(transactions));
+            result.pushKV("remaining", remaining);
+            result.pushKV("complete", remaining == 0);
+            result.pushKV("dry_run", dry_run);
+            if (!error.empty()) result.pushKV("error", error);
+            return result;
         }
     };
 }

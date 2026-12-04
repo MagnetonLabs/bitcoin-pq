@@ -143,6 +143,7 @@ BASE_SCRIPTS = [
     'feature_assumevalid.py',
     'wallet_taproot.py',
     'wallet_p2mr.py',
+    'wallet_p2mr_migrate.py',
     'feature_bip68_sequence.py',
     'rpc_packages.py',
     'rpc_bind.py --ipv4',

@@ -158,5 +158,72 @@ BOOST_AUTO_TEST_CASE(p2mr_descriptor_manager_keeps_no_master_key)
     BOOST_CHECK(taproot.HasPrivKey(master_id));
 }
 
+BOOST_AUTO_TEST_CASE(verify_p2mr_spendable)
+{
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    wallet.m_keypool_size = 2;
+    LOCK(wallet.cs_wallet);
+
+    const auto error_for{[&](const CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) {
+        const auto result{wallet.VerifyP2MRSpendable(dest)};
+        return result ? std::string{} : util::ErrorString(result).original;
+    }};
+    //! The address of the first output script of a descriptor that is added to the wallet.
+    const auto address_of{[&](const std::string& descriptor) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) {
+        FlatSigningProvider keys;
+        std::string error;
+        auto parsed{Parse(descriptor, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+        BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
+        const bool ranged{parsed.at(0)->IsRange()};
+        WalletDescriptor w_desc{std::move(parsed.at(0)), /*creation_time=*/0, /*range_start=*/0, /*range_end=*/ranged ? 1 : 0, /*next_index=*/0};
+        auto added{wallet.AddWalletDescriptor(w_desc, keys, /*label=*/"", /*internal=*/false)};
+        BOOST_REQUIRE(added);
+        const auto scripts{added->get().GetScriptPubKeys()};
+        BOOST_REQUIRE(!scripts.empty());
+        CTxDestination dest;
+        BOOST_REQUIRE(ExtractDestination(*scripts.begin(), dest));
+        return dest;
+    }};
+
+    // The wallet's own addresses, for receiving and for change: both leaves sign.
+    WalletBatch batch{wallet.GetDatabase()};
+    for (const bool internal : {false, true}) {
+        DescriptorScriptPubKeyMan& spkm{wallet.SetupDescriptorScriptPubKeyMan(batch, master, OutputType::P2MR, internal)};
+        for (int i{0}; i < 2; ++i) {
+            const auto dest{spkm.GetNewDestination(OutputType::P2MR)};
+            BOOST_REQUIRE(dest);
+            BOOST_CHECK(std::holds_alternative<WitnessV2P2MR>(*dest));
+            BOOST_CHECK_EQUAL(error_for(*dest), "");
+        }
+    }
+
+    // Not a P2MR address, though the wallet has the key.
+    DescriptorScriptPubKeyMan& taproot{wallet.SetupDescriptorScriptPubKeyMan(batch, master, OutputType::BECH32M, /*internal=*/false)};
+    const CTxDestination other{*Assert(taproot.GetNewDestination(OutputType::BECH32M))};
+    BOOST_CHECK_EQUAL(error_for(other), strprintf("%s is not a P2MR address", EncodeDestination(other)));
+
+    // A P2MR address that is not the wallet's.
+    const CTxDestination foreign{WitnessV2P2MR{uint256::ONE}};
+    BOOST_CHECK_EQUAL(error_for(foreign), strprintf("The wallet cannot spend from %s through the Schnorr leaf", EncodeDestination(foreign)));
+
+    // Addresses with one leaf that the wallet has the key of. Neither is one to move coins to.
+    const std::string slh_public{"1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"};
+    const CTxDestination schnorr_only{address_of("mr({pk(" + EncodeSecret(GenerateRandomKey()) + "),slh(" + slh_public + ")})")};
+    BOOST_CHECK_EQUAL(error_for(schnorr_only), strprintf("The wallet cannot spend from %s through the SLH-DSA leaf", EncodeDestination(schnorr_only)));
+
+    CExtKey other_master;
+    other_master.SetSeed(std::array<std::byte, 32>{std::byte{1}});
+    const XOnlyPubKey xonly{GenerateRandomKey().GetPubKey()};
+    const CTxDestination slhdsa_only{address_of("mr({pk(" + HexStr(xonly) + "),slh(" + EncodeExtKey(other_master) + "/*h)})")};
+    BOOST_CHECK_EQUAL(error_for(slhdsa_only), strprintf("The wallet cannot spend from %s through the Schnorr leaf", EncodeDestination(slhdsa_only)));
+
+    // With both keys it is.
+    const CTxDestination both{address_of("mr({pk(" + EncodeSecret(GenerateRandomKey()) + "),slh(" + EncodeExtKey(other_master) + "/7h/*h)})")};
+    BOOST_CHECK_EQUAL(error_for(both), "");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

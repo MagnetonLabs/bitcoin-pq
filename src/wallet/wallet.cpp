@@ -30,6 +30,7 @@
 #include <node/types.h>
 #include <outputtype.h>
 #include <policy/feerate.h>
+#include <policy/policy.h>
 #include <policy/truc_policy.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -2224,6 +2225,49 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
 
     // At this point, one input was not fully signed otherwise we would have exited already
     return false;
+}
+
+util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) const
+{
+    AssertLockHeld(cs_wallet);
+    if (!std::holds_alternative<WitnessV2P2MR>(dest)) {
+        return util::Error{Untranslated(strprintf("%s is not a P2MR address", EncodeDestination(dest)))};
+    }
+    const CScript script{GetScriptForDestination(dest)};
+
+    // The spend of an output that does not exist, to an output that cannot be spent.
+    const CAmount amount{COIN};
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    spend.vout.emplace_back(CAmount{0}, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{spend.vin[0].prevout, Coin{CTxOut{amount, script}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
+
+    struct Kind { common::P2MRLeaf leaf; opcodetype opcode; const char* name; };
+    for (const Kind& kind : {Kind{common::P2MRLeaf::SCHNORR, OP_CHECKSIG, "Schnorr"}, Kind{common::P2MRLeaf::SLHDSA, OP_CHECKSLHDSA, "SLH-DSA"}}) {
+        CMutableTransaction tx{spend};
+        const SignOptions options{.sighash_type = SIGHASH_DEFAULT, .p2mr_active = true, .p2mr_leaf = kind.leaf};
+        std::map<int, bilingual_str> input_errors;
+        bool is_signed{false};
+        for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+            if (spk_man->SignTransaction(tx, coins, options, input_errors)) {
+                is_signed = true;
+                break;
+            }
+        }
+        // The signer has checked the witness. This check is the one that the migration relies
+        // on: the witness is for a leaf of this kind, and it satisfies the rules.
+        const auto& witness{tx.vin[0].scriptWitness.stack};
+        bool valid{is_signed && witness.size() == 3 && !witness[1].empty() && witness[1].back() == kind.opcode};
+        if (valid) {
+            PrecomputedTransactionData txdata;
+            txdata.Init(tx, {CTxOut{amount, script}}, /*force=*/true);
+            valid = VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), MutableTransactionSignatureChecker(&tx, 0, amount, txdata, MissingDataBehavior::FAIL));
+        }
+        if (!valid) {
+            return util::Error{Untranslated(strprintf("The wallet cannot spend from %s through the %s leaf", EncodeDestination(dest), kind.name))};
+        }
+    }
+    return {};
 }
 
 std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed) const
