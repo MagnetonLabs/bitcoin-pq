@@ -12,7 +12,7 @@ the supply schedule, is unchanged.
 | Part | Rule set | State |
 |---|---|---|
 | 1 | Pay-to-Merkle-Root outputs (P2MR, [BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) v0.12.1) | Implemented |
-| 2 | Post-quantum signature opcodes (SLH-DSA, FIPS 205) | Not implemented yet |
+| 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 
 ## Deployment
 
@@ -28,8 +28,9 @@ The rules are one version bits deployment named `pq` (bit 3).
 rest of the network does not would reject blocks that everyone else accepts.
 
 `getdeploymentinfo` lists the deployment, except where it is never active: there its output is the
-same as Bitcoin Core's. While the deployment is active for a block, the script verification flag
-`SCRIPT_VERIFY_P2MR` (shown as `P2MR`) is part of that block's consensus flags.
+same as Bitcoin Core's. While the deployment is active for a block, the script verification flags
+`SCRIPT_VERIFY_P2MR` and `SCRIPT_VERIFY_SLHDSA` (shown as `P2MR` and `SLHDSA`) are part of that
+block's consensus flags. The second has no effect without the first.
 
 The rules are a soft fork: every spend that is valid with them is valid without them. While the
 deployment is not active, a node behaves as Bitcoin Core v32.1 does:
@@ -124,9 +125,9 @@ sign for one either; while the deployment is active it checks an input that spen
 against these rules and leaves its witness as it is. `signrawtransactionwithwallet` and PSBTs do
 not do that yet: they treat the input as an undefined witness program and remove its witness.
 
-Until part 2 exists, the only
-signatures available in a P2MR leaf are the Schnorr signatures of BIP 340, so a P2MR output today
-removes the exposed Taproot output key but is not yet secured by a post-quantum signature.
+No program in this repository creates SLH-DSA keys or signatures for transactions. The functions
+exist (`src/crypto/slhdsa.h`, and `test/functional/test_framework/slhdsa.py` for tests), but no RPC
+or wallet calls them.
 
 ### Tests
 
@@ -142,3 +143,125 @@ removes the exposed Taproot output key but is not yet secured by a post-quantum 
 | Activation through version bits: the last block before, the first block with the rules, and that block disconnected | `test/functional/feature_p2mr.py` |
 | A P2MR output spent together with an output of another type | `test/functional/feature_p2mr.py` |
 | Upstream behaviour with the deployment off | `test/functional/feature_taproot.py`, `test/functional/p2p_segwit.py` |
+
+## Part 2: OP_CHECKSLHDSA
+
+A leaf script of a P2MR output can check a signature of the hash-based scheme SLH-DSA, which does
+not rely on the hardness of the discrete logarithm.
+
+| Item | Value |
+|---|---|
+| Opcode | `OP_CHECKSLHDSA`, byte `0x7f` |
+| Scheme | SLH-DSA-SHA2-128s of FIPS 205, `slh_verify` (Algorithm 24) with an empty context string |
+| Public key | 32 bytes: `PK.seed` followed by `PK.root` |
+| Signature | 7,856 bytes, optionally followed by one hash type byte |
+| Key version in the signature message | 2 |
+| Verification time | 61 us with SHA-256 hardware instructions, 261 us without (Schnorr: 14 us) |
+
+Byte `0x7f` is `OP_SUBSTR` in other scripts, where it stays disabled, and `OP_SUCCESS127` in
+Taproot leaves, where it stays that. Programs that print scripts, this one included, show it as
+`OP_SUBSTR`. The BIP 360 repository uses the same byte for its post-quantum example leaves
+(`p2mr_pqc_construction.json`). There is no `OP_CHECKSLHDSAVERIFY`: write
+`OP_CHECKSLHDSA OP_VERIFY`.
+
+### Where the opcode is defined
+
+`OP_CHECKSLHDSA` is defined in the leaf script of a P2MR spend with leaf version `0xc0`, while the
+deployment is active. In step 9 of part 1, byte `0x7f` is then not one of the `OP_SUCCESSx`
+opcodes. Nothing else in BIP 342 changes, and every other script is executed as before.
+
+A leaf script *has* the opcode if byte `0x7f` appears in it as an opcode, executed or not. Bytes
+inside a data push do not count.
+
+### Execution
+
+The opcode takes the public key from the top of the stack and the signature from below it.
+
+1. If the stack has fewer than two elements, fail.
+2. If the signature is not empty, subtract its size in bytes from the signature validation weight
+   budget of BIP 342, but at least 50. If the budget is then below zero, fail.
+3. If the public key is empty, fail.
+4. If the public key has 32 bytes and the signature is not empty:
+   1. If the signature has neither 7,856 nor 7,857 bytes, fail.
+   2. With 7,857 bytes, the last byte is the hash type and is removed. If it is `0x00`, fail.
+      With 7,856 bytes the hash type is `0x00` (`SIGHASH_DEFAULT`).
+   3. Compute the signature message of BIP 342 for that hash type with key version 2. If the
+      hash type is not one BIP 341 defines, or it is `SIGHASH_SINGLE` without a matching output,
+      fail.
+   4. If `slh_verify(message, signature, context = "", public key)` is false, fail.
+5. If the public key has any other size, the check passes for every signature that is not empty.
+   Such keys are reserved for future rules, and using one is non-standard
+   (`SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE`).
+6. Remove both elements. Push `1` if the signature was not empty, an empty element otherwise.
+
+As with `OP_CHECKSIG` in BIP 342, an empty signature is the only way for the check to push false:
+any other signature that does not verify fails the script.
+
+### Signature message
+
+The message is the 32-byte signature hash of BIP 342, computed as for `OP_CHECKSIG` in the same
+leaf except that the key version byte is 2. `OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and
+`OP_CHECKSIGADD` in a P2MR leaf keep key version 0, so a message signed for one kind of key is
+never the message of the other. (Key version 1 is used by the BIP 118 proposal.)
+
+### Stack elements larger than 520 bytes
+
+BIP 342 limits every element of the initial stack to 520 bytes. A signature does not fit.
+
+* If the leaf script has the opcode, an element of the initial stack may also have exactly 7,856
+  or 7,857 bytes. Any other size above 520 bytes fails, as before.
+* If the leaf script does not have the opcode, the limit stays 520 bytes.
+* In a script with the opcode, an element above 520 bytes cannot be copied or hashed. `OP_DUP`,
+  `OP_2DUP`, `OP_3DUP`, `OP_OVER`, `OP_2OVER`, `OP_PICK`, `OP_TUCK`, `OP_IFDUP`, `OP_RIPEMD160`,
+  `OP_SHA1`, `OP_SHA256`, `OP_HASH160` and `OP_HASH256` fail (`SCRIPT_ERR_PUSH_SIZE`) if an element
+  they would copy or hash is that large. Moving, comparing, measuring and dropping it is allowed.
+
+Because of the last rule, every large element on the stack came from the witness, and the script
+cannot make a second one. The memory a script uses stays bounded by the size of its witness.
+
+Without these rules the same script succeeds through `OP_SUCCESS127` whatever is on the stack, so
+they only make spends invalid: a soft fork.
+
+### Cost
+
+A block has 4,000,000 weight units, and a byte of witness is one unit. The numbers are from an
+Apple M-series CPU, one thread; "portable" means SHA-256 without hardware instructions.
+
+| What a block can be filled with | Time for each weight unit | Whole block |
+|---|---|---|
+| Schnorr signature checks (50 units of budget each), as today | 278 ns | 1.1 s |
+| Hashing 520-byte elements (`OP_DUP OP_RIPEMD160 OP_DROP`), as today | 298 ns | 1.2 s |
+| SLH-DSA signature checks (7,856 units each), portable | 33 ns | 0.13 s |
+| The same, upper bound for signatures chosen to be slow to verify (computed, not measured) | 59 ns | 0.24 s |
+| Moving large elements (`OP_2ROT`, `OP_ROLL`, alternate stack) | 13 ns | 0.05 s |
+
+A block of SLH-DSA checks therefore takes less time to validate than blocks that are valid today.
+The numbers hold on this one CPU; other architectures have not been measured.
+
+The implementation moves elements in `OP_TOALTSTACK`, `OP_FROMALTSTACK`, `OP_ROLL` and `OP_2ROT`
+where Bitcoin Core v32.1 copies them. With copies, `OP_2ROT` on large elements took 363 ns for
+each weight unit. The change has no effect on the result of any script.
+
+Valid signatures are stored in the signature cache under their own domain, separate from ECDSA
+and Schnorr entries.
+
+### Policy
+
+* In a P2MR spend of leaf version `0xc0`, initial stack elements of exactly 7,856 or 7,857 bytes
+  are standard. All others keep the limit of 80 bytes.
+* A public key of an undefined size is non-standard (step 5).
+* A spend with one signature has about 2,070 virtual bytes. A standard transaction (400,000 weight
+  units) has room for at most 49 such inputs.
+
+### Tests
+
+| What | Where |
+|---|---|
+| FIPS 205 known-answer tests from NIST ACVP: 10 key generations, 12 signatures, 28 verifications | `src/test/slhdsa_tests.cpp`, `test/functional/test_framework/slhdsa.py` |
+| Valid signatures with every hash type; changed bits, other keys, other key versions, wrong sizes and hash types; empty signatures | `src/test/checkslhdsa_tests.cpp` |
+| Every spend the rules reject is valid without the `SLHDSA` flag and without the `P2MR` flag (soft fork property) | `src/test/checkslhdsa_tests.cpp` |
+| The opcode is unchanged in Taproot leaves, P2WSH scripts, other scripts and unknown leaf versions | `src/test/checkslhdsa_tests.cpp` |
+| Large elements: allowed sizes, leaves without the opcode, each opcode that copies or hashes, each opcode that moves | `src/test/checkslhdsa_tests.cpp` |
+| Validation weight of a check; signature cache; relay policy; a leaf with a Schnorr and an SLH-DSA key | `src/test/checkslhdsa_tests.cpp` |
+| End to end on regtest, signed by the independent Python implementation: mined spend, invalid signatures, limits, deployment off | `test/functional/feature_pq_sig.py` |
+| Fuzz targets | `slhdsa`, `script_sigcache`, `signature_checker`, `script_flags` in `src/test/fuzz/` |

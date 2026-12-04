@@ -29,7 +29,7 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    |---|---|---|
    | One unit suite | `build/bin/test_bitcoin --run_test=p2mr_tests` | under 1 s |
    | One functional test | `build/test/functional/feature_p2mr.py` | 2 s |
-   | All unit tests (376) | `ctest --test-dir build -j18` | 8 s |
+   | All unit tests (377) | `ctest --test-dir build -j18` | 8 s |
    | All functional tests | `build/test/functional/test_runner.py -j18` | 137 s |
 4. **Before every commit, run both full suites.** The expected functional result on this Mac
    is 4 failures and no others: `feature_bind_extra.py` and `rpc_bind.py --ipv4`, `--ipv6`,
