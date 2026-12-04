@@ -118,7 +118,8 @@ public:
 
         std::string error;
         FlatSigningProvider keys;
-        auto descs = Parse(descriptor_str, keys, error, true);
+        // A descriptor of the wallet's own is read whatever the rules of the chain are: mr() too.
+        auto descs = Parse(descriptor_str, keys, error, true, /*allow_p2mr=*/true);
         if (descs.empty()) {
             throw std::ios_base::failure("Invalid descriptor: " + error);
         }
@@ -148,6 +149,21 @@ public:
 };
 
 WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const OutputType& output_type, bool internal);
+
+/** The descriptor of a wallet's P2MR addresses (BIP 360). An address is a tree of two leaves:
+ *  a Schnorr key with OP_CHECKSIG, and an SLH-DSA key with OP_CHECKSLHDSA.
+ *
+ *  The Schnorr keys are m/360h/coin'/0h/c/i, where c is 1 for change and 0 otherwise. The
+ *  SLH-DSA keys are made from the hardened children i of the node m/360h/coin'/1h/c'.
+ *
+ *  The descriptor does not contain the master public key, as the other descriptors of a wallet
+ *  do: a quantum computer gets the master private key from it, and with that every SLH-DSA key.
+ *  It has the extended public key of m/360h/coin'/0h, which the SLH-DSA keys are not below, and
+ *  it names the node by the identifier of its public key. So the master private key is needed
+ *  to make it. `keys` is set to the two private keys that the wallet keeps with the descriptor
+ *  in place of the master private key: that of m/360h/coin'/0h and that of the node. See
+ *  doc/pq/spec.md. */
+WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys);
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_WALLETUTIL_H

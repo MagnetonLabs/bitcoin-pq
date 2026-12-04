@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test Pay-to-Merkle-Root (BIP 360) addresses in the wallet.
+
+A wallet has P2MR addresses after `createwalletdescriptor "p2mr"`. Each address is a tree of two
+leaves: a Schnorr key with OP_CHECKSIG and an SLH-DSA key with OP_CHECKSLHDSA. Both keys come
+from the wallet's BIP 32 master key; the test derives them a second time in Python.
+
+Node 0 enforces the post-quantum deployment ("pq"), which is always active on regtest. Node 1
+has the deployment turned off and behaves as Bitcoin Core v32.1 does. The nodes are not
+connected.
+"""
+
+from decimal import Decimal
+import os
+import re
+
+from test_framework.address import (
+    base58_to_byte,
+    merkle_root_to_p2mr,
+)
+from test_framework.descriptors import descsum_create
+from test_framework.extendedkey import ExtendedPrivateKey
+from test_framework.key import (
+    ECKey,
+    compute_xonly_pubkey,
+)
+from test_framework.script import (
+    CScript,
+    OP_CHECKSIG,
+    OP_CHECKSLHDSA,
+    hash160,
+    p2mr_construct,
+)
+from test_framework.slhdsa import derive_from_bip32_child
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import (
+    assert_equal,
+    assert_raises_rpc_error,
+)
+from test_framework.wallet_util import WalletUnlock
+
+PQ_OFF = "-vbparams=pq:-2:9223372036854775807"
+KEYPOOL = 3
+RPC_INVALID_ADDRESS_OR_KEY = -5
+RPC_WALLET_ERROR = -4
+RPC_WALLET_KEYPOOL_RAN_OUT = -12
+RPC_WALLET_UNLOCK_NEEDED = -13
+PASSPHRASE = "a passphrase"
+
+
+class P2MRKeys:
+    """The keys of the P2MR addresses of a wallet, derived from its master key by the test.
+
+    Schnorr keys: m/360h/1h/0h/<0 or 1>/i. SLH-DSA keys: made from the hardened child i of the
+    node m/360h/1h/1h/<0h or 1h>.
+    """
+
+    def __init__(self, master):
+        self.master = master
+        self.fingerprint = master._fingerprint().hex()
+        self.account = master.derive_path("360h/1h/0h")
+        self.nodes = [master.derive_path(f"360h/1h/1h/{internal}h") for internal in (0, 1)]
+
+    @classmethod
+    def of_wallet(cls, wallet):
+        """Read the master key from a descriptor in use that Bitcoin Core v32.1 makes too."""
+        for descriptor in wallet.listdescriptors(True)["descriptors"]:
+            found = re.match(r"wpkh\((tprv\w+)/", descriptor["desc"])
+            if found and descriptor["active"]:
+                payload, _ = base58_to_byte(found.group(1))
+                assert_equal(len(payload), 77)
+                key = ECKey()
+                key.set(payload[45:77], compressed=True)
+                return cls(ExtendedPrivateKey(key, payload[12:44]))
+        raise AssertionError("the wallet has no wpkh() descriptor")
+
+    def descriptor(self, internal):
+        """The descriptor as the wallet shows it without private keys."""
+        node = self.nodes[internal]
+        node_id = hash160(node.key.get_pubkey().get_bytes()).hex()
+        return descsum_create(
+            f"mr({{pk([{self.fingerprint}/360h/1h/0h]{self.account.pubkey().to_string()}/{int(internal)}/*),"
+            f"slh([{self.fingerprint}/360h/1h/1h/{int(internal)}h]{node_id}:{node.chaincode.hex()}/*h)}})")
+
+    def tree(self, internal, index):
+        xonly = compute_xonly_pubkey(self.account.derive_path(f"{int(internal)}/{index}").key.get_bytes())[0]
+        slh = derive_from_bip32_child(self.nodes[internal].derive_path(f"{index}h").key.get_bytes())[1]
+        return xonly, slh, p2mr_construct([
+            ("pk", CScript([xonly, OP_CHECKSIG])),
+            ("slh", CScript([slh, OP_CHECKSLHDSA])),
+        ])
+
+    def address(self, internal, index):
+        return merkle_root_to_p2mr(self.tree(internal, index)[2].merkle_root)
+
+
+def mr_descriptors(wallet, private=False):
+    return [d for d in wallet.listdescriptors(private)["descriptors"] if d["desc"].startswith("mr(")]
+
+
+class WalletP2MRTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 2
+        self.extra_args = [
+            [f"-keypool={KEYPOOL}"],
+            [f"-keypool={KEYPOOL}", PQ_OFF],
+        ]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def setup_network(self):
+        self.setup_nodes()
+
+    def run_test(self):
+        self.test_no_p2mr_until_asked()
+        self.test_addresses()
+        self.test_deployment_off()
+        self.test_import()
+        self.test_receive()
+        self.test_no_key_above_an_slhdsa_key()
+        self.test_watch_only_copy()
+        self.test_locked_wallet()
+        self.test_wallet_from_node_with_deployment_off()
+
+    def test_no_p2mr_until_asked(self):
+        self.log.info("A new wallet has no P2MR descriptor and makes no P2MR address")
+        node = self.nodes[0]
+        node.createwallet("p2mr")
+        wallet = node.get_wallet_rpc("p2mr")
+        assert_equal(mr_descriptors(wallet), [])
+        assert_equal(len(wallet.listdescriptors()["descriptors"]), 8)
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: No p2mr addresses available.", wallet.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: No p2mr addresses available.", wallet.getrawchangeaddress, "p2mr")
+        # The address types that a new address has without being asked for one stay as they are.
+        assert wallet.getnewaddress().startswith("bcrt1q")
+        assert wallet.getrawchangeaddress().startswith("bcrt1q")
+
+    def test_addresses(self):
+        self.log.info("createwalletdescriptor \"p2mr\" adds a receiving and a change descriptor")
+        wallet = self.nodes[0].get_wallet_rpc("p2mr")
+        self.keys = P2MRKeys.of_wallet(wallet)
+        res = wallet.createwalletdescriptor("p2mr")
+        assert_equal(res, {"descs": [self.keys.descriptor(False), self.keys.descriptor(True)]})
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Descriptor already exists", wallet.createwalletdescriptor, "p2mr")
+
+        listed = {d["desc"]: d for d in mr_descriptors(wallet)}
+        assert_equal(sorted(listed), sorted(res["descs"]))
+        for internal in (False, True):
+            entry = listed[self.keys.descriptor(internal)]
+            assert_equal((entry["active"], entry["internal"], entry["range"], entry["next_index"]), (True, internal, [0, KEYPOOL - 1], 0))
+        assert_equal(len(wallet.listdescriptors()["descriptors"]), 10)
+
+        self.log.info("Addresses are the ones that the keys of BIP 32 give")
+        for index in range(3):
+            assert_equal(wallet.getnewaddress("", "p2mr"), self.keys.address(False, index))
+        assert_equal(wallet.getrawchangeaddress("p2mr"), self.keys.address(True, 0))
+        assert_equal(wallet.getnewaddress(address_type="p2mr", label="savings"), self.keys.address(False, 3))
+        assert_equal(wallet.getaddressesbylabel("savings"), {self.keys.address(False, 3): {"purpose": "receive"}})
+        # Other addresses are not affected.
+        assert wallet.getnewaddress().startswith("bcrt1q")
+        assert wallet.getnewaddress("", "bech32m").startswith("bcrt1p")
+
+        self.log.info("One descriptor alone can be made, and only once")
+        self.nodes[0].createwallet("p2mr_change_only")
+        change_only = self.nodes[0].get_wallet_rpc("p2mr_change_only")
+        keys = P2MRKeys.of_wallet(change_only)
+        assert_equal(change_only.createwalletdescriptor("p2mr", internal=True), {"descs": [keys.descriptor(True)]})
+        assert_equal(change_only.getrawchangeaddress("p2mr"), keys.address(True, 0))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: No p2mr addresses available.", change_only.getnewaddress, "", "p2mr")
+        assert_equal(change_only.createwalletdescriptor("p2mr"), {"descs": [keys.descriptor(False)]})
+        assert_equal(change_only.getnewaddress("", "p2mr"), keys.address(False, 0))
+
+        self.log.info("A wallet without private keys cannot make the descriptors")
+        self.nodes[0].createwallet("p2mr_watch_only", disable_private_keys=True)
+        assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'",
+                                self.nodes[0].get_wallet_rpc("p2mr_watch_only").createwalletdescriptor, "p2mr")
+
+    def test_deployment_off(self):
+        self.log.info("With the deployment off there is no such address type, as in Bitcoin Core v32.1")
+        node = self.nodes[1]
+        node.createwallet("p2mr")
+        wallet = node.get_wallet_rpc("p2mr")
+        for call, args in ((wallet.createwalletdescriptor, ("p2mr",)), (wallet.getnewaddress, ("", "p2mr")), (wallet.getrawchangeaddress, ("p2mr",))):
+            assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type 'p2mr'", call, *args)
+        assert_equal(mr_descriptors(wallet), [])
+        assert_equal(len(wallet.listdescriptors()["descriptors"]), 8)
+        for method in ("createwalletdescriptor", "getnewaddress", "getrawchangeaddress"):
+            assert "p2mr" not in self.nodes[0].help(method)
+            assert_equal(self.nodes[0].help(method), node.help(method))
+
+    def test_receive(self):
+        self.log.info("A payment to a P2MR address is seen and counted")
+        node = self.nodes[0]
+        wallet = node.get_wallet_rpc("p2mr")
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        address = self.keys.address(False, 0)
+        txid = default.sendtoaddress(address, 2)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(wallet.getbalances()["mine"]["untrusted_pending"], 2)
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(wallet.getbalance(), 2)
+        assert_equal(wallet.getreceivedbyaddress(address), 2)
+        # The wallet that has the same descriptors sees it too.
+        assert_equal(node.get_wallet_rpc("p2mr_imported").getbalance(), 2)
+
+        xonly, slh, tree = self.keys.tree(False, 0)
+        (unspent,) = wallet.listunspent()
+        assert_equal((unspent["txid"], unspent["address"], unspent["amount"], unspent["scriptPubKey"]), (txid, address, Decimal(2), tree.scriptPubKey.hex()))
+        assert_equal((unspent["spendable"], unspent["solvable"]), (True, True))
+        # The descriptor of one address is read from the tree, which does not say which of two
+        # leaves was written first.
+        leaves = [f"pk([{self.keys.fingerprint}/360h/1h/0h/0/0]{xonly.hex()})", f"slh([{self.keys.fingerprint}/360h/1h/1h/0h/0h]{slh.hex()})"]
+        fixed = [descsum_create(f"mr({{{a},{b}}})") for a, b in (leaves, reversed(leaves))]
+        assert unspent["desc"] in fixed
+        assert_equal(unspent["parent_descs"], [self.keys.descriptor(False)])
+
+        info = wallet.getaddressinfo(address)
+        assert_equal((info["ismine"], info["solvable"], info["ischange"], info["iswitness"], info["witness_version"]), (True, True, False, True, 2))
+        assert_equal((info["desc"], info["parent_desc"], info["witness_program"]), (unspent["desc"], self.keys.descriptor(False), tree.merkle_root.hex()))
+        assert_equal(wallet.getaddressinfo(self.keys.address(True, 0))["ischange"], True)
+        # An address further on than the wallet looks is not the wallet's.
+        assert_equal(wallet.getaddressinfo(self.keys.address(False, 4 + KEYPOOL))["ismine"], False)
+
+        self.log.info("A payment to the last address that the wallet looks for moves the window on")
+        ahead = self.keys.address(False, 3 + KEYPOOL)
+        assert_equal(wallet.getaddressinfo(ahead)["ismine"], True)
+        default.sendtoaddress(ahead, 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(wallet.getbalance(), 3)
+        assert_equal(wallet.getaddressinfo(self.keys.address(False, 3 + 2 * KEYPOOL))["ismine"], True)
+        assert_equal(wallet.getaddressinfo(self.keys.address(False, 4 + 2 * KEYPOOL))["ismine"], False)
+        assert_equal(wallet.getnewaddress("", "p2mr"), self.keys.address(False, 4 + KEYPOOL))
+
+    def test_no_key_above_an_slhdsa_key(self):
+        self.log.info("Nothing that the wallet shows without private keys gives an SLH-DSA key")
+        wallet = self.nodes[0].get_wallet_rpc("p2mr")
+        keys = self.keys
+        # A public key or an extended public key of one of these gives, with a quantum computer,
+        # the private key of every SLH-DSA key below it.
+        above = [keys.master, keys.master.derive_path("360h"), keys.master.derive_path("360h/1h"), keys.master.derive_path("360h/1h/1h"), *keys.nodes]
+        above += [keys.nodes[0].derive_path(f"{i}h") for i in range(3)]
+        secrets = []
+        for key in above:
+            secrets += [key.pubkey().to_string(), key.key.get_pubkey().get_bytes().hex(), key.key.get_pubkey().get_bytes()[1:].hex()]
+
+        address = keys.address(False, 0)
+        shown = [
+            str(mr_descriptors(wallet)),
+            str(wallet.getaddressinfo(address)),
+            str(wallet.getaddressinfo(keys.address(True, 0))),
+            str(wallet.listunspent()),
+            str(wallet.listreceivedbyaddress()),
+            str(wallet.getwalletinfo()),
+        ]
+        for text in shown:
+            for secret in secrets:
+                assert secret not in text, f"{secret} is shown"
+        # The extended public key of the Schnorr leaves is shown, as it is for every other
+        # descriptor. It is at m/360h/1h/0h, and the SLH-DSA keys are not below it.
+        assert keys.account.pubkey().to_string() in shown[0]
+        for descriptor in mr_descriptors(wallet):
+            assert_equal(descriptor["desc"].count("tpub"), 1)
+            assert "tpub" not in descriptor["desc"][descriptor["desc"].index("slh("):]
+        # gethdkeys shows the master public key of the wallet, as it does in Bitcoin Core v32.1.
+        # The P2MR descriptors are not below it there: they do not contain it.
+        hdkeys = {key["xpub"]: sorted(d["desc"] for d in key["descriptors"]) for key in wallet.gethdkeys()}
+        assert_equal(sorted(hdkeys), sorted([keys.master.pubkey().to_string(), keys.account.pubkey().to_string()]))
+        assert_equal(hdkeys[keys.account.pubkey().to_string()], sorted(d["desc"] for d in mr_descriptors(wallet)))
+        assert_equal(len(hdkeys[keys.master.pubkey().to_string()]), 8)
+
+    def test_import(self):
+        self.log.info("The descriptors with private keys give the same addresses in another wallet")
+        node = self.nodes[0]
+        wallet = node.get_wallet_rpc("p2mr")
+        private = mr_descriptors(wallet, private=True)
+        assert_equal(len(private), 2)
+        for descriptor in private:
+            assert_equal(descriptor["desc"].count("tprv"), 2)
+        node.createwallet("p2mr_imported", blank=True)
+        imported = node.get_wallet_rpc("p2mr_imported")
+        res = imported.importdescriptors([{"desc": d["desc"], "active": True, "internal": d["internal"], "timestamp": "now", "range": [0, 2]} for d in private])
+        assert_equal(res, [{"success": True}, {"success": True}])
+        assert_equal(sorted(d["desc"] for d in mr_descriptors(imported)), sorted(d["desc"] for d in mr_descriptors(wallet)))
+        for index in range(3):
+            assert_equal(imported.getnewaddress("", "p2mr"), self.keys.address(False, index))
+        assert_equal(imported.getrawchangeaddress("p2mr"), self.keys.address(True, 0))
+        # It has the private keys: it makes the keys of more addresses than were imported.
+        assert_equal(imported.getnewaddress("", "p2mr"), self.keys.address(False, 3))
+
+        self.log.info("The descriptors without private keys cannot be imported: they do not give the SLH-DSA keys")
+        node.createwallet("p2mr_public", blank=True, disable_private_keys=True)
+        public = node.get_wallet_rpc("p2mr_public")
+        res = public.importdescriptors([{"desc": self.keys.descriptor(False), "timestamp": "now", "range": [0, 2]}])
+        assert_equal(res[0]["success"], False)
+        assert_equal(res[0]["error"]["message"], "Cannot expand descriptor. Probably because of hardened derivations without private keys provided")
+        assert_equal(public.listdescriptors()["descriptors"], [])
+
+    def test_watch_only_copy(self):
+        self.log.info("A copy of the wallet without private keys knows the addresses that the wallet has made the keys of")
+        node = self.nodes[0]
+        wallet = node.get_wallet_rpc("p2mr")
+        keys = self.keys
+        path = os.path.join(node.datadir_path, "p2mr_watch_only.dat")
+        wallet.exportwatchonlywallet(path)
+        node.restorewallet("p2mr_copy", path)
+        copy = node.get_wallet_rpc("p2mr_copy")
+        assert_equal(copy.getwalletinfo()["private_keys_enabled"], False)
+        assert_equal(mr_descriptors(copy), mr_descriptors(wallet))
+        assert_equal(copy.getbalance(), 3)
+        info = copy.getaddressinfo(keys.address(False, 0))
+        assert_equal((info["ismine"], info["solvable"], info["parent_desc"]), (True, True, keys.descriptor(False)))
+
+        # The copy holds no key that is above an SLH-DSA key: not the master public key either,
+        # which is in no descriptor that is written without private keys.
+        above = [keys.master, keys.master.derive_path("360h"), keys.master.derive_path("360h/1h"), keys.master.derive_path("360h/1h/1h"), *keys.nodes]
+        shown = str(copy.listdescriptors()) + str(copy.gethdkeys())
+        for key in above:
+            for secret in (key.pubkey().to_string(), key.key.get_pubkey().get_bytes().hex(), key.key.get_pubkey().get_bytes()[1:].hex()):
+                assert secret not in shown, f"{secret} is shown"
+
+        # The next addresses are those of the wallet, as far as it has made their keys. The
+        # copy cannot make an SLH-DSA key.
+        (external,) = [d for d in mr_descriptors(wallet) if not d["internal"]]
+        next_index, last_index = external["next_index"], external["range"][1]
+        assert_equal((next_index, last_index), (5 + KEYPOOL, 4 + 2 * KEYPOOL))
+        for index in range(next_index, last_index + 1):
+            assert_equal(copy.getnewaddress("", "p2mr"), keys.address(False, index))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "No addresses available", copy.getnewaddress, "", "p2mr")
+        assert_equal(copy.getaddressinfo(keys.address(False, last_index + 1))["ismine"], False)
+        assert copy.getnewaddress("", "bech32m").startswith("bcrt1p")
+
+    def test_locked_wallet(self):
+        self.log.info("A locked wallet gives out the addresses that it has made the keys of, and no more")
+        node = self.nodes[0]
+        node.createwallet("p2mr_encrypted", passphrase=PASSPHRASE)
+        wallet = node.get_wallet_rpc("p2mr_encrypted")
+        assert_raises_rpc_error(RPC_WALLET_UNLOCK_NEEDED, "Please enter the wallet passphrase with walletpassphrase first", wallet.createwalletdescriptor, "p2mr")
+        assert_equal(mr_descriptors(wallet), [])
+        with WalletUnlock(wallet, PASSPHRASE):
+            keys = P2MRKeys.of_wallet(wallet)
+            assert_equal(wallet.createwalletdescriptor("p2mr"), {"descs": [keys.descriptor(False), keys.descriptor(True)]})
+
+        for index in range(KEYPOOL):
+            assert_equal(wallet.getnewaddress("", "p2mr"), keys.address(False, index))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first", wallet.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first", wallet.getnewaddress, "", "p2mr")
+        # Addresses of the types of Bitcoin Core v32.1 need no private key.
+        for _ in range(KEYPOOL + 1):
+            wallet.getnewaddress("", "bech32m")
+        # The wallet does not see a payment to the address after the last one, and does not claim to.
+        assert_equal(wallet.getaddressinfo(keys.address(False, KEYPOOL))["ismine"], False)
+        assert_equal(wallet.getaddressinfo(keys.address(False, KEYPOOL - 1))["ismine"], True)
+
+        with WalletUnlock(wallet, PASSPHRASE):
+            assert_equal(wallet.getnewaddress("", "p2mr"), keys.address(False, KEYPOOL))
+            wallet.keypoolrefill(KEYPOOL + 2)
+        for index in range(KEYPOOL + 2):
+            assert_equal(wallet.getnewaddress("", "p2mr"), keys.address(False, KEYPOOL + 1 + index))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first", wallet.getnewaddress, "", "p2mr")
+        next_index = 2 * KEYPOOL + 3
+
+        self.log.info("The public keys are stored: after a restart the locked wallet knows its addresses")
+        # Unlocking the wallet makes the keys of the next addresses, as many as -keypool says.
+        with WalletUnlock(wallet, PASSPHRASE):
+            pass
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        default.sendtoaddress(keys.address(False, 1), 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        self.restart_node(0)
+        node.loadwallet("p2mr_encrypted")
+        wallet = node.get_wallet_rpc("p2mr_encrypted")
+        assert_equal(wallet.getbalance(), 1)
+        assert_equal(wallet.getaddressinfo(keys.address(False, 0))["ismine"], True)
+        for index in range(KEYPOOL):
+            assert_equal(wallet.getnewaddress("", "p2mr"), keys.address(False, next_index + index))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first", wallet.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(RPC_WALLET_UNLOCK_NEEDED, "Please enter the wallet passphrase with walletpassphrase first", wallet.listdescriptors, True)
+        with WalletUnlock(wallet, PASSPHRASE):
+            assert_equal(sorted(d["desc"] for d in mr_descriptors(wallet)), sorted([keys.descriptor(False), keys.descriptor(True)]))
+            assert_equal(len(mr_descriptors(wallet, private=True)), 2)
+            assert_equal(wallet.getnewaddress("", "p2mr"), keys.address(False, next_index + KEYPOOL))
+
+        self.log.info("The wallet that was not encrypted knows its addresses after the restart too")
+        node.loadwallet("p2mr")
+        wallet = node.get_wallet_rpc("p2mr")
+        assert_equal(wallet.getbalance(), 3)
+        assert_equal(wallet.getnewaddress("", "p2mr"), self.keys.address(False, 5 + KEYPOOL))
+
+        self.log.info("Encrypting a wallet gives it a new master key, for its P2MR addresses as for the others")
+        # The keys that were stored without encryption are not used for new addresses.
+        old_descriptors = sorted(d["desc"] for d in mr_descriptors(wallet))
+        wallet.encryptwallet(PASSPHRASE)
+        with WalletUnlock(wallet, PASSPHRASE):
+            new_keys = P2MRKeys.of_wallet(wallet)
+        assert new_keys.fingerprint != self.keys.fingerprint
+        listed = {d["desc"]: d["active"] for d in mr_descriptors(wallet)}
+        assert_equal(listed, {new_keys.descriptor(False): True, new_keys.descriptor(True): True, old_descriptors[0]: False, old_descriptors[1]: False})
+        assert_equal(wallet.getnewaddress("", "p2mr"), new_keys.address(False, 0))
+        assert_equal(wallet.getrawchangeaddress("p2mr"), new_keys.address(True, 0))
+        # The coins at the old addresses are still the wallet's.
+        assert_equal(wallet.getbalance(), 3)
+        assert_equal(wallet.getaddressinfo(self.keys.address(False, 0))["ismine"], True)
+
+        self.log.info("A new passphrase unlocks the keys of the P2MR addresses")
+        wallet.walletpassphrasechange(PASSPHRASE, PASSPHRASE + "2")
+        assert_raises_rpc_error(-14, "The wallet passphrase entered was incorrect", wallet.walletpassphrase, PASSPHRASE, 10)
+        for index in range(1, KEYPOOL):
+            assert_equal(wallet.getnewaddress("", "p2mr"), new_keys.address(False, index))
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first", wallet.getnewaddress, "", "p2mr")
+        with WalletUnlock(wallet, PASSPHRASE + "2"):
+            assert_equal(wallet.getnewaddress("", "p2mr"), new_keys.address(False, KEYPOOL))
+            assert_equal(len(mr_descriptors(wallet, private=True)), 4)
+
+    def test_wallet_from_node_with_deployment_off(self):
+        self.log.info("A node with the deployment off loads a wallet that has P2MR descriptors")
+        node, node_off = self.nodes
+        node.loadwallet("p2mr_imported")
+        wallet = node.get_wallet_rpc("p2mr_imported")
+        backup = os.path.join(node.datadir_path, "p2mr_imported.bak")
+        wallet.backupwallet(backup)
+        node_off.restorewallet("p2mr_restored", backup)
+        restored = node_off.get_wallet_rpc("p2mr_restored")
+        assert_equal(sorted(d["desc"] for d in mr_descriptors(restored)), sorted(d["desc"] for d in mr_descriptors(wallet)))
+        assert_equal(restored.getaddressinfo(self.keys.address(False, 0))["ismine"], True)
+        assert_equal(restored.getaddressinfo(self.keys.address(False, 0))["solvable"], True)
+        # It makes no new address of a type that the node does not have.
+        assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type 'p2mr'", restored.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type 'p2mr'", restored.getrawchangeaddress, "p2mr")
+        # Nor does it read mr() in a descriptor that it is given: there is no such descriptor.
+        node_off.createwallet("p2mr_blank", blank=True)
+        blank = node_off.get_wallet_rpc("p2mr_blank")
+        for descriptor in mr_descriptors(wallet) + mr_descriptors(wallet, private=True):
+            res = blank.importdescriptors([{"desc": descriptor["desc"], "timestamp": "now", "range": [0, 2]}])
+            assert_equal(res, [{"success": False, "error": {"code": RPC_INVALID_ADDRESS_OR_KEY, "message": f"'{descriptor['desc'].split('#')[0]}' is not a valid descriptor function"}}])
+        assert_equal(blank.listdescriptors()["descriptors"], [])
+        # This wallet has no other descriptors.
+        assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: No bech32 addresses available.", restored.getnewaddress)
+        assert_equal(restored.getwalletinfo()["keypoolsize"], KEYPOOL)
+
+
+if __name__ == '__main__':
+    WalletP2MRTest(__file__).main()

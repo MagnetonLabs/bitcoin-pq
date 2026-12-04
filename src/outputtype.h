@@ -21,6 +21,9 @@ enum class OutputType {
     BECH32,
     BECH32M,
     UNKNOWN,
+    //! A P2MR output (BIP 360). It is not one of OUTPUT_TYPES: a wallet has such addresses only
+    //! after it was asked to make them, and ParseOutputType() does not read the name.
+    P2MR,
 };
 
 inline constexpr auto OUTPUT_TYPES = std::array{
@@ -28,6 +31,15 @@ inline constexpr auto OUTPUT_TYPES = std::array{
     OutputType::P2SH_SEGWIT,
     OutputType::BECH32,
     OutputType::BECH32M,
+};
+
+//! OUTPUT_TYPES and P2MR: the types that a wallet can have an active descriptor for.
+inline constexpr auto OUTPUT_TYPES_WITH_P2MR = std::array{
+    OutputType::LEGACY,
+    OutputType::P2SH_SEGWIT,
+    OutputType::BECH32,
+    OutputType::BECH32M,
+    OutputType::P2MR,
 };
 
 std::optional<OutputType> ParseOutputType(std::string_view str);

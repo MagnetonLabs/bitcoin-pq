@@ -768,7 +768,7 @@ static RPCMethod createwalletdescriptor()
             std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
             if (!pwallet) return UniValue::VNULL;
 
-            std::optional<OutputType> output_type = ParseOutputType(request.params[0].get_str());
+            std::optional<OutputType> output_type = ParseWalletOutputType(*pwallet, request.params[0].get_str());
             if (!output_type) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
             }
@@ -791,6 +791,14 @@ static RPCMethod createwalletdescriptor()
             CExtPubKey xpub;
             if (hdkey.isNull()) {
                 HDPubKeyMap active_xpubs = pwallet->GetHDPubKeys(HDKeyFilter::Active);
+                // The extended key in a P2MR descriptor of this wallet is a child of the HD key,
+                // not another HD key
+                std::erase_if(active_xpubs, [](const auto& entry) {
+                    return std::ranges::all_of(entry.second, [](const DescriptorScriptPubKeyMan* spkm) {
+                        LOCK(spkm->cs_desc_man);
+                        return spkm->GetWalletDescriptor().descriptor->GetOutputType() == OutputType::P2MR;
+                    });
+                });
                 if (active_xpubs.size() != 1) {
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unable to determine which HD key to use from active descriptors. Please specify with 'hdkey'");
                 }
@@ -811,7 +819,8 @@ static RPCMethod createwalletdescriptor()
             std::vector<std::reference_wrapper<DescriptorScriptPubKeyMan>> spkms;
             WalletBatch batch{pwallet->GetDatabase()};
             for (bool internal : internals) {
-                WalletDescriptor w_desc = GenerateWalletDescriptor(xpub, *output_type, internal);
+                std::vector<CKey> p2mr_keys;
+                WalletDescriptor w_desc = *output_type == OutputType::P2MR ? GenerateP2MRWalletDescriptor(active_hdkey, internal, p2mr_keys) : GenerateWalletDescriptor(xpub, *output_type, internal);
                 if (!pwallet->GetDescriptorScriptPubKeyMan(w_desc)) {
                     spkms.emplace_back(pwallet->SetupDescriptorScriptPubKeyMan(batch, active_hdkey, *output_type, internal));
                 }

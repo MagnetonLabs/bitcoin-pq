@@ -7,7 +7,9 @@
 #include <chainparams.h>
 #include <common/args.h>
 #include <key_io.h>
+#include <tinyformat.h>
 #include <util/log.h>
+#include <util/strencodings.h>
 
 namespace wallet {
 fs::path GetWalletDir()
@@ -59,6 +61,11 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
         desc_prefix = "tr(" + xpub + "/86h";
         break;
     }
+    case OutputType::P2MR: {
+        // The descriptor of P2MR addresses cannot be made from a public key:
+        // see GenerateP2MRWalletDescriptor()
+        assert(false);
+    }
     case OutputType::UNKNOWN: {
         // We should never have a DescriptorScriptPubKeyMan for an UNKNOWN OutputType,
         // so if we get to this point something is wrong
@@ -81,6 +88,46 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
     FlatSigningProvider keys;
     std::string error;
     std::vector<std::unique_ptr<Descriptor>> desc = Parse(desc_str, keys, error, false);
+    WalletDescriptor w_desc(std::move(desc.at(0)), creation_time, 0, 0, 0);
+    return w_desc;
+}
+
+WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys)
+{
+    int64_t creation_time = GetTime();
+
+    constexpr uint32_t HARDENED{0x80000000U};
+    // Mainnet derives at 0', testnet and regtest derive at 1'
+    const uint32_t coin{Params().IsTestChain() ? 1U : 0U};
+    const uint32_t change{internal ? 1U : 0U};
+
+    const auto derive{[&](std::initializer_list<uint32_t> path) {
+        CExtKey key{master_key};
+        for (const uint32_t step : path) {
+            if (!key.Derive(key, step | HARDENED)) {
+                throw std::runtime_error("GenerateP2MRWalletDescriptor: cannot derive a key");
+            }
+        }
+        return key;
+    }};
+    const CExtKey schnorr_account{derive({360U, coin, 0U})};
+    const CExtKey slh_node{derive({360U, coin, 1U, change})};
+    keys = {schnorr_account.key, slh_node.key};
+
+    const CKeyID master_id{master_key.key.GetPubKey().GetID()};
+    const std::string origin{strprintf("%s/360h/%uh", HexStr(std::span{master_id.begin(), 4}), coin)};
+    // The node is written as the identifier of its public key, with the chain code. Neither
+    // gives a key.
+    const std::string desc_str{strprintf("mr({pk([%s/0h]%s/%u/*),slh([%s/1h/%uh]%s:%s/*h)})",
+                                         origin, EncodeExtPubKey(schnorr_account.Neuter()), change,
+                                         origin, change, HexStr(slh_node.key.GetPubKey().GetID()), HexStr(slh_node.chaincode))};
+
+    FlatSigningProvider provider;
+    std::string error;
+    std::vector<std::unique_ptr<Descriptor>> desc = Parse(desc_str, provider, error, false, /*allow_p2mr=*/true);
+    if (desc.size() != 1) {
+        throw std::runtime_error(std::string(__func__) + ": " + error);
+    }
     WalletDescriptor w_desc(std::move(desc.at(0)), creation_time, 0, 0, 0);
     return w_desc;
 }

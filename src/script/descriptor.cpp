@@ -1875,6 +1875,7 @@ public:
         // A tree of one leaf is not described with mr().
         assert(m_depths.size() >= 2);
     }
+    std::optional<OutputType> GetOutputType() const override { return OutputType::P2MR; }
     bool IsSingleType() const final { return true; }
 
     std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }

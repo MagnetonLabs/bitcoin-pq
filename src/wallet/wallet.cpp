@@ -1758,7 +1758,7 @@ bool CWallet::CanGetAddresses(bool internal) const
 {
     LOCK(cs_wallet);
     if (m_spk_managers.empty()) return false;
-    for (OutputType t : OUTPUT_TYPES) {
+    for (OutputType t : OUTPUT_TYPES_WITH_P2MR) {
         auto spk_man = GetScriptPubKeyMan(t, internal);
         if (spk_man && spk_man->CanGetAddresses(internal)) {
             return true;
@@ -3455,7 +3455,7 @@ std::set<ScriptPubKeyMan*> CWallet::GetActiveScriptPubKeyMans() const
 {
     std::set<ScriptPubKeyMan*> spk_mans;
     for (bool internal : {false, true}) {
-        for (OutputType t : OUTPUT_TYPES) {
+        for (OutputType t : OUTPUT_TYPES_WITH_P2MR) {
             auto spk_man = GetScriptPubKeyMan(t, internal);
             if (spk_man) {
                 spk_mans.insert(spk_man);
@@ -3654,6 +3654,14 @@ void CWallet::SetupDescriptorScriptPubKeyMans(WalletBatch& batch, const CExtKey&
     for (bool internal : {false, true}) {
         for (OutputType t : OUTPUT_TYPES) {
             SetupDescriptorScriptPubKeyMan(batch, master_key, t, internal);
+        }
+    }
+    // P2MR addresses are made only for a wallet that was asked to have them. Such a wallet gets
+    // them from the new key as well: this is how an encrypted wallet stops using the keys that
+    // were stored without encryption.
+    for (bool internal : {false, true}) {
+        if (GetScriptPubKeyMan(OutputType::P2MR, internal)) {
+            SetupDescriptorScriptPubKeyMan(batch, master_key, OutputType::P2MR, internal);
         }
     }
 }

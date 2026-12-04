@@ -4,6 +4,7 @@
 
 #include <addresstype.h>
 #include <key_io.h>
+#include <outputtype.h>
 #include <pqkey.h>
 #include <script/descriptor.h>
 #include <script/interpreter.h>
@@ -190,7 +191,7 @@ BOOST_AUTO_TEST_CASE(sizes)
     BOOST_CHECK_EQUAL(*desc->MaxSatisfactionWeight(/*use_max_sig=*/true), 7929);
     BOOST_CHECK_EQUAL(*desc->MaxSatisfactionWeight(/*use_max_sig=*/false), 7929);
     BOOST_CHECK_EQUAL(*desc->MaxSatisfactionElems(), 3);
-    BOOST_CHECK(!desc->GetOutputType());
+    BOOST_CHECK(desc->GetOutputType() == OutputType::P2MR);
 
     // With the SLH-DSA leaf one level deeper, its control block is 32 bytes longer.
     const auto deeper{ParseOne("mr({pk(" + K + "),{pk(" + K + "),slh(" + H + ")}})", keys)};

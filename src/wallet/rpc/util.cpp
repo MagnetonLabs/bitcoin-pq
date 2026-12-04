@@ -5,6 +5,7 @@
 #include <wallet/rpc/util.h>
 
 #include <common/url.h>
+#include <outputtype.h>
 #include <rpc/util.h>
 #include <util/any.h>
 #include <util/translation.h>
@@ -107,6 +108,12 @@ std::string LabelFromValue(const UniValue& value)
     if (label == "*")
         throw JSONRPCError(RPC_WALLET_INVALID_LABEL_NAME, "Invalid label name");
     return label;
+}
+
+std::optional<OutputType> ParseWalletOutputType(const CWallet& wallet, std::string_view type)
+{
+    if (type == FormatOutputType(OutputType::P2MR) && wallet.IsP2MRActive()) return OutputType::P2MR;
+    return ParseOutputType(type);
 }
 
 void PushParentDescriptors(const CWallet& wallet, const CScript& script_pubkey, UniValue& entry)

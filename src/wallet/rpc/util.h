@@ -5,6 +5,7 @@
 #ifndef BITCOIN_WALLET_RPC_UTIL_H
 #define BITCOIN_WALLET_RPC_UTIL_H
 
+#include <outputtype.h>
 #include <rpc/util.h>
 #include <script/script.h>
 #include <wallet/wallet.h>
@@ -50,6 +51,9 @@ WalletContext& EnsureWalletContext(const std::any& context);
 
 bool GetAvoidReuseFlag(const CWallet& wallet, const UniValue& param);
 std::string LabelFromValue(const UniValue& value);
+//! Read the name of an address type. "p2mr" is one only while the P2MR rules (BIP 360) are
+//! active for the wallet's chain; without them the names are those of ParseOutputType().
+std::optional<OutputType> ParseWalletOutputType(const CWallet& wallet, std::string_view type);
 //! Fetch parent descriptors of this scriptPubKey.
 void PushParentDescriptors(const CWallet& wallet, const CScript& script_pubkey, UniValue& entry);
 
