@@ -351,7 +351,8 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
         }
 
         // Check policy limits for P2MR spends. These mirror the limits for Taproot script path spends:
-        // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size
+        // - MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit for stack item size, except for items of the
+        //   size of an OP_CHECKSLHDSA signature, without or with a hash type
         // - No annexes
         // In addition, a leaf at depth zero is not spent. Such a leaf is not executed, so the spend
         // is reserved for future rules and could carry any number of unused stack items.
@@ -371,6 +372,7 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             if ((control_block[0] & TAPROOT_LEAF_MASK) == TAPROOT_LEAF_TAPSCRIPT) {
                 // Leaf version 0xc0 (aka Tapscript, see BIP 342)
                 for (const auto& item : stack) {
+                    if (item.size() == SLHDSA_SIGNATURE_SIZE || item.size() == SLHDSA_SIGNATURE_SIZE + 1) continue;
                     if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
                 }
             }

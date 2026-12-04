@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <consensus/amount.h>
+#include <crypto/slhdsa.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
@@ -51,6 +52,17 @@ FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
             if (!random_bytes.empty()) {
                 (void)caching_transaction_signature_checker.VerifyECDSASignature(random_bytes, *pub_key, ConsumeUInt256(fuzzed_data_provider));
             }
+        }
+    }
+    if (fuzzed_data_provider.ConsumeBool()) {
+        const auto pub_key = fuzzed_data_provider.ConsumeBytes<unsigned char>(SLHDSA_PUBKEY_SIZE);
+        const uint256 sighash{ConsumeUInt256(fuzzed_data_provider)};
+        const auto random_bytes = fuzzed_data_provider.ConsumeBytes<unsigned char>(SLHDSA_SIGNATURE_SIZE);
+        if (pub_key.size() == SLHDSA_PUBKEY_SIZE && random_bytes.size() == SLHDSA_SIGNATURE_SIZE) {
+            // Whether the result comes from the cache or not, it is the result of the verification.
+            const bool valid{caching_transaction_signature_checker.VerifySLHDSASignature(random_bytes, pub_key, sighash)};
+            assert(valid == slhdsa::Verify(sighash, random_bytes, pub_key));
+            assert(valid == caching_transaction_signature_checker.VerifySLHDSASignature(random_bytes, pub_key, sighash));
         }
     }
 }

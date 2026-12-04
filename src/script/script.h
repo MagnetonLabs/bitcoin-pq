@@ -210,6 +210,10 @@ enum opcodetype
     // Opcode added by BIP 342 (Tapscript)
     OP_CHECKSIGADD = 0xba,
 
+    // Post-quantum signature check, defined only in P2MR leaves (see doc/pq/spec.md).
+    // Everywhere else this byte is OP_SUBSTR, or OP_SUCCESS127 in a Taproot leaf.
+    OP_CHECKSLHDSA = OP_SUBSTR,
+
     OP_INVALIDOPCODE = 0xff,
 };
 

@@ -8,6 +8,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/slhdsa.h>
 #include <prevector.h>
 #include <pubkey.h>
 #include <script/script.h>
@@ -394,6 +395,50 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
     return true;
 }
 
+static_assert(SLHDSA_PUBKEY_SIZE == slhdsa::PUBLIC_KEY_SIZE);
+static_assert(SLHDSA_SIGNATURE_SIZE == slhdsa::SIGNATURE_SIZE);
+
+/** Whether a stack element is too large to be copied or hashed. Only a script in which OP_CHECKSLHDSA
+ *  is defined can have such an element on its stack: a signature for that opcode. */
+static bool IsLargeElement(const valtype& elem, const ScriptExecutionData& execdata)
+{
+    return execdata.m_slhdsa_active && elem.size() > MAX_SCRIPT_ELEMENT_SIZE;
+}
+
+/** Helper for OP_CHECKSLHDSA. The return value and success are as for EvalChecksig. */
+static bool EvalCheckSLHDSA(const valtype& sig, const valtype& pubkey, ScriptExecutionData& execdata, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror, bool& success)
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+
+    // The validation sequence is the one of EvalChecksigTapscript, and as consensus critical:
+    // an empty signature is a failed check that does not end the script, any other invalid
+    // signature ends it, and public keys of undefined sizes precede the other rules.
+    success = !sig.empty();
+    if (success) {
+        // A check costs as much validation weight as its signature has bytes, and at least as much as
+        // a check of BIP 342. The witness that carries the signature adds its size to the budget.
+        assert(execdata.m_validation_weight_left_init);
+        execdata.m_validation_weight_left -= std::max<int64_t>(VALIDATION_WEIGHT_PER_SIGOP_PASSED, sig.size());
+        if (execdata.m_validation_weight_left < 0) {
+            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+        }
+    }
+    if (pubkey.size() == 0) {
+        return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+    } else if (pubkey.size() == SLHDSA_PUBKEY_SIZE) {
+        if (success && !checker.CheckSLHDSASignature(sig, pubkey, sigversion, execdata, serror)) {
+            return false; // serror is set
+        }
+    } else {
+        // Public keys of other sizes are reserved for future signature schemes.
+        if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+        }
+    }
+
+    return true;
+}
+
 /** Helper for OP_CHECKSIG, OP_CHECKSIGVERIFY, and (in Tapscript) OP_CHECKSIGADD.
  *
  * A return value of false means the script fails entirely. When true is returned, the
@@ -464,8 +509,9 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
             }
 
+            // OP_SUBSTR is OP_CHECKSLHDSA in a script in which that opcode is defined.
             if (opcode == OP_CAT ||
-                opcode == OP_SUBSTR ||
+                (opcode == OP_SUBSTR && !(sigversion == SigVersion::TAPSCRIPT && execdata.m_slhdsa_active)) ||
                 opcode == OP_LEFT ||
                 opcode == OP_RIGHT ||
                 opcode == OP_INVERT ||
@@ -717,6 +763,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x1 x2 -- x1 x2 x1 x2)
                     if (stack.size() < 2)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-2), execdata) || IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch1 = stacktop(-2);
                     valtype vch2 = stacktop(-1);
                     stack.push_back(vch1);
@@ -729,6 +776,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x1 x2 x3 -- x1 x2 x3 x1 x2 x3)
                     if (stack.size() < 3)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-3), execdata) || IsLargeElement(stacktop(-2), execdata) || IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch1 = stacktop(-3);
                     valtype vch2 = stacktop(-2);
                     valtype vch3 = stacktop(-1);
@@ -743,6 +791,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x1 x2 x3 x4 -- x1 x2 x3 x4 x1 x2)
                     if (stack.size() < 4)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-4), execdata) || IsLargeElement(stacktop(-3), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch1 = stacktop(-4);
                     valtype vch2 = stacktop(-3);
                     stack.push_back(vch1);
@@ -778,6 +827,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x - 0 | x x)
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch = stacktop(-1);
                     if (CastToBool(vch))
                         stack.push_back(vch);
@@ -806,6 +856,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x -- x x)
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch = stacktop(-1);
                     stack.push_back(vch);
                 }
@@ -825,6 +876,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x1 x2 -- x1 x2 x1)
                     if (stack.size() < 2)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-2), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch = stacktop(-2);
                     stack.push_back(vch);
                 }
@@ -841,6 +893,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     popstack(stack);
                     if (n < 0 || n >= (int)stack.size())
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (opcode == OP_PICK && IsLargeElement(stacktop(-n-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch = stacktop(-n-1);
                     if (opcode == OP_ROLL)
                         stack.erase(stack.end()-n-1);
@@ -874,6 +927,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (x1 x2 -- x2 x1 x2)
                     if (stack.size() < 2)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype vch = stacktop(-1);
                     stack.insert(stack.end()-2, vch);
                 }
@@ -1038,6 +1092,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     // (in -- hash)
                     if (stack.size() < 1)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    if (IsLargeElement(stacktop(-1), execdata)) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
                     valtype& vch = stacktop(-1);
                     valtype vchHash((opcode == OP_RIPEMD160 || opcode == OP_SHA1 || opcode == OP_HASH160) ? 20 : 32);
                     if (opcode == OP_RIPEMD160)
@@ -1088,6 +1143,25 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                         else
                             return set_error(serror, SCRIPT_ERR_CHECKSIGVERIFY);
                     }
+                }
+                break;
+
+                case OP_CHECKSLHDSA:
+                {
+                    // Only defined in a P2MR leaf while the SLH-DSA rules are active. Elsewhere this
+                    // opcode is OP_SUBSTR, which was rejected above, or OP_SUCCESS127.
+                    if (sigversion != SigVersion::TAPSCRIPT || !execdata.m_slhdsa_active) return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+
+                    // (sig pubkey -- bool)
+                    if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    const valtype& sig = stacktop(-2);
+                    const valtype& pubkey = stacktop(-1);
+
+                    bool success = true;
+                    if (!EvalCheckSLHDSA(sig, pubkey, execdata, flags, checker, sigversion, serror, success)) return false;
+                    popstack(stack);
+                    popstack(stack);
+                    stack.push_back(success ? vchTrue : vchFalse);
                 }
                 break;
 
@@ -1492,7 +1566,7 @@ static bool HandleMissingData(MissingDataBehavior mdb)
 }
 
 template<typename T>
-bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb)
+bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb, uint8_t tapscript_key_version)
 {
     uint8_t ext_flag, key_version;
     switch (sigversion) {
@@ -1502,11 +1576,11 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         break;
     case SigVersion::TAPSCRIPT:
         ext_flag = 1;
-        // key_version must be 0 for now, representing the current version of
-        // 32-byte public keys in the tapscript signature opcode execution.
-        // An upgradable public key version (with a size not 32-byte) may
-        // request a different key_version with a new sigversion.
-        key_version = 0;
+        // key_version is 0 for the signature opcodes of BIP 342, representing the
+        // current version of 32-byte public keys in those opcodes.
+        // OP_CHECKSLHDSA requests SLHDSA_KEY_VERSION, so that its signatures and
+        // theirs never sign the same message.
+        key_version = tapscript_key_version;
         break;
     default:
         assert(false);
@@ -1754,6 +1828,35 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(std::span<cons
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifySLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    // FIPS 205 SLH-DSA.Verify with an empty context string.
+    return slhdsa::Verify(sighash, sig, pubkey);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+    // The caller is responsible for the size of the public key, and for empty signatures.
+    assert(pubkey.size() == SLHDSA_PUBKEY_SIZE);
+    if (sig.size() != SLHDSA_SIGNATURE_SIZE && sig.size() != SLHDSA_SIGNATURE_SIZE + 1) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_SIZE);
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == SLHDSA_SIGNATURE_SIZE + 1) {
+        hashtype = SpanPopBack(sig);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE);
+    }
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb, SLHDSA_KEY_VERSION)) {
+        return set_error(serror, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE);
+    }
+    if (!VerifySLHDSASignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SLHDSA_SIG);
+    return true;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
     // There are two kinds of nLockTime: lock-by-blockheight
@@ -1844,6 +1947,8 @@ template class GenericTransactionSignatureChecker<CMutableTransaction>;
 static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, const CScript& exec_script, script_verify_flags flags, SigVersion sigversion, const BaseSignatureChecker& checker, ScriptExecutionData& execdata, ScriptError* serror)
 {
     std::vector<valtype> stack{stack_span.begin(), stack_span.end()};
+    //! Whether the script has an OP_CHECKSLHDSA opcode, executed or not.
+    bool has_checkslhdsa{false};
 
     if (sigversion == SigVersion::TAPSCRIPT) {
         // OP_SUCCESSx processing overrides everything, including stack element size limits
@@ -1855,6 +1960,10 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
             }
             // New opcodes will be listed here. May use a different sigversion to modify existing opcodes.
+            if (execdata.m_slhdsa_active && opcode == OP_CHECKSLHDSA) {
+                has_checkslhdsa = true;
+                continue;
+            }
             if (IsOpSuccess(opcode)) {
                 if (flags & SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS) {
                     return set_error(serror, SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
@@ -1867,9 +1976,14 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
         if (stack.size() > MAX_STACK_SIZE) return set_error(serror, SCRIPT_ERR_STACK_SIZE);
     }
 
-    // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack
+    // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack.
+    // A script with OP_CHECKSLHDSA needs signatures that are larger than that: its initial stack may
+    // also have elements of exactly the size of such a signature, without or with a hash type.
+    // Without the SLH-DSA rules the same script is valid through OP_SUCCESSx.
     for (const valtype& elem : stack) {
-        if (elem.size() > MAX_SCRIPT_ELEMENT_SIZE) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
+        if (elem.size() <= MAX_SCRIPT_ELEMENT_SIZE) continue;
+        if (has_checkslhdsa && (elem.size() == SLHDSA_SIGNATURE_SIZE || elem.size() == SLHDSA_SIGNATURE_SIZE + 1)) continue;
+        return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
     // Run the script interpreter.
@@ -2050,6 +2164,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             exec_script = CScript(script.begin(), script.end());
             execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
             execdata.m_validation_weight_left_init = true;
+            // P2MR leaves are the only scripts in which OP_CHECKSLHDSA is defined.
+            execdata.m_slhdsa_active = (flags & SCRIPT_VERIFY_SLHDSA) != 0;
             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
         }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
@@ -2260,6 +2376,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
         FLAG_NAME(P2MR),
+        FLAG_NAME(SLHDSA),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

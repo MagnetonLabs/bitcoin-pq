@@ -1066,7 +1066,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
                 ScriptError serror{SCRIPT_ERR_OK};
                 if (amount == MAX_MONEY && !txin.scriptWitness.IsNull()) {
                     input_errors[i] = _("Missing amount");
-                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
                     input_errors.erase(i);
                 } else {
                     input_errors[i] = Untranslated(ScriptErrorString(serror));

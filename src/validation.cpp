@@ -1137,7 +1137,7 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     // The post-quantum rules are only applied once they are active for the next block. Before that, spends of
     // the output types they define are rejected through SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.
     if (DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ)) {
-        scriptVerifyFlags |= SCRIPT_VERIFY_P2MR;
+        scriptVerifyFlags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
     }
 
     // Check input scripts and signatures.
@@ -2289,9 +2289,9 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
-    // Enforce the post-quantum rules: P2MR (BIP 360)
+    // Enforce the post-quantum rules: P2MR (BIP 360) and OP_CHECKSLHDSA
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQ)) {
-        flags |= SCRIPT_VERIFY_P2MR;
+        flags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
     }
 
     return flags;

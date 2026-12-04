@@ -63,6 +63,7 @@ FUZZ_TARGET(script_flags)
             assert(ret == (serror == SCRIPT_ERR_OK));
 
             // Verify that removing flags from a passing test or adding flags to a failing test does not change the result
+            const script_verify_flags first_flags{verify_flags};
             if (ret) {
                 verify_flags &= ~fuzzed_flags;
             } else {
@@ -74,7 +75,17 @@ FUZZ_TARGET(script_flags)
             const bool ret_fuzzed = VerifyScript(tx.vin.at(i).scriptSig, prevout.scriptPubKey, &tx.vin.at(i).scriptWitness, verify_flags, checker, &serror_fuzzed);
             assert(ret_fuzzed == (serror_fuzzed == SCRIPT_ERR_OK));
 
-            assert(ret_fuzzed == ret);
+            if (ret_fuzzed != ret) {
+                // There is one exception. The flags that discourage an upgrade reject what is not
+                // defined yet; the flag that defines it can make the same spend valid. SCRIPT_VERIFY_P2MR
+                // does that for a witness program, and SCRIPT_VERIFY_SLHDSA for an opcode. In the node
+                // the two flags are always set together, and only when the deployment is active.
+                const ScriptError failure{ret ? serror_fuzzed : serror};
+                const auto changed = [&](script_verify_flags flag) { return bool(first_flags & flag) != bool(verify_flags & flag); };
+                const bool program_defined{failure == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM && changed(SCRIPT_VERIFY_P2MR)};
+                const bool opcode_defined{failure == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS && changed(SCRIPT_VERIFY_SLHDSA)};
+                assert(program_defined || opcode_defined);
+            }
         }
     } catch (const std::ios_base::failure&) {
         return;
