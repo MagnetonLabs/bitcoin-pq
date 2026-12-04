@@ -11,6 +11,7 @@ existing chain, transaction history and supply rules unchanged.
   project. Do not use it to secure real funds.
 - Report security issues in the post-quantum code as described in
   [SECURITY.md](SECURITY.md).
+- The rules this fork adds are specified in [doc/pq/spec.md](doc/pq/spec.md).
 
 The upstream README follows.
 
