@@ -476,7 +476,12 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
   descriptors of the wallet. The wallet file holds the master extended public key without
   encryption, and `gethdkeys` prints it. Who has either and a quantum computer gets every key of
   the wallet, the SLH-DSA keys included. The output scripts, the transactions, `listdescriptors`
-  and PSBTs do not give it.
+  and PSBTs do not give it. Two more places give a public key at or above a node. The wallet
+  file holds the public key of each node without encryption, because a wallet stores a private
+  key under its public key: that is so in an encrypted wallet, and in a wallet that has no
+  master key because it got its P2MR descriptors from `importdescriptors`. And an unlocked
+  wallet answers `derivehdkey` with the extended public key at whatever path it is asked for,
+  the path of a node included.
 * Each SLH-DSA public key is stored when it is made, since nothing public gives it. Making one
   takes 9 ms: `createwalletdescriptor "p2mr"` takes 18 s with the default key pool of 1,000
   (2,000 keys). A locked wallet gives out the addresses whose keys it has made, and then reports that
@@ -492,7 +497,11 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
   set). If more addresses in a row were given out and never paid to, the payments after them
   are not found: make the key pool larger with `keypoolrefill` and rescan again.
 * While the deployment is not active, a wallet that has P2MR descriptors loads, counts its P2MR
-  coins in its balance and does not spend them: they are listed as not solvable.
+  coins in its balance and does not spend them: they are listed as not solvable. As with any
+  coin that a wallet has no solving data for, a payment fails with "Missing solving data for
+  estimating transaction size" when coin selection takes such a coin, and `sendall` fails: lock
+  the P2MR coins with `lockunspent` to pay from the others. The same holds while the deployment
+  is active for a coin whose tree has no leaf of the kind that `-p2mrspend` names.
 
 ### Wallet spending
 
@@ -507,15 +516,17 @@ option decides the signature and the size that the fee is set for:
 
 * A transaction of standard size has room for 49 inputs with an SLH-DSA signature. With 50 the
   wallet answers "Transaction too large".
-* The change of a wallet that has P2MR descriptors goes to a P2MR address while the deployment
-  is active, unless `-changetype` or `change_type` say otherwise. `change_type` takes `p2mr`.
+* The change of a transaction that a wallet with P2MR descriptors makes goes to a P2MR address
+  while the deployment is active, unless `-changetype` or `change_type` say otherwise.
+  `change_type` takes `p2mr`. `getrawchangeaddress` without a type gives an address of the type
+  it gave before the wallet had P2MR descriptors.
 * **Limit:** a transaction that is funded under one value of `-p2mrspend` and signed under the
   other pays the fee of the wrong leaf: for each such input up to 27 times too little for an
   SLH-DSA witness, or that much too much for a Schnorr witness. This can happen with
   `fundrawtransaction` or `walletcreatefundedpsbt` when the transaction is signed after a
   restart with the other value, or by another node.
 * For a P2MR input that is not the wallet's, the wallet does not know the size: give it with
-  `input_weights`.
+  `input_weights`. `solving_data` does not take an `mr()` descriptor.
 * `signrawtransactionwithkey` cannot sign a P2MR input: it has no way to be told the script tree.
 
 ### Moving coins to P2MR addresses
