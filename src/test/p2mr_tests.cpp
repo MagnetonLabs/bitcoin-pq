@@ -6,7 +6,10 @@
 #include <test/data/bip360_p2mr_spending.json.h>
 
 #include <addresstype.h>
+#include <chainparams.h>
 #include <coins.h>
+#include <common/args.h>
+#include <consensus/params.h>
 #include <consensus/validation.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -16,9 +19,11 @@
 #include <script/script_error.h>
 #include <script/solver.h>
 #include <streams.h>
+#include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
 #include <univalue.h>
+#include <util/chaintype.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 
@@ -283,6 +288,33 @@ BOOST_AUTO_TEST_CASE(p2mr_witness_standardness)
     BOOST_CHECK(!is_standard(1, {script, control_depth_zero}));
     BOOST_CHECK(!is_standard(1, {item, script, control_depth_zero}));
     BOOST_CHECK(!is_standard(1, {item, item, item, script, control_depth_zero}));
+}
+
+BOOST_AUTO_TEST_CASE(pq_deployment_only_changeable_on_regtest)
+{
+    const auto start_time = [](const ArgsManager& args, ChainType chain) {
+        return CreateChainParams(args, chain)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime;
+    };
+
+    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::TESTNET4, ChainType::SIGNET}) {
+        BOOST_CHECK_EQUAL(start_time(ArgsManager{}, chain), Consensus::BIP9Deployment::NEVER_ACTIVE);
+        // No -vbparams value can turn the rules on, or start signalling for them, outside regtest.
+        for (const std::string value : {"pq:-1:9223372036854775807", "pq:0:9223372036854775807", "pq:-2:9223372036854775807"}) {
+            ArgsManager args;
+            args.ForceSetArg("-vbparams", value);
+            BOOST_CHECK_EXCEPTION(CreateChainParams(args, chain), std::runtime_error, HasReason{"The pq deployment can only be changed on regtest"});
+        }
+        // Other deployments can be changed as before.
+        ArgsManager args;
+        args.ForceSetArg("-vbparams", "testdummy:1199145601:1230767999");
+        BOOST_CHECK_EQUAL(start_time(args, chain), Consensus::BIP9Deployment::NEVER_ACTIVE);
+        BOOST_CHECK_EQUAL(CreateChainParams(args, chain)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime, 1199145601);
+    }
+
+    BOOST_CHECK_EQUAL(start_time(ArgsManager{}, ChainType::REGTEST), Consensus::BIP9Deployment::ALWAYS_ACTIVE);
+    ArgsManager args;
+    args.ForceSetArg("-vbparams", "pq:-2:9223372036854775807");
+    BOOST_CHECK_EQUAL(start_time(args, ChainType::REGTEST), Consensus::BIP9Deployment::NEVER_ACTIVE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

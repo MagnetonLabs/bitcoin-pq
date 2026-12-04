@@ -23,7 +23,9 @@
 
 using util::SplitString;
 
-static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::DeploymentOptions& options)
+//! @param[in] allow_pq  Whether -vbparams may change the pq deployment. Its rules change which blocks are valid,
+//!                      so it can only be changed on regtest: anywhere else the node would leave its network.
+static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::DeploymentOptions& options, bool allow_pq)
 {
     for (const std::string& arg : args.GetArgs("-testactivationheight")) {
         const auto found{arg.find('@')};
@@ -73,6 +75,9 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
         bool found = false;
         for (int j=0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
             if (vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
+                if (j == Consensus::DEPLOYMENT_PQ && !allow_pq) {
+                    throw std::runtime_error("The pq deployment can only be changed on regtest.");
+                }
                 options.version_bits_parameters[Consensus::DeploymentPos(j)] = vbparams;
                 found = true;
                 LogInfo("Setting version bits activation parameters for %s to start=%ld, timeout=%ld, min_activation_height=%d",
@@ -88,12 +93,12 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
 
 void ReadMainNetArgs(const ArgsManager& args, CChainParams::MainNetOptions& options)
 {
-    HandleDeploymentArgs(args, options.dep_opts);
+    HandleDeploymentArgs(args, options.dep_opts, /*allow_pq=*/false);
 }
 
 void ReadTestNetArgs(const ArgsManager& args, CChainParams::TestNetOptions& options)
 {
-    HandleDeploymentArgs(args, options.dep_opts);
+    HandleDeploymentArgs(args, options.dep_opts, /*allow_pq=*/false);
 }
 
 void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& options)
@@ -112,7 +117,7 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
         }
         options.challenge.emplace(*val);
     }
-    HandleDeploymentArgs(args, options.dep_opts);
+    HandleDeploymentArgs(args, options.dep_opts, /*allow_pq=*/false);
 }
 
 void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
@@ -120,7 +125,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
     if (HasTestOption(args, "bip94")) options.enforce_bip94 = true;
 
-    HandleDeploymentArgs(args, options.dep_opts);
+    HandleDeploymentArgs(args, options.dep_opts, /*allow_pq=*/true);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
