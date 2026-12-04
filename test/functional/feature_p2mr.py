@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test Pay-to-Merkle-Root outputs (BIP 360).
+
+Node 0 enforces the post-quantum deployment ("pq"), which is always active on
+regtest. Node 1 has the deployment turned off, so a P2MR output is an undefined
+witness program for it. The two nodes are not connected.
+"""
+
+from test_framework.address import (
+    address_to_scriptpubkey,
+    merkle_root_to_p2mr,
+)
+from test_framework.blocktools import (
+    add_witness_commitment,
+    create_block,
+    create_coinbase,
+)
+from test_framework.key import (
+    compute_xonly_pubkey,
+    sign_schnorr,
+)
+from test_framework.messages import (
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxInWitness,
+    CTxOut,
+)
+from test_framework.script import (
+    ANNEX_TAG,
+    CScript,
+    OP_CHECKSIG,
+    OP_DROP,
+    OP_RETURN,
+    SIGHASH_DEFAULT,
+    TaprootSignatureHash,
+    p2mr_construct,
+    p2mr_control_block,
+)
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import (
+    assert_equal,
+    assert_raises_rpc_error,
+)
+from test_framework.wallet import MiniWallet
+
+PQ_OFF = "-vbparams=pq:-2:9223372036854775807"
+AMOUNT = 100_000
+FEE = 1_000
+UNKNOWN_LEAF_VERSION = 0xc2
+
+MEMPOOL_SCRIPT_ERROR = "mempool-script-verify-flag-failed"
+BLOCK_SCRIPT_ERROR = "block-script-verify-flag-failed"
+
+ERR_SIG = "Invalid Schnorr signature"
+ERR_CONTROL_BYTE = "Invalid P2MR control byte"
+ERR_CONTROL_SIZE = "Invalid Taproot control block size"
+ERR_MISMATCH = "Witness program hash mismatch"
+ERR_WITNESS_SIZE = "P2MR witness must contain a script and a control block"
+ERR_WITNESS_EMPTY = "Witness program was passed an empty witness"
+ERR_UNKNOWN_LEAF = "Taproot version reserved for soft-fork upgrades"
+
+
+class P2MRTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 2
+        self.extra_args = [
+            ["-acceptnonstdtxn=0"],
+            ["-acceptnonstdtxn=0", PQ_OFF],
+        ]
+
+    def setup_network(self):
+        # The nodes disagree on the validity of blocks, so they stay unconnected.
+        self.setup_nodes()
+
+    def fund(self, wallet, node, script_pubkey):
+        """Create a P2MR output. Returns the outpoint and the output."""
+        res = wallet.send_to(from_node=node, scriptPubKey=script_pubkey, amount=AMOUNT)
+        return COutPoint(int(res["txid"], 16), res["sent_vout"]), res["tx"].vout[res["sent_vout"]]
+
+    def spend(self, wallet, utxo, witness=None):
+        """Create a transaction that spends a single P2MR output to the wallet."""
+        outpoint, prevout = utxo
+        tx = CTransaction()
+        tx.version = 2
+        tx.vin = [CTxIn(outpoint)]
+        tx.vout = [CTxOut(prevout.nValue - FEE, wallet.get_output_script())]
+        if witness is not None:
+            self.set_witness(tx, witness)
+        return tx
+
+    def set_witness(self, tx, witness):
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = witness
+
+    def sign(self, tx, utxo, leaf, key, *, annex=None):
+        """Sign the only input of tx for a script path spend through the given leaf."""
+        sighash = TaprootSignatureHash(tx, [utxo[1]], SIGHASH_DEFAULT, 0, scriptpath=True, leaf_script=leaf.script, leaf_ver=leaf.version, codeseparator_pos=0xffffffff, annex=annex)
+        return sign_schnorr(key, sighash)
+
+    def submit_block(self, node, txs):
+        tip = node.getbestblockhash()
+        block = create_block(int(tip, 16), create_coinbase(node.getblockcount() + 1), ntime=node.getblockheader(tip)["time"] + 1, txlist=txs)
+        add_witness_commitment(block)
+        block.solve()
+        return block, node.submitblock(block.serialize().hex())
+
+    def check_block_accepted(self, node, tx):
+        block, res = self.submit_block(node, [tx])
+        assert_equal(res, None)
+        assert_equal(node.getbestblockhash(), block.hash_hex)
+        assert_equal(node.gettxout(tx.txid_hex, 0)["confirmations"], 1)
+
+    def check_block_rejected(self, node, tx, error):
+        tip = node.getbestblockhash()
+        _, res = self.submit_block(node, [tx])
+        assert_equal(res, f"{BLOCK_SCRIPT_ERROR} ({error})")
+        assert_equal(node.getbestblockhash(), tip)
+
+    def check_mempool_rejected(self, node, tx, reason):
+        res = node.testmempoolaccept([tx.serialize().hex()])[0]
+        assert_equal(res["allowed"], False)
+        assert_equal(res["reject-reason"], reason)
+        assert_raises_rpc_error(-26, reason, node.sendrawtransaction, tx.serialize().hex())
+
+    def check_invalid(self, node, tx, error, *, mempool_reason=None):
+        """Check that tx is rejected by the mempool and makes a block invalid."""
+        self.check_mempool_rejected(node, tx, mempool_reason or f"{MEMPOOL_SCRIPT_ERROR} ({error})")
+        self.check_block_rejected(node, tx, error)
+
+    def check_nonstandard(self, node, tx, mempool_reason):
+        """Check that tx is rejected by the mempool but valid in a block."""
+        self.check_mempool_rejected(node, tx, mempool_reason)
+        self.check_block_accepted(node, tx)
+
+    def check_standard(self, node, wallet, tx):
+        """Check that tx is accepted by the mempool and mined."""
+        res = node.testmempoolaccept([tx.serialize().hex()])[0]
+        assert_equal(res["allowed"], True)
+        txid = node.sendrawtransaction(tx.serialize().hex())
+        assert_equal(txid, tx.txid_hex)
+        assert txid in node.getrawmempool()
+        blockhash = self.generate(wallet, 1, sync_fun=self.no_op)[0]
+        assert_equal(node.gettxout(txid, 0)["confirmations"], 1)
+        assert_equal(node.getrawtransaction(txid, True, blockhash)["confirmations"], 1)
+        assert_equal(node.gettxout(tx.vin[0].prevout.hash.to_bytes(32, "big").hex(), tx.vin[0].prevout.n), None)
+
+    def test_deployment(self):
+        self.log.info("The pq deployment is active on regtest unless it is turned off")
+        pq_on = self.nodes[0].getdeploymentinfo()["deployments"]["pq"]
+        assert_equal(pq_on["type"], "bip9")
+        assert_equal(pq_on["active"], True)
+        assert_equal(pq_on["bip9"]["status"], "active")
+        # A deployment that can never activate is not listed.
+        assert "pq" not in self.nodes[1].getdeploymentinfo()["deployments"]
+
+    def test_address(self, tree):
+        self.log.info("P2MR outputs have a bech32m address with witness version 2")
+        for node in self.nodes:
+            address = merkle_root_to_p2mr(tree.merkle_root)
+            assert address.startswith("bcrt1z")
+            assert_equal(address_to_scriptpubkey(address), tree.scriptPubKey)
+            info = node.validateaddress(address)
+            assert_equal(info["isvalid"], True)
+            assert_equal(info["address"], address)
+            assert_equal(info["scriptPubKey"], tree.scriptPubKey.hex())
+            assert_equal(info["isscript"], True)
+            assert_equal(info["iswitness"], True)
+            assert_equal(info["witness_version"], 2)
+            assert_equal(info["witness_program"], tree.merkle_root.hex())
+            decoded = node.decodescript(tree.scriptPubKey.hex())
+            assert_equal(decoded["type"], "witness_v2_p2mr")
+            assert_equal(decoded["address"], address)
+            assert_equal(decoded["asm"], f"2 {tree.merkle_root.hex()}")
+            assert "segwit" not in decoded
+            assert "p2sh" not in decoded
+
+    def test_valid_spends(self, node, wallet, tree, keys):
+        self.log.info("A P2MR output is created and spent through each of its signature leaves")
+        address = merkle_root_to_p2mr(tree.merkle_root)
+        utxos = {name: self.fund(wallet, node, tree.scriptPubKey) for name in ["a", "b"]}
+        blockhash = self.generate(wallet, 1, sync_fun=self.no_op)[0]
+        for outpoint, _ in utxos.values():
+            funding_txid = outpoint.hash.to_bytes(32, "big").hex()
+            txout = node.gettxout(funding_txid, outpoint.n)
+            assert_equal(txout["scriptPubKey"]["type"], "witness_v2_p2mr")
+            assert_equal(txout["scriptPubKey"]["address"], address)
+            vout = node.getrawtransaction(funding_txid, True, blockhash)["vout"][outpoint.n]
+            assert_equal(vout["scriptPubKey"]["type"], "witness_v2_p2mr")
+            assert_equal(vout["scriptPubKey"]["address"], address)
+
+        # Leaf "a" is at depth 1, leaf "b" at depth 2.
+        assert_equal(len(p2mr_control_block(tree.leaves["a"])), 1 + 32)
+        assert_equal(len(p2mr_control_block(tree.leaves["b"])), 1 + 2 * 32)
+        for name, utxo in utxos.items():
+            leaf = tree.leaves[name]
+            tx = self.spend(wallet, utxo)
+            self.set_witness(tx, [self.sign(tx, utxo, leaf, keys[name]), leaf.script, p2mr_control_block(leaf)])
+            self.check_standard(node, wallet, tx)
+
+    def test_invalid_spends(self, node, wallet, tree, keys):
+        self.log.info("Spends that break the P2MR rules are rejected by the mempool and in blocks")
+        utxo = self.fund(wallet, node, tree.scriptPubKey)
+        self.generate(wallet, 1, sync_fun=self.no_op)
+
+        leaf = tree.leaves["b"]
+        control = p2mr_control_block(leaf)
+        tx = self.spend(wallet, utxo)
+        sig = self.sign(tx, utxo, leaf, keys["b"])
+
+        self.log.info("- invalid signature")
+        bad_sig = sig[:-1] + bytes([sig[-1] ^ 1])
+        self.set_witness(tx, [bad_sig, leaf.script, control])
+        self.check_invalid(node, tx, ERR_SIG)
+
+        self.log.info("- signature for another leaf")
+        self.set_witness(tx, [self.sign(tx, utxo, tree.leaves["a"], keys["b"]), leaf.script, control])
+        self.check_invalid(node, tx, ERR_SIG)
+
+        self.log.info("- control byte with the lowest bit unset")
+        self.set_witness(tx, [sig, leaf.script, bytes([leaf.version]) + leaf.merklebranch])
+        self.check_invalid(node, tx, ERR_CONTROL_BYTE)
+
+        self.log.info("- tampered Merkle path")
+        self.set_witness(tx, [sig, leaf.script, control[:-1] + bytes([control[-1] ^ 1])])
+        self.check_invalid(node, tx, ERR_MISMATCH)
+
+        self.log.info("- Merkle path of another leaf")
+        self.set_witness(tx, [sig, leaf.script, p2mr_control_block(tree.leaves["a"])])
+        self.check_invalid(node, tx, ERR_MISMATCH)
+
+        self.log.info("- tampered script")
+        self.set_witness(tx, [sig, bytes(leaf.script) + bytes([OP_DROP]), control])
+        self.check_invalid(node, tx, ERR_MISMATCH)
+
+        self.log.info("- control block size that is not 1 + 32 * m")
+        for bad_control in [control + b"\x00", control[:-1], control[:1] + bytes(32 * 129)]:
+            self.set_witness(tx, [sig, leaf.script, bad_control])
+            self.check_invalid(node, tx, ERR_CONTROL_SIZE)
+
+        self.log.info("- empty control block")
+        self.set_witness(tx, [sig, leaf.script, b""])
+        self.check_invalid(node, tx, ERR_CONTROL_SIZE, mempool_reason="bad-witness-nonstandard")
+
+        self.log.info("- single witness element")
+        for element in [leaf.script, control, b""]:
+            self.set_witness(tx, [element])
+            self.check_invalid(node, tx, ERR_WITNESS_SIZE, mempool_reason="bad-witness-nonstandard")
+
+        self.log.info("- two witness elements of which the last is an annex")
+        self.set_witness(tx, [leaf.script, bytes([ANNEX_TAG]) + leaf.merklebranch])
+        self.check_invalid(node, tx, ERR_WITNESS_SIZE)
+
+        self.log.info("- empty witness")
+        tx.wit.vtxinwit = []
+        self.check_invalid(node, tx, ERR_WITNESS_EMPTY)
+
+        self.log.info("- the same output is still spendable with a valid witness")
+        self.set_witness(tx, [sig, leaf.script, control])
+        self.check_standard(node, wallet, tx)
+
+    def test_nonstandard_spends(self, node, wallet, tree, keys):
+        self.log.info("Spends that are valid but not relayed")
+        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(3)]
+        self.generate(wallet, 1, sync_fun=self.no_op)
+
+        self.log.info("- annex")
+        leaf = tree.leaves["a"]
+        annex = bytes([ANNEX_TAG]) + b"annex"
+        tx = self.spend(wallet, utxos[0])
+        self.set_witness(tx, [self.sign(tx, utxos[0], leaf, keys["a"], annex=annex), leaf.script, p2mr_control_block(leaf), annex])
+        self.check_nonstandard(node, tx, "bad-witness-nonstandard")
+
+        self.log.info("- annex that the signature does not commit to")
+        tx = self.spend(wallet, utxos[1])
+        self.set_witness(tx, [self.sign(tx, utxos[1], leaf, keys["a"]), leaf.script, p2mr_control_block(leaf), annex])
+        self.check_invalid(node, tx, ERR_SIG, mempool_reason="bad-witness-nonstandard")
+
+        self.log.info("- stack item larger than 80 bytes")
+        leaf = tree.leaves["drop"]
+        self.set_witness(tx, [self.sign(tx, utxos[1], leaf, keys["a"]), bytes(81), leaf.script, p2mr_control_block(leaf)])
+        self.check_nonstandard(node, tx, "bad-witness-nonstandard")
+
+        self.log.info("- unknown leaf version")
+        leaf = tree.leaves["unknown"]
+        assert_equal(p2mr_control_block(leaf)[0], UNKNOWN_LEAF_VERSION | 1)
+        tx = self.spend(wallet, utxos[2], [leaf.script, p2mr_control_block(leaf)])
+        self.check_nonstandard(node, tx, f"{MEMPOOL_SCRIPT_ERROR} ({ERR_UNKNOWN_LEAF})")
+
+    def test_depth_zero(self, node, wallet, keys):
+        self.log.info("A leaf at depth zero is not executed, and spending it is not standard")
+        script = CScript([compute_xonly_pubkey(keys["a"])[0], OP_CHECKSIG])
+        tree = p2mr_construct([("only", script)])
+        leaf = tree.leaves["only"]
+        assert_equal(tree.merkle_root, leaf.leaf_hash)
+        assert_equal(p2mr_control_block(leaf), bytes([0xc1]))
+        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(2)]
+        self.generate(wallet, 1, sync_fun=self.no_op)
+
+        self.log.info("- the commitment to the script is still checked")
+        tx = self.spend(wallet, utxos[0], [bytes(script) + bytes([OP_DROP]), p2mr_control_block(leaf)])
+        self.check_invalid(node, tx, ERR_MISMATCH, mempool_reason="bad-witness-nonstandard")
+        tx = self.spend(wallet, utxos[0], [script, bytes([0xc0])])
+        self.check_invalid(node, tx, ERR_CONTROL_BYTE, mempool_reason="bad-witness-nonstandard")
+
+        self.log.info("- without a signature: valid, but not relayed")
+        tx = self.spend(wallet, utxos[0], [script, p2mr_control_block(leaf)])
+        self.check_nonstandard(node, tx, "bad-witness-nonstandard")
+
+        self.log.info("- with stack items that would fail the script: valid, but not relayed")
+        tx = self.spend(wallet, utxos[1], [bytes(64), b"\x01", script, p2mr_control_block(leaf)])
+        self.check_nonstandard(node, tx, "bad-witness-nonstandard")
+
+    def test_pq_off(self, node, wallet, tree, keys):
+        self.log.info("With the deployment off, a P2MR output is an undefined witness program")
+        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(3)]
+        self.generate(wallet, 1, sync_fun=self.no_op)
+
+        self.log.info("- a valid P2MR spend is not relayed")
+        leaf = tree.leaves["a"]
+        tx = self.spend(wallet, utxos[0])
+        self.set_witness(tx, [self.sign(tx, utxos[0], leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)])
+        self.check_mempool_rejected(node, tx, "bad-txns-nonstandard-inputs")
+        assert_equal(node.testmempoolaccept([tx.serialize().hex()])[0]["reject-details"], "bad-txns-nonstandard-inputs, input 0 witness program is undefined")
+
+        self.log.info("- it is valid in a block")
+        self.check_block_accepted(node, tx)
+
+        self.log.info("- so is a spend with an arbitrary witness")
+        tx = self.spend(wallet, utxos[1], [b"\x01"])
+        self.check_mempool_rejected(node, tx, "bad-txns-nonstandard-inputs")
+        self.check_block_accepted(node, tx)
+
+        self.log.info("- and a spend without a witness")
+        tx = self.spend(wallet, utxos[2])
+        self.check_mempool_rejected(node, tx, "bad-txns-nonstandard-inputs")
+        self.check_block_accepted(node, tx)
+
+    def run_test(self):
+        wallets = [MiniWallet(node) for node in self.nodes]
+
+        keys = {"a": (1).to_bytes(32, "big"), "b": (2).to_bytes(32, "big")}
+        pubkeys = {name: compute_xonly_pubkey(key)[0] for name, key in keys.items()}
+        tree = p2mr_construct([
+            ("a", CScript([pubkeys["a"], OP_CHECKSIG])),
+            [
+                ("b", CScript([pubkeys["b"], OP_CHECKSIG])),
+                [
+                    ("drop", CScript([OP_DROP, pubkeys["a"], OP_CHECKSIG])),
+                    ("unknown", CScript([OP_RETURN]), UNKNOWN_LEAF_VERSION),
+                ],
+            ],
+        ])
+
+        self.test_deployment()
+        self.test_address(tree)
+        self.test_valid_spends(self.nodes[0], wallets[0], tree, keys)
+        self.test_invalid_spends(self.nodes[0], wallets[0], tree, keys)
+        self.test_nonstandard_spends(self.nodes[0], wallets[0], tree, keys)
+        self.test_depth_zero(self.nodes[0], wallets[0], keys)
+        self.test_pq_off(self.nodes[1], wallets[1], tree, keys)
+
+
+if __name__ == '__main__':
+    P2MRTest(__file__).main()

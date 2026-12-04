@@ -149,6 +149,10 @@ def output_key_to_p2tr(key, main=False):
     assert_equal(len(key), 32)
     return program_to_witness(1, key, main)
 
+def merkle_root_to_p2mr(merkle_root, main=False):
+    assert_equal(len(merkle_root), 32)
+    return program_to_witness(2, merkle_root, main)
+
 def p2a(main=False):
     return program_to_witness(1, "4e73", main)
 
