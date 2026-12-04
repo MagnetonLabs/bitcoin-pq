@@ -52,8 +52,10 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    `git worktree remove <path> && git worktree prune`.
 8. **Run the lint scripts before every push; they take 11 s.**
    ```sh
-   for f in test/lint/lint-*.py; do python3 "$f" > /dev/null || echo "FAILED: $f"; done
+   for f in test/lint/lint-*.py test/lint/check-doc.py; do python3 "$f" > /dev/null || echo "FAILED: $f"; done
    ```
+   `check-doc.py` checks that every option is documented. A new wallet option also needs a line
+   in `src/dummywallet.cpp`, or a node built without the wallet refuses to start with it.
    `lint-shell.py` always fails on macOS (`shellcheck` cannot follow `/etc/os-release`, SC1091),
    and `lint-python.py` skips itself because `lief` is not installed. Those two, `flake8` and the
    remaining checks only run in the `lint` job of the `PQ CI` workflow (about 3 minutes); check
