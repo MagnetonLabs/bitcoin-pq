@@ -687,14 +687,16 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     const std::optional<P2MRLeaf> kind{creator.P2MRLeafToSign()};
     if (!kind) return false;
 
-    // What sigdata has is for another output: use none of it.
-    if (!sigdata.p2mr_spenddata.merkle_root.IsNull() && sigdata.p2mr_spenddata.merkle_root != merkle_root) return false;
+    // A Merkle root that came with sigdata says nothing: each leaf is checked against the output
+    // below, and whoever passes a PSBT on must not be able to stop a signer with another root.
 
     using Leaf = std::pair<std::vector<unsigned char>, int>;
     //! The hash of a leaf, if its control block shows that it is in the tree of this output.
     const auto hash_if_in_tree{[&](const Leaf& leaf, const std::vector<unsigned char>& control) -> std::optional<uint256> {
         const auto& [script, leaf_version] = leaf;
-        if (control.size() < P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || (control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0) return std::nullopt;
+        // Not the one leaf of a tree of one leaf: the consensus rules do not run its script, so
+        // anything would pass for its signature here, and the mempool refuses the spend.
+        if (control.size() <= P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || (control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0) return std::nullopt;
         if ((leaf_version & ~int{TAPROOT_LEAF_MASK}) != 0 || control[0] != (leaf_version | 1)) return std::nullopt;
         const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
         if (ComputeP2MRMerkleRoot(control, leaf_hash) != merkle_root) return std::nullopt;

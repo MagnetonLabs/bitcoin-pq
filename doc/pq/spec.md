@@ -149,7 +149,8 @@ next block, an input that spends a P2MR output and already has its witness is ch
 it is by:
 
 * `signrawtransactionwithkey` and `signrawtransactionwithwallet`: a valid witness is kept and the
-  input is complete, an invalid one is reported with its script error;
+  input is complete, an invalid one is reported with its script error. A wallet that can sign for
+  the input (Part 3) signs it again in place of an invalid witness;
 * `finalizepsbt`, `analyzepsbt`, `descriptorprocesspsbt` and `walletprocesspsbt`: an input is
   complete if and only if its final witness is valid, whichever way the PSBT carries the spent
   output;
@@ -424,18 +425,26 @@ The signature and the key origin of a Schnorr leaf are in the fields that Taproo
 (`PSBT_IN_TAP_SCRIPT_SIG`, `PSBT_IN_TAP_BIP32_DERIVATION`, `PSBT_OUT_TAP_BIP32_DERIVATION`).
 
 * The fields stay proprietary fields: a PSBT is read, ordered and written as v32.1 does, and
-  `decodepsbt` shows them under `proprietary`. While the deployment is not active nothing reads
+  `decodepsbt` shows them under `proprietary`. While the deployment is not active nothing uses
   them.
 * A field that is not well-formed is kept as it is and not used. Well-formed is: key data and
   value of the sizes above; a control block of `1 + 32 * m` bytes with `m` at most 128; a tree
   that a P2MR output can have; a key origin written in the one way that the writer writes it.
+  One field is written over: who knows the tree of the output writes its Merkle root into the
+  Merkle root field, whatever was there.
 * A leaf script from a PSBT is used only if its control block shows that it is in the tree of the
-  output that the input spends. A signer makes signatures only for leaves of a tree that it has
-  itself, from a descriptor: for a tree that only the PSBT names it signs nothing, and it adds no
-  key origin.
+  output that the input spends, and that the tree has more than one leaf. The Merkle root field
+  is not what decides: another party cannot stop a signer with it. A signer makes signatures
+  only for leaves of a tree that it has itself, from a descriptor: for a tree that only the PSBT
+  names it signs nothing, and it adds no key origin.
+* An input that spends a tree of one leaf is not signed and not completed from the fields: the
+  consensus rules do not run the script of such a leaf, so nothing in the fields would be a
+  signature.
 * A signer signs through one kind of leaf (the Schnorr leaf, unless the wallet is set otherwise).
   It never signs through the other kind in its place. An input is complete as soon as there is
-  a signature for a leaf of either kind; with both, the finalizer takes the smaller witness.
+  a signature for a leaf of either kind. With both, the finalizer takes the witness of the kind
+  it is set to: `finalizepsbt` the smaller one, the Schnorr leaf, and `walletprocesspsbt` the
+  one of `-p2mrspend`.
 * The default hash type of a P2MR input is `SIGHASH_DEFAULT`.
 * No field has a public key above an SLH-DSA key: a key origin is a fingerprint and a path.
 

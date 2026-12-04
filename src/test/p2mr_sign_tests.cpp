@@ -794,19 +794,70 @@ BOOST_AUTO_TEST_CASE(leaves_that_came_with_the_data)
 
 BOOST_AUTO_TEST_CASE(data_for_another_output)
 {
-    // Signature data that names another Merkle root is not for this output.
+    // Signature data that names another Merkle root, as a PSBT from somebody else may: the tree
+    // of the output is what the provider knows, so the input is signed, and the data names the
+    // Merkle root of the output afterwards. Nobody can stop a signer with that field.
     const auto outputs{MakeOutputs(2)};
     const CScript& script{outputs.scripts[0]};
+    const uint256 root{std::span{script}.subspan(2)};
     auto [tx, coins]{MakeSpend({script})};
     PrecomputedTransactionData txdata;
     txdata.Init(tx, {coins.at(tx.vin[0].prevout).out}, /*force=*/true);
     for (const SignOptions& options : {SCHNORR, SLHDSA}) {
+        const MutableTransactionSignatureCreator creator{tx, 0, AMOUNT, &txdata, options};
+        SignatureData plain;
+        BOOST_REQUIRE(ProduceSignature(outputs.keys, creator, script, plain));
+
         SignatureData sigdata;
         sigdata.p2mr_spenddata.merkle_root = uint256{std::span{outputs.scripts[1]}.subspan(2)};
-        BOOST_CHECK(!ProduceSignature(outputs.keys, MutableTransactionSignatureCreator{tx, 0, AMOUNT, &txdata, options}, script, sigdata));
-        BOOST_CHECK(sigdata.taproot_script_sigs.empty() && sigdata.slhdsa_sigs.empty() && sigdata.p2mr_spenddata.scripts.empty());
-        BOOST_CHECK(sigdata.p2mr_spenddata.merkle_root != uint256{std::span{script}.subspan(2)});
+        BOOST_CHECK(ProduceSignature(outputs.keys, creator, script, sigdata));
+        BOOST_CHECK(sigdata.complete && sigdata.scriptWitness.stack == plain.scriptWitness.stack);
+        BOOST_CHECK(sigdata.p2mr_spenddata.merkle_root == root);
+        BOOST_CHECK(sigdata.p2mr_spenddata.scripts == outputs.keys.mr_trees.at(root).scripts);
+
+        // Who does not know the tree signs nothing and leaves the data as it came.
+        SignatureData unknown;
+        unknown.p2mr_spenddata.merkle_root = uint256{std::span{outputs.scripts[1]}.subspan(2)};
+        BOOST_CHECK(!ProduceSignature(DUMMY_SIGNING_PROVIDER, creator, script, unknown));
+        BOOST_CHECK(unknown.taproot_script_sigs.empty() && unknown.slhdsa_sigs.empty() && unknown.p2mr_spenddata.scripts.empty());
+        BOOST_CHECK(unknown.p2mr_spenddata.merkle_root != root);
+        BOOST_CHECK(unknown.scriptWitness.IsNull() && !unknown.complete);
     }
+}
+
+BOOST_AUTO_TEST_CASE(tree_of_one_leaf)
+{
+    // BIP 360 lets a tree be one leaf, and the consensus rules do not run the script of such a
+    // leaf, so any 64 bytes would pass for its signature. The signer uses no leaf of such a
+    // tree: it does not call an input complete that nobody signed and that the mempool refuses.
+    const auto outputs{MakeOutputs(1)};
+    const XOnlyPubKey key{outputs.keys.pubkeys.begin()->second};
+    const CScript leaf{CScript{} << ToByteVector(key) << OP_CHECKSIG};
+    const std::vector<unsigned char> leaf_bytes{leaf.begin(), leaf.end()};
+    const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf_bytes)};
+    const CScript script{GetScriptForDestination(WitnessV2P2MR{leaf_hash})};
+    auto [tx, coins]{MakeSpend({script})};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, {coins.at(tx.vin[0].prevout).out}, /*force=*/true);
+    const MutableTransactionSignatureCreator creator{tx, 0, AMOUNT, &txdata, SCHNORR};
+
+    P2MRSpendData tree;
+    tree.merkle_root = leaf_hash;
+    tree.scripts.emplace(std::make_pair(leaf_bytes, int{TAPROOT_LEAF_TAPSCRIPT}), std::vector<unsigned char>{TAPROOT_LEAF_TAPSCRIPT | 1});
+
+    // With bytes in the place of a signature, as a PSBT may bring them.
+    SignatureData carried;
+    carried.p2mr_spenddata = tree;
+    carried.taproot_script_sigs.emplace(std::make_pair(key, leaf_hash), std::vector<unsigned char>(64, 0x07));
+    BOOST_CHECK(!ProduceSignature(DUMMY_SIGNING_PROVIDER, creator, script, carried));
+    BOOST_CHECK(carried.scriptWitness.IsNull() && !carried.complete);
+
+    // With a provider that knows the tree and has the key.
+    FlatSigningProvider keys{outputs.keys};
+    keys.mr_trees[leaf_hash] = tree;
+    SignatureData own;
+    BOOST_CHECK(!ProduceSignature(keys, creator, script, own));
+    BOOST_CHECK(own.scriptWitness.IsNull() && !own.complete && own.taproot_script_sigs.empty());
 }
 
 BOOST_AUTO_TEST_CASE(spend_data_merge)
