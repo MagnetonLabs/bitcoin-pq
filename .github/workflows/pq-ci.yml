@@ -62,6 +62,19 @@ jobs:
       - name: Configure environment
         uses: ./.github/actions/configure-environment
 
+      # Only the fuzz job is split. A part runs the targets whose place in the sorted list of
+      # all targets is its own, and is told to leave out the others. A target that this list
+      # does not have (one that is not defined with FUZZ_TARGET at the start of a line) is
+      # left out by no part, so it runs in every part and none is lost.
+      - name: Choose the fuzz targets of this part
+        if: env.FUZZ_PARTS != ''
+        run: |
+          exclude=$(grep -rhE '^FUZZ_TARGET[A-Z_]*\(' src --include='*.cpp' | grep -v 'hidden = true' |
+                    sed -E 's/^FUZZ_TARGET[A-Z_]*\(([A-Za-z0-9_]+).*/\1/' | LC_ALL=C sort -u |
+                    awk -v parts="$FUZZ_PARTS" -v part="$FUZZ_PART" '(NR - 1) % parts != part - 1' | paste -sd, -)
+          test -n "$exclude"
+          echo "FUZZ_TESTS_CONFIG=--exclude=$exclude" >> "$GITHUB_ENV"
+
       - name: Restore caches
         id: restore-cache
         uses: ./.github/actions/cache/restore
@@ -93,11 +106,21 @@ jobs:
       FILE_ENV: './ci/test/00_setup_env_native_previous_releases.sh'
     steps: *CI_STEPS
 
+  # In three parts, each on its own runner. As one job it took 2 h 46 min on one runner and
+  # more than the 4 hours it had on a slower one. The slowest target (descriptor_parse) takes
+  # 51 to 96 minutes alone, so more parts would not make the longest part much shorter. A part
+  # is expected to take 1 to 3 hours with the build.
   fuzz:
-    name: 'fuzzer,address,undefined,integer'
+    name: 'fuzzer,address,undefined,integer (part ${{ matrix.part }} of 3)'
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     env:
       DANGER_CI_ON_HOST_FOLDERS: 1
       FILE_ENV: './ci/test/00_setup_env_native_fuzz.sh'
+      FUZZ_PARTS: 3
+      FUZZ_PART: ${{ matrix.part }}
     steps: *CI_STEPS
