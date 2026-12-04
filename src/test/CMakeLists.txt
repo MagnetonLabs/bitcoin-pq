@@ -106,6 +106,7 @@ add_executable(test_bitcoin
   sighash_tests.cpp
   sigopcount_tests.cpp
   skiplist_tests.cpp
+  slhdsa_tests.cpp
   sock_tests.cpp
   span_tests.cpp
   streams_tests.cpp
@@ -154,6 +155,9 @@ target_json_data_sources(test_bitcoin
   data/key_io_valid.json
   data/script_tests.json
   data/sighash.json
+  data/slhdsa_sha2_128s_keygen.json
+  data/slhdsa_sha2_128s_siggen.json
+  data/slhdsa_sha2_128s_sigver.json
   data/siphash.json
   data/tx_invalid.json
   data/tx_valid.json

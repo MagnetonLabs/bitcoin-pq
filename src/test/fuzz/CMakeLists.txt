@@ -120,6 +120,7 @@ add_executable(fuzz
   secp256k1_ecdsa_signature_parse_der_lax.cpp
   signature_checker.cpp
   signet.cpp
+  slhdsa.cpp
   socks5.cpp
   span.cpp
   string.cpp
