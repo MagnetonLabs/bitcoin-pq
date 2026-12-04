@@ -485,6 +485,21 @@ void TaprootSpendData::Merge(TaprootSpendData other)
     }
 }
 
+void P2MRSpendData::Merge(P2MRSpendData other)
+{
+    if (merkle_root.IsNull() && !other.merkle_root.IsNull()) {
+        merkle_root = other.merkle_root;
+    }
+    for (auto& [leaf, control] : other.scripts) {
+        const auto it{scripts.find(leaf)};
+        if (it == scripts.end()) {
+            scripts.emplace(leaf, std::move(control));
+        } else if (control.size() < it->second.size()) {
+            it->second = std::move(control);
+        }
+    }
+}
+
 void TaprootBuilder::Insert(TaprootBuilder::NodeInfo&& node, int depth)
 {
     assert(depth >= 0 && (size_t)depth <= TAPROOT_CONTROL_MAX_NODE_COUNT);

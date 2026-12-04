@@ -132,7 +132,10 @@ FUZZ_TARGET(script_sign, .init = initialize_script_sign)
             }
             std::map<COutPoint, Coin> coins{ConsumeCoins(fuzzed_data_provider)};
             std::map<int, bilingual_str> input_errors;
-            (void)SignTransaction(sign_transaction_tx_to, &provider, coins, {.sighash_type = fuzzed_data_provider.ConsumeIntegral<int>()}, input_errors);
+            const int sighash_type{fuzzed_data_provider.ConsumeIntegral<int>()};
+            const bool p2mr_active{fuzzed_data_provider.ConsumeBool()};
+            const P2MRLeaf p2mr_leaf{fuzzed_data_provider.ConsumeBool() ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
+            (void)SignTransaction(sign_transaction_tx_to, &provider, coins, {.sighash_type = sighash_type, .p2mr_active = p2mr_active, .p2mr_leaf = p2mr_leaf}, input_errors);
         }
     }
 
@@ -141,5 +144,58 @@ FUZZ_TARGET(script_sign, .init = initialize_script_sign)
         (void)ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, ConsumeScript(fuzzed_data_provider), signature_data_1);
         SignatureData signature_data_2;
         (void)ProduceSignature(provider, DUMMY_MAXIMUM_SIGNATURE_CREATOR, ConsumeScript(fuzzed_data_provider), signature_data_2);
+    }
+
+    {
+        // A P2MR output, and what a signing provider and the signature data say its script tree
+        // is: the tree, with changes. Only leaves of the tree may be left afterwards.
+        std::vector<std::tuple<int, std::vector<unsigned char>, int>> leaves;
+        LIMITED_WHILE(fuzzed_data_provider.ConsumeBool(), 8) {
+            std::vector<unsigned char> script;
+            if (fuzzed_data_provider.ConsumeBool()) {
+                script = ConsumeFixedLengthByteVector(fuzzed_data_provider, 32);
+                script.insert(script.begin(), 32);
+                script.push_back(fuzzed_data_provider.ConsumeBool() ? OP_CHECKSIG : OP_CHECKSLHDSA);
+            } else {
+                script = ConsumeRandomLengthByteVector(fuzzed_data_provider, 40);
+            }
+            leaves.emplace_back(fuzzed_data_provider.ConsumeIntegralInRange<int>(0, 4), std::move(script), fuzzed_data_provider.ConsumeBool() ? int{TAPROOT_LEAF_TAPSCRIPT} : fuzzed_data_provider.ConsumeIntegral<int>());
+        }
+        const auto tree{BuildP2MRTree(leaves)};
+        const uint256 root{tree ? tree->merkle_root : ConsumeUInt256(fuzzed_data_provider)};
+        const auto changed_tree{[&] {
+            P2MRSpendData changed;
+            if (tree && fuzzed_data_provider.ConsumeBool()) changed = *tree;
+            if (fuzzed_data_provider.ConsumeBool()) changed.merkle_root = ConsumeUInt256(fuzzed_data_provider);
+            for (auto& [leaf, control] : changed.scripts) {
+                if (fuzzed_data_provider.ConsumeBool()) control = ConsumeRandomLengthByteVector(fuzzed_data_provider, 200);
+            }
+            LIMITED_WHILE(fuzzed_data_provider.ConsumeBool(), 4) {
+                changed.scripts[{ConsumeRandomLengthByteVector(fuzzed_data_provider, 40), fuzzed_data_provider.ConsumeIntegral<int>()}] = ConsumeRandomLengthByteVector(fuzzed_data_provider, 200);
+            }
+            return changed;
+        }};
+        FlatSigningProvider tree_provider;
+        tree_provider.mr_trees[root] = changed_tree();
+        SignatureData sigdata;
+        sigdata.p2mr_spenddata = changed_tree();
+        const bool for_this_output{sigdata.p2mr_spenddata.merkle_root.IsNull() || sigdata.p2mr_spenddata.merkle_root == root};
+        const P2MRLeaf leaf{fuzzed_data_provider.ConsumeBool() ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
+        const bool complete{ProduceSignature(tree_provider, DummySignatureCreatorP2MR(leaf, fuzzed_data_provider.ConsumeBool()), GetScriptForDestination(WitnessV2P2MR{root}), sigdata)};
+        if (for_this_output) {
+            for (const auto& [script_and_version, control] : sigdata.p2mr_spenddata.scripts) {
+                assert(control.size() >= P2MR_CONTROL_BASE_SIZE && control.size() <= P2MR_CONTROL_MAX_SIZE && (control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE == 0);
+                assert(script_and_version.second >= 0 && script_and_version.second <= 0xfe && control[0] == (script_and_version.second | 1));
+                assert(ComputeP2MRMerkleRoot(control, ComputeTapleafHash(script_and_version.second, script_and_version.first)) == root);
+            }
+        }
+        if (complete) {
+            // Signed through a leaf of the kind that was asked for, with its script and control block.
+            assert(for_this_output && sigdata.scriptWitness.stack.size() == 3);
+            const auto& stack{sigdata.scriptWitness.stack};
+            assert(stack[0].size() == (leaf == P2MRLeaf::SLHDSA ? size_t{SLHDSA_SIGNATURE_SIZE} : size_t{64}));
+            assert(stack[1].size() == 34 && stack[1].back() == (leaf == P2MRLeaf::SLHDSA ? OP_CHECKSLHDSA : OP_CHECKSIG));
+            assert(sigdata.p2mr_spenddata.scripts.at({stack[1], int{TAPROOT_LEAF_TAPSCRIPT}}) == stack[2]);
+        }
     }
 }

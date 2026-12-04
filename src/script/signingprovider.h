@@ -172,6 +172,9 @@ struct P2MRSpendData
     /** Map from (script, leaf_version) to the control block of that leaf: the control byte
      *  followed by the Merkle path. A script that is in the tree twice has its shortest one. */
     std::map<std::pair<std::vector<unsigned char>, int>, std::vector<unsigned char>> scripts;
+    /** Add the leaves of other. Of two control blocks for a leaf the shorter one is kept. The
+     *  Merkle root is taken from other only if there is none yet. */
+    void Merge(P2MRSpendData other);
 };
 
 /** Build the spending data of a P2MR script tree from its leaves, given as (depth, script,

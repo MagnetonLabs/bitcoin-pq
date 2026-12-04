@@ -12,6 +12,7 @@
 #include <key.h>
 #include <musig.h>
 #include <policy/policy.h>
+#include <pqkey.h>
 #include <prevector.h>
 #include <primitives/transaction.h>
 #include <script/keyorigin.h>
@@ -32,8 +33,11 @@
 #include <cstddef>
 #include <functional>
 #include <iterator>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <tuple>
 
 typedef std::vector<unsigned char> valtype;
 
@@ -76,7 +80,7 @@ bool MutableTransactionSignatureCreator::CreateSig(const SigningProvider& provid
     return true;
 }
 
-std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion) const
+std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatureHash(const uint256* leaf_hash, SigVersion sigversion, uint8_t key_version) const
 {
     assert(sigversion == SigVersion::TAPROOT || sigversion == SigVersion::TAPSCRIPT);
 
@@ -96,8 +100,33 @@ std::optional<uint256> MutableTransactionSignatureCreator::ComputeSchnorrSignatu
         execdata.m_tapleaf_hash = *leaf_hash;
     }
     uint256 hash;
-    if (!SignatureHashSchnorr(hash, execdata, m_txto, nIn, m_options.sighash_type, sigversion, *m_txdata, MissingDataBehavior::FAIL)) return std::nullopt;
+    if (!SignatureHashSchnorr(hash, execdata, m_txto, nIn, m_options.sighash_type, sigversion, *m_txdata, MissingDataBehavior::FAIL, key_version)) return std::nullopt;
     return hash;
+}
+
+bool MutableTransactionSignatureCreator::CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const SLHDSAPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+
+    SLHDSAKey key;
+    if (!provider.GetSLHDSAKey(pubkey, key) || !key.IsValid() || key.GetPubKey() != pubkey) return false;
+
+    // The message of BIP 342 with the key version of OP_CHECKSLHDSA, so that the signature is
+    // not one for OP_CHECKSIG and the other way round.
+    const std::optional<uint256> hash{ComputeSchnorrSignatureHash(&leaf_hash, sigversion, SLHDSA_KEY_VERSION)};
+    if (!hash.has_value()) return false;
+
+    std::vector<unsigned char> signature;
+    if (!key.Sign(*hash, signature)) return false;
+    if (m_options.sighash_type) signature.push_back(m_options.sighash_type);
+    sig = std::move(signature);
+    return true;
+}
+
+std::optional<P2MRLeaf> MutableTransactionSignatureCreator::P2MRLeafToSign() const
+{
+    if (!m_options.p2mr_active) return std::nullopt;
+    return m_options.p2mr_leaf;
 }
 
 bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const XOnlyPubKey& pubkey, const uint256* leaf_hash, const uint256* merkle_root, SigVersion sigversion) const
@@ -635,6 +664,116 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
     return false;
 }
 
+/** Whether a script is <32 bytes> followed by the opcode, the two kinds of leaves that are signed for in a P2MR script tree. */
+static bool IsP2MRKeyLeaf(std::span<const unsigned char> script, opcodetype opcode)
+{
+    return script.size() == 34 && script[0] == 32 && script[33] == opcode;
+}
+
+/**
+ * Sign an input that spends a P2MR (BIP 360) output with the given Merkle root, through a leaf
+ * of the kind that the creator names: <key> OP_CHECKSIG or <key> OP_CHECKSLHDSA.
+ *
+ * A leaf of the other kind is never used, also when it is the only one there are keys for. The
+ * witness of one is 7,794 bytes larger than the witness of the other, and the fee was set for
+ * the one that was named.
+ *
+ * Signatures are created only for leaves of the tree that the signing provider knows: the tree
+ * of an output that the holder of the keys made. Leaves that came with sigdata, from somebody
+ * else, are used with signatures that are in sigdata already.
+ */
+static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator& creator, const uint256& merkle_root, SignatureData& sigdata, std::vector<valtype>& result)
+{
+    const std::optional<P2MRLeaf> kind{creator.P2MRLeafToSign()};
+    if (!kind) return false;
+
+    // What sigdata has is for another output: use none of it.
+    if (!sigdata.p2mr_spenddata.merkle_root.IsNull() && sigdata.p2mr_spenddata.merkle_root != merkle_root) return false;
+
+    using Leaf = std::pair<std::vector<unsigned char>, int>;
+    //! The hash of a leaf, if its control block shows that it is in the tree of this output.
+    const auto hash_if_in_tree{[&](const Leaf& leaf, const std::vector<unsigned char>& control) -> std::optional<uint256> {
+        const auto& [script, leaf_version] = leaf;
+        if (control.size() < P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || (control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0) return std::nullopt;
+        if ((leaf_version & ~int{TAPROOT_LEAF_MASK}) != 0 || control[0] != (leaf_version | 1)) return std::nullopt;
+        const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
+        if (ComputeP2MRMerkleRoot(control, leaf_hash) != merkle_root) return std::nullopt;
+        return leaf_hash;
+    }};
+
+    // Only leaves of this tree are kept and used: of what came with sigdata, and of what the
+    // provider knows.
+    std::erase_if(sigdata.p2mr_spenddata.scripts, [&](const auto& entry) { return !hash_if_in_tree(entry.first, entry.second); });
+    P2MRSpendData own;
+    if (P2MRSpendData known; provider.GetP2MRSpendData(merkle_root, known)) {
+        for (auto& [leaf, control] : known.scripts) {
+            if (hash_if_in_tree(leaf, control)) own.scripts.emplace(leaf, std::move(control));
+        }
+    }
+    sigdata.p2mr_spenddata.Merge(own);
+    if (sigdata.p2mr_spenddata.scripts.empty()) return false;
+    sigdata.p2mr_spenddata.merkle_root = merkle_root;
+
+    //! Leaves of the kind to sign through: (size of the control block, leaf hash, leaf).
+    std::vector<std::tuple<size_t, uint256, const Leaf*>> candidates;
+    for (const auto& [leaf, control] : sigdata.p2mr_spenddata.scripts) {
+        const auto& [script, leaf_version] = leaf;
+        if (leaf_version != TAPROOT_LEAF_TAPSCRIPT) continue;
+        const bool schnorr{IsP2MRKeyLeaf(script, OP_CHECKSIG)};
+        if (!schnorr && !IsP2MRKeyLeaf(script, OP_CHECKSLHDSA)) continue;
+        const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
+
+        // Where the key comes from, for every leaf: who signs through the other kind of leaf
+        // needs it too.
+        const std::span key_bytes{std::span{script}.subspan(1, 32)};
+        KeyOriginInfo info;
+        if (schnorr) {
+            const XOnlyPubKey pubkey{key_bytes};
+            if (provider.GetKeyOriginByXOnly(pubkey, info)) {
+                sigdata.taproot_misc_pubkeys.try_emplace(pubkey, std::set<uint256>{}, info).first->second.first.insert(leaf_hash);
+            }
+        } else {
+            const SLHDSAPubKey pubkey{key_bytes.first<SLHDSAPubKey::SIZE>()};
+            if (provider.GetSLHDSAKeyOrigin(pubkey, info)) {
+                sigdata.slhdsa_misc_pubkeys.try_emplace(pubkey, std::set<uint256>{}, info).first->second.first.insert(leaf_hash);
+            }
+        }
+        if (schnorr == (*kind == P2MRLeaf::SCHNORR)) candidates.emplace_back(control.size(), leaf_hash, &leaf);
+    }
+
+    // The witnesses of the candidates differ in the size of the control block only. Take the
+    // first one in that order that there is a signature for.
+    std::ranges::stable_sort(candidates, {}, [](const auto& candidate) { return std::get<0>(candidate); });
+    for (const auto& [control_size, leaf_hash, leaf] : candidates) {
+        const auto& script{leaf->first};
+        const bool may_sign{own.scripts.contains(*leaf)};
+        const std::span key_bytes{std::span{script}.subspan(1, 32)};
+        std::vector<unsigned char> sig;
+        if (*kind == P2MRLeaf::SCHNORR) {
+            const auto sig_key{std::make_pair(XOnlyPubKey{key_bytes}, leaf_hash)};
+            if (const auto it{sigdata.taproot_script_sigs.find(sig_key)}; it != sigdata.taproot_script_sigs.end()) {
+                sig = it->second;
+            } else if (may_sign && creator.CreateSchnorrSig(provider, sig, sig_key.first, &leaf_hash, /*merkle_root=*/nullptr, SigVersion::TAPSCRIPT)) {
+                sigdata.taproot_script_sigs[sig_key] = sig;
+            } else {
+                continue;
+            }
+        } else {
+            const auto sig_key{std::make_pair(SLHDSAPubKey{key_bytes.first<SLHDSAPubKey::SIZE>()}, leaf_hash)};
+            if (const auto it{sigdata.slhdsa_sigs.find(sig_key)}; it != sigdata.slhdsa_sigs.end()) {
+                sig = it->second;
+            } else if (may_sign && creator.CreateSLHDSASig(provider, sig, sig_key.first, leaf_hash, SigVersion::TAPSCRIPT)) {
+                sigdata.slhdsa_sigs[sig_key] = sig;
+            } else {
+                continue;
+            }
+        }
+        result = {std::move(sig), script, sigdata.p2mr_spenddata.scripts.at(*leaf)};
+        return true;
+    }
+    return false;
+}
+
 /**
  * Sign scriptPubKey using signature made with creator.
  * Signatures are returned in scriptSigRet (or returns false if scriptPubKey can't be signed),
@@ -642,7 +781,7 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
  * Returns false if scriptPubKey could not be completely satisfied.
  */
 static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator& creator, const CScript& scriptPubKey,
-                     std::vector<valtype>& ret, TxoutType& whichTypeRet, SigVersion sigversion, SignatureData& sigdata)
+                     std::vector<valtype>& ret, TxoutType& whichTypeRet, SigVersion sigversion, SignatureData& sigdata, bool is_output = false)
 {
     CScript scriptRet;
     ret.clear();
@@ -655,8 +794,12 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::NONSTANDARD:
     case TxoutType::NULL_DATA:
     case TxoutType::WITNESS_UNKNOWN:
-    case TxoutType::WITNESS_V2_P2MR: // Signing for P2MR is not implemented
         return false;
+    case TxoutType::WITNESS_V2_P2MR:
+        // Only the script of an output is a P2MR output (BIP 360). In P2SH or P2WSH it is a
+        // script that nobody can spend, and a witness program of an unknown version here.
+        if (!is_output) return false;
+        return SignP2MR(provider, creator, uint256{vSolutions[0]}, sigdata, ret);
     case TxoutType::PUBKEY:
         if (!CreateSig(creator, sigdata, provider, sig, CPubKey(vSolutions[0]), scriptPubKey, sigversion)) return false;
         ret.push_back(std::move(sig));
@@ -749,7 +892,7 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
 
     std::vector<valtype> result;
     TxoutType whichType;
-    bool solved = SignStep(provider, creator, fromPubKey, result, whichType, SigVersion::BASE, sigdata);
+    bool solved = SignStep(provider, creator, fromPubKey, result, whichType, SigVersion::BASE, sigdata, /*is_output=*/true);
     bool P2SH = false;
     CScript subscript;
 
@@ -802,6 +945,12 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
             sigdata.scriptWitness.stack = std::move(result);
         }
         result.clear();
+    } else if (whichType == TxoutType::WITNESS_V2_P2MR && !P2SH && creator.P2MRLeafToSign()) {
+        sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness.stack = std::move(result);
+        }
+        result.clear();
     } else if (solved && whichType == TxoutType::WITNESS_UNKNOWN) {
         sigdata.witness = true;
     }
@@ -812,8 +961,9 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
     }
     sigdata.scriptSig = PushAll(result);
 
-    // Test solution
-    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, creator.Checker());
+    // Test solution. The P2MR rules only change the result for an input that spends a P2MR output.
+    const script_verify_flags flags{StandardScriptVerifyFlags(/*p2mr_active=*/creator.P2MRLeafToSign().has_value())};
+    sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, flags, creator.Checker());
     return sigdata.complete;
 }
 
@@ -946,6 +1096,7 @@ public:
     DummySignatureChecker() = default;
     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+    bool CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
 };
@@ -958,8 +1109,9 @@ class DummySignatureCreator final : public BaseSignatureCreator {
 private:
     char m_r_len = 32;
     char m_s_len = 32;
+    std::optional<P2MRLeaf> m_p2mr_leaf;
 public:
-    DummySignatureCreator(char r_len, char s_len) : m_r_len(r_len), m_s_len(s_len) {}
+    DummySignatureCreator(char r_len, char s_len, std::optional<P2MRLeaf> p2mr_leaf = std::nullopt) : m_r_len(r_len), m_s_len(s_len), m_p2mr_leaf(p2mr_leaf) {}
     const BaseSignatureChecker& Checker() const override { return DUMMY_CHECKER; }
     bool CreateSig(const SigningProvider& provider, std::vector<unsigned char>& vchSig, const CKeyID& keyid, const CScript& scriptCode, SigVersion sigversion) const override
     {
@@ -997,12 +1149,29 @@ public:
         sig.assign(64, '\000');
         return true;
     }
+    bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const SLHDSAPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override
+    {
+        sig.assign(SLHDSA_SIGNATURE_SIZE, '\000');
+        return true;
+    }
+    std::optional<P2MRLeaf> P2MRLeafToSign() const override { return m_p2mr_leaf; }
 };
 
 }
 
 const BaseSignatureCreator& DUMMY_SIGNATURE_CREATOR = DummySignatureCreator(32, 32);
 const BaseSignatureCreator& DUMMY_MAXIMUM_SIGNATURE_CREATOR = DummySignatureCreator(33, 32);
+
+const BaseSignatureCreator& DummySignatureCreatorP2MR(P2MRLeaf leaf, bool max_sig)
+{
+    static const DummySignatureCreator schnorr{32, 32, P2MRLeaf::SCHNORR}, schnorr_max{33, 32, P2MRLeaf::SCHNORR};
+    static const DummySignatureCreator slhdsa{32, 32, P2MRLeaf::SLHDSA}, slhdsa_max{33, 32, P2MRLeaf::SLHDSA};
+    switch (leaf) {
+    case P2MRLeaf::SCHNORR: return max_sig ? schnorr_max : schnorr;
+    case P2MRLeaf::SLHDSA: return max_sig ? slhdsa_max : slhdsa;
+    } // no default case, so the compiler can warn about missing cases
+    assert(false);
+}
 
 bool IsSegWitOutput(const SigningProvider& provider, const CScript& script)
 {
@@ -1061,13 +1230,26 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         if (options.p2mr_active) {
             std::vector<std::vector<unsigned char>> solutions;
             if (Solver(prevPubKey, solutions) == TxoutType::WITNESS_V2_P2MR) {
-                // Nothing here can sign for a P2MR output, and the code below would replace the witness
-                // with an empty one. Only report whether the input is valid as it is.
+                // An input that is valid stays as it is, through whichever leaf it was signed:
+                // the size of the transaction must not change after its fee was set. The code
+                // below would also replace a witness that cannot be signed again with an empty one.
+                const bool missing_amount{amount == MAX_MONEY && !txin.scriptWitness.IsNull()};
                 ScriptError serror{SCRIPT_ERR_OK};
-                if (amount == MAX_MONEY && !txin.scriptWitness.IsNull()) {
-                    input_errors[i] = _("Missing amount");
-                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+                bool valid{!missing_amount && VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)};
+                // Otherwise sign it through the leaf of the options, if there is an amount to
+                // sign. (No signature is made for SIGHASH_SINGLE without a corresponding output:
+                // there is no message to sign.) Only a valid result replaces what the input has.
+                if (!valid && amount != MAX_MONEY) {
+                    SignatureData sigdata;
+                    if (ProduceSignature(*keystore, MutableTransactionSignatureCreator(mtx, i, amount, &txdata, options), prevPubKey, sigdata)) {
+                        UpdateInput(txin, sigdata);
+                        valid = true;
+                    }
+                }
+                if (valid) {
                     input_errors.erase(i);
+                } else if (missing_amount) {
+                    input_errors[i] = _("Missing amount");
                 } else if (!txdata.m_spent_outputs_ready && (serror == SCRIPT_ERR_SCHNORR_SIG_HASHTYPE || serror == SCRIPT_ERR_SLHDSA_SIG_HASHTYPE)) {
                     // Without every spent output the signature message cannot be built, which the
                     // interpreter reports as an invalid hash type.
