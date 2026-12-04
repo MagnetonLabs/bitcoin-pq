@@ -5,6 +5,7 @@
 #include <addresstype.h>
 #include <coins.h>
 #include <crypto/slhdsa.h>
+#include <hash.h>
 #include <key.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -16,11 +17,13 @@
 #include <script/signingprovider.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <util/string.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -86,6 +89,10 @@ struct P2MRSpend {
     uint256 leaf_hash;
     CTxOut prevout;
     CMutableTransaction tx;
+    //! The annex of the spend, and of the messages that are signed for it.
+    std::optional<valtype> annex;
+    //! The position of the last executed OP_CODESEPARATOR in the messages that are signed.
+    uint32_t codeseparator_pos{0xffffffff};
 
     explicit P2MRSpend(const valtype& script_in) : script{script_in}, leaf_hash{ComputeTapleafHash(0xc0, script)}
     {
@@ -103,21 +110,25 @@ struct P2MRSpend {
         return control;
     }
 
-    uint256 SigHash(uint8_t hash_type, uint8_t key_version) const
+    //! The signature message for the leaf, if it is spent from the given output.
+    uint256 SigHash(uint8_t hash_type, uint8_t key_version, const CTxOut& spent) const
     {
         PrecomputedTransactionData txdata;
-        txdata.Init(tx, std::vector<CTxOut>{prevout}, /*force=*/true);
+        txdata.Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
         ScriptExecutionData execdata;
         execdata.m_annex_init = true;
-        execdata.m_annex_present = false;
+        execdata.m_annex_present = annex.has_value();
+        if (annex) execdata.m_annex_hash = (HashWriter{} << *annex).GetSHA256();
         execdata.m_tapleaf_hash = leaf_hash;
         execdata.m_tapleaf_hash_init = true;
-        execdata.m_codeseparator_pos = 0xffffffff;
+        execdata.m_codeseparator_pos = codeseparator_pos;
         execdata.m_codeseparator_pos_init = true;
         uint256 sighash;
         BOOST_REQUIRE(SignatureHashSchnorr(sighash, execdata, tx, 0, hash_type, SigVersion::TAPSCRIPT, txdata, MissingDataBehavior::ASSERT_FAIL, key_version));
         return sighash;
     }
+
+    uint256 SigHash(uint8_t hash_type, uint8_t key_version) const { return SigHash(hash_type, key_version, prevout); }
 
     //! An SLH-DSA signature for the input, followed by the hash type unless that is SIGHASH_DEFAULT.
     valtype Sign(const SLHDSAKey& key, uint8_t hash_type = SIGHASH_DEFAULT, uint8_t key_version = SLHDSA_KEY_VERSION) const
@@ -134,6 +145,7 @@ struct P2MRSpend {
     {
         stack.push_back(script);
         stack.push_back(Control());
+        if (annex) stack.push_back(*annex);
         tx.vin[0].scriptWitness.stack = std::move(stack);
         return Verify(tx, prevout, flags, checker);
     }
@@ -171,7 +183,7 @@ BOOST_AUTO_TEST_CASE(valid_signatures)
     for (const int hash_type : std::vector<int>{SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE, SIGHASH_ALL | SIGHASH_ANYONECANPAY, SIGHASH_NONE | SIGHASH_ANYONECANPAY, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY}) {
         const valtype sig{spend.Sign(Key(), hash_type)};
         BOOST_CHECK_EQUAL(sig.size(), slhdsa::SIGNATURE_SIZE + 1);
-        spend.CheckValid({sig}, "hash type " + std::to_string(hash_type));
+        spend.CheckValid({sig}, "hash type " + util::ToString(hash_type));
     }
 
     // The signature commits to the transaction.
@@ -194,7 +206,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures)
     for (const size_t pos : {size_t{0}, size_t{15}, size_t{16}, size_t{2927}, size_t{2928}, slhdsa::SIGNATURE_SIZE - 1}) {
         valtype bad{sig};
         bad[pos] ^= 0x01;
-        spend.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG, "bit flipped at " + std::to_string(pos));
+        spend.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG, "bit flipped at " + util::ToString(pos));
     }
 
     spend.CheckInvalid({spend.Sign(SLHDSAKey{2})}, SCRIPT_ERR_SLHDSA_SIG, "signature by another key");
@@ -211,7 +223,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures)
     for (const uint8_t hash_type : {0x04, 0x80, 0x84, 0xff}) {
         valtype bad{sig};
         bad.push_back(hash_type);
-        spend.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "hash type " + std::to_string(hash_type));
+        spend.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "hash type " + util::ToString(hash_type));
     }
     // SIGHASH_SINGLE without a corresponding output.
     {
@@ -224,7 +236,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures)
 
     // Signatures of other sizes, up to the stack element limit.
     for (const size_t size : {1, 64, 65, 520}) {
-        spend.CheckInvalid({valtype(size, 1)}, SCRIPT_ERR_SLHDSA_SIG_SIZE, "size " + std::to_string(size));
+        spend.CheckInvalid({valtype(size, 1)}, SCRIPT_ERR_SLHDSA_SIG_SIZE, "size " + util::ToString(size));
     }
 
     // An empty signature is a failed check that does not end the script.
@@ -252,8 +264,8 @@ BOOST_AUTO_TEST_CASE(public_key_types)
     // Public keys of other sizes are of types that are not defined yet: any signature that is not empty passes.
     for (const size_t size : {1, 31, 33, 48, 64}) {
         P2MRSpend unknown{CheckSLHDSAScript(valtype(size, 2))};
-        unknown.CheckValid({valtype{1}}, "public key size " + std::to_string(size));
-        unknown.CheckValid({valtype(slhdsa::SIGNATURE_SIZE, 1)}, "public key size " + std::to_string(size));
+        unknown.CheckValid({valtype{1}}, "public key size " + util::ToString(size));
+        unknown.CheckValid({valtype(slhdsa::SIGNATURE_SIZE, 1)}, "public key size " + util::ToString(size));
         unknown.CheckInvalid({valtype{}}, SCRIPT_ERR_EVAL_FALSE, "empty signature");
         const auto policy{unknown.Spend({valtype{1}}, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE)};
         BOOST_CHECK(policy.ok == discouraged.ok && policy.err == discouraged.err);
@@ -377,7 +389,7 @@ BOOST_AUTO_TEST_CASE(large_stack_elements)
         spend.CheckValid({large}, "signature size");
         spend.CheckValid({valtype(slhdsa::SIGNATURE_SIZE + 1, 1)}, "signature size with hash type");
         for (const size_t size : {size_t{521}, slhdsa::SIGNATURE_SIZE - 1, slhdsa::SIGNATURE_SIZE + 2, size_t{10'000}, size_t{100'000}}) {
-            spend.CheckInvalid({valtype(size, 1)}, SCRIPT_ERR_PUSH_SIZE, "size " + std::to_string(size));
+            spend.CheckInvalid({valtype(size, 1)}, SCRIPT_ERR_PUSH_SIZE, "size " + util::ToString(size));
         }
     }
 
@@ -430,20 +442,232 @@ BOOST_AUTO_TEST_CASE(large_stack_elements)
         }
     }
 
+    // OP_IFDUP fails on a large element that is false too, although it would not copy it.
+    {
+        P2MRSpend spend{ToBytes((CScript() << OP_IFDUP << OP_DROP << OP_1) + tail)};
+        spend.CheckInvalid({valtype(slhdsa::SIGNATURE_SIZE, 0)}, SCRIPT_ERR_PUSH_SIZE, "OP_IFDUP on a large element that is false");
+        spend.CheckValid({valtype(MAX_SCRIPT_ELEMENT_SIZE, 0)}, "OP_IFDUP on an element of 520 bytes that is false");
+    }
+
     // Moving, measuring, comparing and dropping a large element is allowed.
-    const std::vector<std::pair<std::string, CScript>> moves{
-        {"OP_SWAP", CScript() << OP_SWAP << OP_2DROP},
-        {"OP_ROT", CScript() << OP_0 << OP_ROT << OP_ROT << OP_2DROP << OP_DROP},
-        {"OP_ROLL", CScript() << OP_1 << OP_ROLL << OP_2DROP},
-        {"OP_NIP", CScript() << OP_NIP << OP_DROP},
-        {"OP_TOALTSTACK", CScript() << OP_TOALTSTACK << OP_TOALTSTACK << OP_FROMALTSTACK << OP_FROMALTSTACK << OP_2DROP},
-        {"OP_SIZE", CScript() << OP_SIZE << static_cast<int64_t>(slhdsa::SIGNATURE_SIZE) << OP_EQUALVERIFY << OP_2DROP},
-        {"OP_EQUAL", CScript() << OP_EQUAL << OP_VERIFY},
-        {"OP_DEPTH", CScript() << OP_DEPTH << OP_2 << OP_EQUALVERIFY << OP_2DROP},
+    const valtype large_a(slhdsa::SIGNATURE_SIZE, 1);
+    const valtype large_b(slhdsa::SIGNATURE_SIZE + 1, 2);
+    const auto size_a{static_cast<int64_t>(large_a.size())};
+    const auto size_b{static_cast<int64_t>(large_b.size())};
+    //! Checks the size of the top element, and removes it.
+    const auto is_a = [&] { return CScript() << OP_SIZE << size_a << OP_EQUALVERIFY << OP_DROP; };
+    const auto is_b = [&] { return CScript() << OP_SIZE << size_b << OP_EQUALVERIFY << OP_DROP; };
+    const auto is_small = [&](unsigned char value) { return CScript() << valtype{value} << OP_EQUALVERIFY; };
+    struct Move {
+        std::string name;
+        CScript body; //!< moves the elements, then checks where each one is and removes it
+        std::vector<valtype> stack;
     };
-    for (const auto& [name, body] : moves) {
-        P2MRSpend spend{leaf(body)};
-        spend.CheckValid({large, large}, name);
+    const std::vector<Move> moves{
+        {"OP_SWAP", (CScript() << OP_SWAP) + is_a() + is_b(), {large_a, large_b}},
+        {"OP_ROT", (CScript() << OP_ROT) + is_a() + is_small(7) + is_b(), {large_a, large_b, valtype{7}}},
+        {"OP_2SWAP", (CScript() << OP_2SWAP) + is_b() + is_a() + is_small(8) + is_small(7), {large_a, large_b, valtype{7}, valtype{8}}},
+        {"OP_2ROT", (CScript() << OP_2ROT) + is_b() + is_a() + is_small(6) + is_small(5) + is_small(4) + is_small(3), {large_a, large_b, valtype{3}, valtype{4}, valtype{5}, valtype{6}}},
+        {"OP_ROLL", (CScript() << OP_2 << OP_ROLL) + is_a() + is_small(7) + is_b(), {large_a, large_b, valtype{7}}},
+        {"OP_ROLL of the top element", (CScript() << OP_0 << OP_ROLL) + is_b() + is_a(), {large_a, large_b}},
+        {"OP_NIP", (CScript() << OP_NIP) + is_b(), {large_a, large_b}},
+        {"OP_TOALTSTACK", (CScript() << OP_TOALTSTACK << OP_TOALTSTACK) + is_small(7) + (CScript() << OP_FROMALTSTACK) + is_a() + (CScript() << OP_FROMALTSTACK) + is_b(), {valtype{7}, large_a, large_b}},
+        {"OP_SIZE", is_b() + is_a(), {large_a, large_b}},
+        {"OP_EQUAL", CScript() << OP_EQUAL << OP_VERIFY, {large_a, large_a}},
+        {"OP_EQUAL of different elements", CScript() << OP_EQUAL << OP_NOT << OP_VERIFY, {large_a, large_b}},
+        {"OP_DEPTH", CScript() << OP_DEPTH << OP_2 << OP_EQUALVERIFY << OP_2DROP, {large_a, large_b}},
+    };
+    for (const auto& move : moves) {
+        P2MRSpend spend{leaf(move.body)};
+        spend.CheckValid(move.stack, move.name);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(opcode_scan)
+{
+    const valtype large(10'000, 1);
+
+    // The scan for OP_SUCCESSx goes on after OP_CHECKSLHDSA: a script that cannot be parsed is invalid.
+    {
+        P2MRSpend spend{valtype{0x7f, OP_PUSHDATA1}};
+        spend.CheckInvalid({}, SCRIPT_ERR_BAD_OPCODE, "truncated push after the opcode");
+        spend.CheckInvalid({valtype(slhdsa::SIGNATURE_SIZE, 1)}, SCRIPT_ERR_BAD_OPCODE, "truncated push after the opcode, with a signature");
+    }
+
+    // An OP_SUCCESSx before or after it, and before anything that cannot be parsed, still makes
+    // every spend valid, whatever is on the stack.
+    for (const valtype& script : {valtype{0x7f, 0x50}, valtype{0x50, 0x7f}, valtype{0x7f, 0x50, OP_PUSHDATA1}}) {
+        P2MRSpend spend{script};
+        spend.CheckValid({}, "OP_SUCCESS80");
+        spend.CheckValid({large, large}, "OP_SUCCESS80 with large elements");
+        const auto policy{spend.Spend({}, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS)};
+        BOOST_CHECK(!policy.ok && policy.err == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
+    }
+
+    // The opcode is discouraged as an OP_SUCCESSx only while it is not defined.
+    {
+        P2MRSpend spend{CheckSLHDSAScript(Key().PubKey())};
+        const valtype sig{spend.Sign(Key())};
+        BOOST_CHECK(spend.Spend({sig}, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS).ok);
+        const auto policy{spend.Spend({sig}, P2MR_ONLY_FLAGS | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS)};
+        BOOST_CHECK(!policy.ok && policy.err == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(annex_and_codeseparator)
+{
+    // The signature message commits to the annex.
+    P2MRSpend spend{CheckSLHDSAScript(Key().PubKey())};
+    const valtype sig_without{spend.Sign(Key())};
+    spend.annex = valtype{0x50, 1, 2, 3};
+    const valtype sig_with{spend.Sign(Key())};
+    spend.CheckValid({sig_with}, "annex");
+    spend.CheckInvalid({sig_without}, SCRIPT_ERR_SLHDSA_SIG, "signature made without the annex");
+    spend.annex = valtype{0x50, 1, 2, 4};
+    spend.CheckInvalid({sig_with}, SCRIPT_ERR_SLHDSA_SIG, "another annex");
+    spend.annex.reset();
+    spend.CheckInvalid({sig_with}, SCRIPT_ERR_SLHDSA_SIG, "annex removed");
+    spend.CheckValid({sig_without}, "no annex");
+
+    // It commits to the position of the last executed OP_CODESEPARATOR.
+    P2MRSpend separated{ToBytes(CScript() << OP_CODESEPARATOR << Key().PubKey() << OP_CHECKSLHDSA)};
+    const valtype sig_no_position{separated.Sign(Key())};
+    separated.codeseparator_pos = 0;
+    separated.CheckValid({separated.Sign(Key())}, "OP_CODESEPARATOR at position 0");
+    separated.CheckInvalid({sig_no_position}, SCRIPT_ERR_SLHDSA_SIG, "position not signed");
+    separated.codeseparator_pos = 1;
+    separated.CheckInvalid({separated.Sign(Key())}, SCRIPT_ERR_SLHDSA_SIG, "another position");
+}
+
+BOOST_AUTO_TEST_CASE(signatures_bound_to_leaf_and_input)
+{
+    // The signature message commits to the leaf script.
+    P2MRSpend spend{CheckSLHDSAScript(Key().PubKey())};
+    P2MRSpend other_leaf{ToBytes(CScript() << Key().PubKey() << OP_CHECKSLHDSA << OP_1 << OP_DROP)};
+    spend.CheckInvalid({other_leaf.Sign(Key())}, SCRIPT_ERR_SLHDSA_SIG, "signature for another leaf with the same key");
+
+    // With SIGHASH_NONE | SIGHASH_ANYONECANPAY it still commits to the input that is spent.
+    const uint8_t hash_type{SIGHASH_NONE | SIGHASH_ANYONECANPAY};
+    P2MRSpend other_input{spend.script};
+    other_input.tx.vin[0].prevout.n += 1;
+    spend.CheckInvalid({other_input.Sign(Key(), hash_type)}, SCRIPT_ERR_SLHDSA_SIG, "signature for another input");
+    const valtype sig{spend.Sign(Key(), hash_type)};
+    spend.tx.vout.clear();
+    spend.tx.vin.emplace_back(Txid::FromUint256(uint256{9}), 0);
+    {
+        // The same signature stays valid when outputs and other inputs change.
+        PrecomputedTransactionData txdata;
+        const std::vector<CTxOut> spent{spend.prevout, CTxOut{CAmount{5}, CScript() << OP_TRUE}};
+        txdata.Init(spend.tx, std::vector<CTxOut>{spent}, /*force=*/true);
+        spend.tx.vin[0].scriptWitness.stack = {sig, spend.script, spend.Control()};
+        const MutableTransactionSignatureChecker checker{&spend.tx, 0, spend.prevout.nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
+        ScriptError err;
+        BOOST_CHECK(VerifyScript(spend.tx.vin[0].scriptSig, spend.prevout.scriptPubKey, &spend.tx.vin[0].scriptWitness, PQ_FLAGS, checker, &err));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(large_elements_in_other_opcodes)
+{
+    // What the opcodes that read an element do with one of the size of a signature. `tail` marks
+    // each leaf as one with OP_CHECKSLHDSA.
+    const CScript tail{CScript() << OP_0 << OP_IF << OP_CHECKSLHDSA << OP_ENDIF};
+    const valtype large(slhdsa::SIGNATURE_SIZE, 1);
+    const valtype zeros(slhdsa::SIGNATURE_SIZE, 0);
+    valtype negative_zero{zeros};
+    negative_zero.back() = 0x80;
+    valtype true_at_the_end{zeros};
+    true_at_the_end.back() = 0x01;
+    const valtype key32(32, 2);
+    const SpendResult discouraged{false, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE};
+
+    struct Case {
+        std::string name;
+        CScript script;
+        std::vector<valtype> stack;
+        ScriptError expected; //!< SCRIPT_ERR_OK if the spend is valid
+    };
+    const std::vector<Case> cases{
+        // A large element as a public key is a key of an undefined type.
+        {"OP_CHECKSIG, large public key", (CScript() << OP_CHECKSIG) + tail, {valtype{1}, large}, SCRIPT_ERR_OK},
+        {"OP_CHECKSIGADD, large public key", (CScript() << OP_0 << OP_SWAP << OP_CHECKSIGADD) + tail, {valtype{1}, large}, SCRIPT_ERR_OK},
+        {"OP_CHECKSLHDSA, large public key and signature", CScript() << OP_CHECKSLHDSA, {large, large}, SCRIPT_ERR_OK},
+        // For such a key the hash type of the signature is not looked at.
+        {"OP_CHECKSLHDSA, undefined key type, hash type 0", CScript() << OP_CHECKSLHDSA, {valtype(slhdsa::SIGNATURE_SIZE + 1, 0), valtype(33, 2)}, SCRIPT_ERR_OK},
+        // As a Schnorr signature it has the wrong size.
+        {"OP_CHECKSIG, large signature", (CScript() << OP_CHECKSIG) + tail, {large, key32}, SCRIPT_ERR_SCHNORR_SIG_SIZE},
+        // As a boolean it is read like any other element.
+        {"OP_VERIFY, zeros", (CScript() << OP_VERIFY << OP_1) + tail, {zeros}, SCRIPT_ERR_VERIFY},
+        {"OP_VERIFY, negative zero", (CScript() << OP_VERIFY << OP_1) + tail, {negative_zero}, SCRIPT_ERR_VERIFY},
+        {"OP_VERIFY, true", (CScript() << OP_VERIFY << OP_1) + tail, {true_at_the_end}, SCRIPT_ERR_OK},
+        {"final element, true", tail, {large}, SCRIPT_ERR_OK},
+        {"final element, zeros", tail, {zeros}, SCRIPT_ERR_EVAL_FALSE},
+        {"OP_IF", (CScript() << OP_IF << OP_ENDIF << OP_1) + tail, {large}, SCRIPT_ERR_TAPSCRIPT_MINIMALIF},
+        // As a number it is too long.
+        {"OP_1ADD", (CScript() << OP_1ADD << OP_DROP << OP_1) + tail, {large}, SCRIPT_ERR_SCRIPTNUM},
+    };
+    for (const auto& test : cases) {
+        P2MRSpend spend{ToBytes(test.script)};
+        if (test.expected == SCRIPT_ERR_OK) {
+            spend.CheckValid(test.stack, test.name);
+        } else {
+            spend.CheckInvalid(test.stack, test.expected, test.name);
+        }
+    }
+    // The keys of undefined types are not relayed.
+    for (const size_t i : {size_t{0}, size_t{1}, size_t{2}, size_t{3}}) {
+        P2MRSpend spend{ToBytes(cases[i].script)};
+        const auto policy{spend.Spend(cases[i].stack, PQ_FLAGS | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE)};
+        BOOST_CHECK_MESSAGE(policy.ok == discouraged.ok && policy.err == discouraged.err, cases[i].name);
+    }
+
+    // The limit of 1,000 stack elements applies to large elements as to any other.
+    {
+        CScript drops;
+        for (unsigned i{0}; i < MAX_STACK_SIZE / 2 - 1; ++i) drops << OP_2DROP;
+        drops << OP_DROP;
+        P2MRSpend spend{ToBytes(drops + tail)};
+        spend.CheckValid(std::vector<valtype>(MAX_STACK_SIZE, large), "1,000 large elements");
+        spend.CheckInvalid(std::vector<valtype>(MAX_STACK_SIZE + 1, large), SCRIPT_ERR_STACK_SIZE, "1,001 large elements");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(signatures_bound_to_output_type)
+{
+    // The signature message commits to the scriptPubKey of the spent output: a signature for a
+    // leaf of a Taproot output is not valid for the same leaf of a P2MR output, or the reverse.
+    const CKey key{GenerateRandomKey()};
+    const valtype script{ToBytes(CScript() << ToByteVector(XOnlyPubKey{key.GetPubKey()}) << OP_CHECKSIG)};
+    P2MRSpend p2mr{script};
+
+    TaprootBuilder builder;
+    builder.Add(0, script, 0xc0);
+    builder.Finalize(XOnlyPubKey::NUMS_H);
+    const CTxOut taproot_prevout{p2mr.prevout.nValue, GetScriptForDestination(builder.GetOutput())};
+    const auto spend_data{builder.GetSpendData()};
+    const valtype taproot_control{*spend_data.scripts.at({script, 0xc0}).begin()};
+    BOOST_CHECK(ComputeTapleafHash(0xc0, script) == p2mr.leaf_hash);
+
+    for (const int hash_type : std::vector<int>{SIGHASH_DEFAULT, SIGHASH_ALL | SIGHASH_ANYONECANPAY}) {
+        const auto sign = [&](const CTxOut& spent) {
+            valtype sig(64);
+            BOOST_REQUIRE(key.SignSchnorr(p2mr.SigHash(hash_type, /*key_version=*/0, spent), sig, /*merkle_root=*/nullptr, /*aux=*/uint256::ZERO));
+            if (hash_type != SIGHASH_DEFAULT) sig.push_back(hash_type);
+            return sig;
+        };
+        const valtype sig_p2mr{sign(p2mr.prevout)};
+        const valtype sig_taproot{sign(taproot_prevout)};
+        const auto spend_taproot = [&](const valtype& sig) {
+            CMutableTransaction tx{p2mr.tx};
+            tx.vin[0].scriptWitness.stack = {sig, script, taproot_control};
+            return Verify(tx, taproot_prevout, PQ_FLAGS);
+        };
+
+        BOOST_CHECK(p2mr.Spend({sig_p2mr}, PQ_FLAGS).ok);
+        BOOST_CHECK(spend_taproot(sig_taproot).ok);
+        const auto wrong_p2mr{p2mr.Spend({sig_taproot}, PQ_FLAGS)};
+        BOOST_CHECK(!wrong_p2mr.ok && wrong_p2mr.err == SCRIPT_ERR_SCHNORR_SIG);
+        const auto wrong_taproot{spend_taproot(sig_p2mr)};
+        BOOST_CHECK(!wrong_taproot.ok && wrong_taproot.err == SCRIPT_ERR_SCHNORR_SIG);
     }
 }
 
@@ -493,9 +717,9 @@ BOOST_AUTO_TEST_CASE(validation_weight)
         witness.push_back(spend.Control());
         const int64_t budget{static_cast<int64_t>(::GetSerializeSize(witness)) + 50};
         if (50 * checks <= budget) {
-            spend.CheckValid(stack, std::to_string(checks) + " checks");
+            spend.CheckValid(stack, util::ToString(checks) + " checks");
         } else {
-            spend.CheckInvalid(stack, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, std::to_string(checks) + " checks");
+            spend.CheckInvalid(stack, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, util::ToString(checks) + " checks");
         }
     }
 }
