@@ -423,6 +423,21 @@ def keygen_internal(sk_seed, sk_prf, pk_seed):
     return sk_seed + sk_prf + pk_seed + pk_root, pk_seed + pk_root
 
 
+# Domain separation tag for keys that a wallet derives from a BIP 32 child key (doc/pq/spec.md).
+DERIVATION_TAG = b"bitcoin-pq SLH-DSA-SHA2-128s"
+
+
+def derive_from_bip32_child(secret):
+    """Derive an SLH-DSA key pair from the 32-byte private key of a hardened BIP 32 child.
+
+    The first 48 bytes of HMAC-SHA512(key=DERIVATION_TAG, data=secret) are SK.seed, SK.prf and
+    PK.seed. Returns (sk, pk) as keygen_internal does."""
+    if len(secret) != 32:
+        raise ValueError("the child private key must be 32 bytes")
+    seeds = hmac.new(DERIVATION_TAG, bytes(secret), hashlib.sha512).digest()
+    return keygen_internal(seeds[:N], seeds[N:2 * N], seeds[2 * N:3 * N])
+
+
 def _split_digest(digest):
     """Lines 7-12 of Algorithm 19 (and lines 10-15 of Algorithm 20)."""
     md = digest[:MD_BYTES]
@@ -521,6 +536,22 @@ class TestFrameworkSLHDSA(unittest.TestCase):
     def test_keygen_kat(self):
         self.assertEqual(self.pk, self.PK)
         self.assertEqual(self.sk, self.SK_SEED + self.SK_PRF + self.PK)
+
+    def test_derive_from_bip32_child(self):
+        # The same vectors as pqkey_tests/derivation_vectors in the C++ unit tests.
+        for secret, pk in (
+            ("01" * 32, "c2c2241235f7a5539bbb85b9ef97ca72609212f0978cfa0538f8632a2b8ae261"),
+            ("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140", "906b9928fc6abe73bf21961f80985bfedfcbf4f0612465040c7e4ee71c9e0a1c"),
+            (hashlib.sha256(b"pqkey/3").hexdigest(), "116db5f3755126ea2bb528e75d96195a72cb3a47c7b5e51aba02936255072033"),
+        ):
+            sk, derived = derive_from_bip32_child(bytes.fromhex(secret))
+            self.assertEqual(derived.hex(), pk)
+            self.assertEqual(sk[2 * N:], derived)
+        # The seeds are the first 48 bytes of the HMAC, in the order SK.seed, SK.prf, PK.seed.
+        seeds = hmac.new(b"bitcoin-pq SLH-DSA-SHA2-128s", bytes([1] * 32), hashlib.sha512).digest()
+        self.assertEqual(derive_from_bip32_child(bytes([1] * 32))[0][:3 * N], seeds[:3 * N])
+        with self.assertRaises(ValueError):
+            derive_from_bip32_child(bytes(31))
 
     def test_sign_deterministic_digest(self):
         self.assertEqual(len(self.sig), SIG_SIZE)
