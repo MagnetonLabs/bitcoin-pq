@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bench/bench.h>
+#include <crypto/sha256.h>
 #include <crypto/slhdsa.h>
 #include <key.h>
 #include <pubkey.h>
@@ -72,6 +73,14 @@ static void SLHDSAVerify(benchmark::Bench& bench)
     });
 }
 
+//! SLHDSAVerify with the portable SHA-256 code, as on a CPU without SHA-256 instructions.
+static void SLHDSAVerifyPortableSHA256(benchmark::Bench& bench)
+{
+    SHA256AutoDetect(sha256_implementation::STANDARD);
+    SLHDSAVerify(bench);
+    SHA256AutoDetect();
+}
+
 //! BIP 340 verification of one signature, for comparison with SLHDSAVerify.
 static void SchnorrVerify(benchmark::Bench& bench)
 {
@@ -92,4 +101,5 @@ static void SchnorrVerify(benchmark::Bench& bench)
 BENCHMARK(SLHDSAKeyGen);
 BENCHMARK(SLHDSASign);
 BENCHMARK(SLHDSAVerify);
+BENCHMARK(SLHDSAVerifyPortableSHA256);
 BENCHMARK(SchnorrVerify);
