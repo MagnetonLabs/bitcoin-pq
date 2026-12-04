@@ -101,6 +101,13 @@ struct Context {
         CSHA256 hasher{seeded};
         hasher.Write(adrs.bytes, Adrs::SIZE).Write(in.data(), in.size()).Finalize(full);
         std::memcpy(out, full, N);
+        // When signing or generating a key, the input or the output can be a secret: SK.seed
+        // in PRF, a FORS secret value, or a value of a WOTS+ chain below the one a signature
+        // reveals. The hasher keeps the input in its buffer. Verification has no secrets.
+        if (sk_seed != nullptr) {
+            memory_cleanse(&hasher, sizeof(hasher));
+            memory_cleanse(full, sizeof(full));
+        }
     }
 
     /** PRF (FIPS 205, Section 11.2.1): the same function, applied to SK.seed. */
@@ -124,6 +131,8 @@ void PrfMsg(const uint8_t* sk_prf, const uint8_t* opt_rand, const Message& msg, 
     CHMAC_SHA256 hasher{sk_prf, N};
     hasher.Write(opt_rand, N).Write(msg.prefix.data(), msg.prefix.size()).Write(msg.body.data(), msg.body.size()).Finalize(full);
     std::memcpy(out, full, N);
+    // The state of the hasher is derived from SK.prf.
+    memory_cleanse(&hasher, sizeof(hasher));
     memory_cleanse(full, sizeof(full));
 }
 
