@@ -485,6 +485,20 @@ BOOST_AUTO_TEST_CASE(pq_deployment_only_changeable_on_regtest)
             args.ForceSetArg("-vbparams", value);
             BOOST_CHECK_EXCEPTION(CreateChainParams(args, chain), std::runtime_error, HasReason{"The pq deployment can only be changed on regtest"});
         }
+        // The same holds for a caller that builds the parameters without the argument parser.
+        CChainParams::DeploymentOptions pq_on;
+        pq_on.version_bits_parameters[Consensus::DEPLOYMENT_PQ] = {.start_time = Consensus::BIP9Deployment::ALWAYS_ACTIVE, .timeout = Consensus::BIP9Deployment::NO_TIMEOUT, .min_activation_height = 0};
+        const auto create{[&]() -> std::unique_ptr<const CChainParams> {
+            switch (chain) {
+            case ChainType::MAIN: return CChainParams::Main(CChainParams::MainNetOptions{.dep_opts = pq_on});
+            case ChainType::TESTNET: return CChainParams::TestNet(CChainParams::TestNetOptions{.dep_opts = pq_on});
+            case ChainType::TESTNET4: return CChainParams::TestNet4(CChainParams::TestNetOptions{.dep_opts = pq_on});
+            case ChainType::SIGNET: return CChainParams::SigNet(CChainParams::SigNetOptions{.dep_opts = pq_on});
+            case ChainType::REGTEST: break;
+            }
+            assert(false);
+        }};
+        BOOST_CHECK_EXCEPTION(create(), std::runtime_error, HasReason{"The pq deployment can only be changed on regtest"});
         // Other deployments can be changed as before.
         ArgsManager args;
         args.ForceSetArg("-vbparams", "testdummy:1199145601:1230767999");

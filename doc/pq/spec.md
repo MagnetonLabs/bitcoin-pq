@@ -156,6 +156,9 @@ block with the rules), P2MR spends that were accepted stay in the mempool. They 
 next block, in which the rules do not apply yet, and a new submission of the same spend is
 rejected as non-standard until the rules apply again.
 
+The `pq` deployment cannot be changed outside regtest by `-vbparams`, and the chain parameters of
+the other four networks cannot be built with it changed by any other caller either.
+
 No program in this repository creates SLH-DSA keys or signatures for transactions. The functions
 exist (`src/crypto/slhdsa.h`, and `test/functional/test_framework/slhdsa.py` for tests), but no RPC
 or wallet calls them.

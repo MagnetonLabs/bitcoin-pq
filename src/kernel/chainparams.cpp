@@ -96,6 +96,11 @@ void CChainParams::ApplyDeploymentOptions(const DeploymentOptions& opts)
     }
 
     for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
+        // The rules of the pq deployment change which blocks are valid. No caller may turn them on,
+        // or start signalling for them, on a network other than regtest.
+        if (deployment_pos == Consensus::DEPLOYMENT_PQ && m_chain_type != ChainType::REGTEST) {
+            throw std::runtime_error("The pq deployment can only be changed on regtest.");
+        }
         consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
         consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
         consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
