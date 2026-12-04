@@ -5,11 +5,13 @@
 #include <consensus/amount.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
+#include <script/script.h>
 #include <serialize.h>
 #include <streams.h>
 #include <test/fuzz/fuzz.h>
 #include <test/util/script.h>
 
+#include <algorithm>
 #include <cassert>
 #include <ios>
 #include <utility>
@@ -82,8 +84,18 @@ FUZZ_TARGET(script_flags)
                 // the two flags are always set together, and only when the deployment is active.
                 const ScriptError failure{ret ? serror_fuzzed : serror};
                 const auto changed = [&](script_verify_flags flag) { return bool(first_flags & flag) != bool(verify_flags & flag); };
-                const bool program_defined{failure == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM && changed(SCRIPT_VERIFY_P2MR)};
-                const bool opcode_defined{failure == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS && changed(SCRIPT_VERIFY_SLHDSA)};
+                // Both only apply to a native P2MR output, the second only to a leaf script that contains
+                // the opcode (the element before the control block, once an annex is removed).
+                const bool p2mr_spend{prevout.scriptPubKey.IsPayToMerkleRoot() && tx.vin.at(i).scriptSig.empty()};
+                const auto leaf_has_opcode = [&] {
+                    auto stack{tx.vin.at(i).scriptWitness.stack};
+                    if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) stack.pop_back();
+                    if (stack.size() < 2) return false;
+                    const auto& leaf_script{stack[stack.size() - 2]};
+                    return std::find(leaf_script.begin(), leaf_script.end(), OP_CHECKSLHDSA) != leaf_script.end();
+                };
+                const bool program_defined{p2mr_spend && failure == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM && changed(SCRIPT_VERIFY_P2MR)};
+                const bool opcode_defined{p2mr_spend && leaf_has_opcode() && failure == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS && changed(SCRIPT_VERIFY_SLHDSA)};
                 assert(program_defined || opcode_defined);
             }
         }
