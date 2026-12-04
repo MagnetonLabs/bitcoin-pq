@@ -16,6 +16,12 @@
 #include <optional>
 
 namespace common {
+/** The kind of leaf of a P2MR (BIP 360) script tree that an input is signed through. */
+enum class P2MRLeaf {
+    SCHNORR, //!< <x-only public key> OP_CHECKSIG
+    SLHDSA,  //!< <SLH-DSA public key> OP_CHECKSLHDSA
+};
+
 enum class PSBTError {
     MISSING_INPUTS,
     SIGHASH_MISMATCH,
@@ -54,6 +60,12 @@ struct PSBTFillOptions {
      * and has a final witness is checked against those rules.
      */
     bool p2mr_active{false};
+
+    /**
+     * The kind of leaf to sign an input that spends a P2MR output through. No signature is made
+     * for a leaf of the other kind.
+     */
+    P2MRLeaf p2mr_leaf{P2MRLeaf::SCHNORR};
 };
 
 } // namespace common

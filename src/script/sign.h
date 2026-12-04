@@ -7,6 +7,7 @@
 #define BITCOIN_SCRIPT_SIGN_H
 
 #include <attributes.h>
+#include <common/types.h>
 #include <consensus/amount.h>
 #include <pqkey.h>
 #include <pubkey.h>
@@ -32,11 +33,7 @@ struct bilingual_str;
 struct CMutableTransaction;
 struct SignatureData;
 
-/** The kind of leaf of a P2MR (BIP 360) script tree that an input is signed through. */
-enum class P2MRLeaf {
-    SCHNORR, //!< <x-only public key> OP_CHECKSIG
-    SLHDSA,  //!< <SLH-DSA public key> OP_CHECKSLHDSA
-};
+using common::P2MRLeaf;
 
 struct SignOptions {
     int sighash_type{SIGHASH_DEFAULT};

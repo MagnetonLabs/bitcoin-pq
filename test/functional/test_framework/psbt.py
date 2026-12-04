@@ -73,6 +73,21 @@ PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS = 0x08
 PSBT_OUT_PROPRIETARY = 0xfc
 
 
+# The proprietary fields for P2MR inputs and outputs (doc/pq/spec.md)
+PSBT_PQ_IDENTIFIER = b"bitcoin-pq"
+PSBT_IN_PQ_P2MR_LEAF_SCRIPT = 0x00
+PSBT_IN_PQ_SLHDSA_SIG = 0x01
+PSBT_IN_PQ_SLHDSA_DERIVATION = 0x02
+PSBT_IN_PQ_P2MR_MERKLE_ROOT = 0x03
+PSBT_OUT_PQ_P2MR_TREE = 0x00
+PSBT_OUT_PQ_SLHDSA_DERIVATION = 0x01
+
+
+def pq_field_key(subtype, key_data=b""):
+    """The key of a "bitcoin-pq" field in a PSBT map."""
+    return bytes([PSBT_IN_PROPRIETARY]) + ser_compact_size(len(PSBT_PQ_IDENTIFIER)) + PSBT_PQ_IDENTIFIER + ser_compact_size(subtype) + key_data
+
+
 class PSBTMap:
     """Class for serializing and deserializing PSBT maps"""
 

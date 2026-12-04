@@ -10,6 +10,8 @@ witness program for it. Node 2 activates the deployment through version bits
 signalling. The nodes are not connected.
 """
 
+import base64
+
 from test_framework.address import (
     address_to_scriptpubkey,
     merkle_root_to_p2mr,
@@ -33,12 +35,22 @@ from test_framework.messages import (
     CTxInWitness,
     CTxOut,
     ser_string_vector,
+    tx_from_hex,
 )
 from test_framework.psbt import (
     PSBT,
     PSBT_IN_FINAL_SCRIPTWITNESS,
     PSBT_IN_NON_WITNESS_UTXO,
+    PSBT_IN_PQ_P2MR_LEAF_SCRIPT,
+    PSBT_IN_PQ_P2MR_MERKLE_ROOT,
+    PSBT_IN_PQ_SLHDSA_DERIVATION,
+    PSBT_IN_PQ_SLHDSA_SIG,
+    PSBT_IN_TAP_SCRIPT_SIG,
     PSBT_IN_WITNESS_UTXO,
+    PSBT_OUT_PQ_P2MR_TREE,
+    PSBT_OUT_PQ_SLHDSA_DERIVATION,
+    PSBT_PQ_IDENTIFIER,
+    pq_field_key,
 )
 from test_framework.script import (
     ANNEX_TAG,
@@ -48,11 +60,13 @@ from test_framework.script import (
     OP_DROP,
     OP_RETURN,
     SIGHASH_DEFAULT,
+    SLHDSA_KEY_VERSION,
     TaprootSignatureHash,
     hash160,
     p2mr_construct,
     p2mr_control_block,
 )
+from test_framework import slhdsa
 from test_framework.slhdsa import derive_from_bip32_child
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -647,6 +661,166 @@ class P2MRTest(BitcoinTestFramework):
         # An address of the type is still an address there.
         assert_equal(node_off.deriveaddresses(descsum_create(f"addr({addresses[1]})")), [addresses[1]])
 
+    def test_psbt_fields(self, wallet):
+        self.log.info("A PSBT carries the script tree and the signatures of a P2MR input in proprietary fields")
+        node, node_off = self.nodes[0], self.nodes[1]
+
+        # The keys of test_descriptors, from another seed.
+        master = ExtendedPrivateKey.from_seed(bytes(range(32, 48)))
+        fingerprint = master._fingerprint()
+        account = master.derive_path("360h/1h/0h")
+        slh_node = master.derive_path("360h/1h/1h/0h")
+        schnorr_keys, xonly, slh, trees = [], [], [], []
+        for i in range(2):
+            schnorr_keys.append(account.derive_path(f"0/{i}").key.get_bytes())
+            xonly.append(compute_xonly_pubkey(schnorr_keys[i])[0])
+            slh.append(derive_from_bip32_child(slh_node.derive_path(f"{i}h").key.get_bytes()))
+            trees.append(p2mr_construct([
+                ("pk", CScript([xonly[i], OP_CHECKSIG])),
+                ("slh", CScript([slh[i][1], OP_CHECKSLHDSA])),
+            ]))
+        addresses = [merkle_root_to_p2mr(tree.merkle_root) for tree in trees]
+        private = {"desc": descsum_create(f"mr({{pk([{fingerprint.hex()}/360h/1h/0h]{account.to_string()}/0/*),slh({master.to_string()}/360h/1h/1h/0h/*h)}})"), "range": [0, 1]}
+        pk_leaf, slh_leaf = trees[0].leaves["pk"], trees[0].leaves["slh"]
+        hardened = 0x80000000
+
+        def path(*elements):
+            return fingerprint + b"".join(element.to_bytes(4, "little") for element in elements)
+
+        def pq_fields(psbt_map):
+            return {key: value for key, value in psbt_map.map.items() if isinstance(key, bytes) and PSBT_PQ_IDENTIFIER in key}
+
+        def new_psbt(utxo):
+            return node.createpsbt([{"txid": f"{utxo[0].hash:064x}", "vout": utxo[0].n}], [{addresses[1]: (AMOUNT - FEE) / COIN}])
+
+        def witness_of(tx_hex):
+            return [bytes.fromhex(element) for element in node.decoderawtransaction(tx_hex)["vin"][0]["txinwitness"]]
+
+        def canonical(psbt):
+            """A PSBT as the node writes it."""
+            return node.combinepsbt([psbt, psbt])
+
+        utxos = [self.fund(wallet, node, trees[0].scriptPubKey) for _ in range(2)]
+        self.generate(wallet, 1, sync_fun=self.no_op)
+
+        self.log.info("- the updater adds the tree and where the keys come from")
+        created = new_psbt(utxos[0])
+        updated = node.utxoupdatepsbt(created, [private])
+        fields = PSBT.from_base64(updated)
+        assert_equal(pq_fields(fields.i[0]), {
+            pq_field_key(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, p2mr_control_block(pk_leaf)): bytes(pk_leaf.script) + b"\xc0",
+            pq_field_key(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, p2mr_control_block(slh_leaf)): bytes(slh_leaf.script) + b"\xc0",
+            pq_field_key(PSBT_IN_PQ_SLHDSA_DERIVATION, slh[0][1]): b"\x01" + slh_leaf.leaf_hash + path(360 | hardened, 1 | hardened, 1 | hardened, hardened, hardened),
+            pq_field_key(PSBT_IN_PQ_P2MR_MERKLE_ROOT): trees[0].merkle_root,
+        })
+        out_fields = pq_fields(fields.o[0])
+        assert_equal(sorted(out_fields), [pq_field_key(PSBT_OUT_PQ_P2MR_TREE), pq_field_key(PSBT_OUT_PQ_SLHDSA_DERIVATION, slh[1][1])])
+        tree_field = out_fields[pq_field_key(PSBT_OUT_PQ_P2MR_TREE)]
+        assert_equal((len(tree_field), tree_field[:3], tree_field[37:40]), (74, b"\x01\xc0\x22", b"\x01\xc0\x22"))
+        assert_equal(sorted([tree_field[3:37], tree_field[40:]]), sorted(bytes(leaf.script) for leaf in trees[1].leaves.values()))
+        assert_equal(out_fields[pq_field_key(PSBT_OUT_PQ_SLHDSA_DERIVATION, slh[1][1])], b"\x01" + trees[1].leaves["slh"].leaf_hash + path(360 | hardened, 1 | hardened, 1 | hardened, hardened, 1 | hardened))
+
+        # decodepsbt shows them as the proprietary fields that they are; the Schnorr key is in
+        # the fields that Taproot leaves use.
+        decoded = node.decodepsbt(updated)
+        assert_equal(sorted((entry["identifier"], entry["subtype"]) for entry in decoded["inputs"][0]["proprietary"]), [(PSBT_PQ_IDENTIFIER.hex(), subtype) for subtype in (0, 0, 2, 3)])
+        assert_equal(sorted((entry["identifier"], entry["subtype"]) for entry in decoded["outputs"][0]["proprietary"]), [(PSBT_PQ_IDENTIFIER.hex(), subtype) for subtype in (0, 1)])
+        assert_equal(decoded["inputs"][0]["taproot_bip32_derivs"], [{"pubkey": xonly[0].hex(), "master_fingerprint": fingerprint.hex(), "path": "m/360h/1h/0h/0/0", "leaf_hashes": [pk_leaf.leaf_hash.hex()]}])
+        assert_equal(decoded["outputs"][0]["taproot_bip32_derivs"][0]["path"], "m/360h/1h/0h/0/1")
+        for key in ("taproot_script_path_sigs", "taproot_scripts", "taproot_merkle_root", "taproot_internal_key", "final_scriptwitness"):
+            assert key not in decoded["inputs"][0]
+        assert_equal(node.analyzepsbt(updated)["inputs"][0]["is_final"], False)
+
+        self.log.info("- no public key above an SLH-DSA key is in it")
+        raw = base64.b64decode(updated)
+        for ancestor in ("", "360h", "360h/1h", "360h/1h/1h", "360h/1h/1h/0h", "360h/1h/1h/0h/0h", "360h/1h/1h/0h/1h"):
+            assert master.derive_path(ancestor).key.get_pubkey().get_bytes()[1:] not in raw
+        assert xonly[0] in raw and slh[0][1] in raw
+
+        self.log.info("- the signer signs through the Schnorr leaf, and the finalizer makes the witness")
+        partly = node.descriptorprocesspsbt(updated, [private], "DEFAULT", True, False)
+        assert_equal(partly["complete"], False)  # nothing is final yet
+        signatures = node.decodepsbt(partly["psbt"])["inputs"][0]["taproot_script_path_sigs"]
+        assert_equal([(sig["pubkey"], sig["leaf_hash"], len(sig["sig"])) for sig in signatures], [(xonly[0].hex(), pk_leaf.leaf_hash.hex(), 128)])
+        assert_equal(node.analyzepsbt(partly["psbt"])["inputs"][0]["next"], "finalizer")
+        final = node.finalizepsbt(partly["psbt"])
+        assert_equal(final["complete"], True)
+        assert_equal(witness_of(final["hex"])[1:], [bytes(pk_leaf.script), p2mr_control_block(pk_leaf)])
+        assert_equal(node.decoderawtransaction(final["hex"])["weight"], 4 * 94 + 2 + 135)
+        one_step = node.descriptorprocesspsbt(created, [private])
+        assert_equal((one_step["complete"], one_step["hex"]), (True, final["hex"]))
+        assert_equal(node.testmempoolaccept([final["hex"]])[0]["allowed"], True)
+
+        self.log.info("- a signature for the SLH-DSA leaf, made elsewhere, finishes the input as well")
+        updated_2 = node.utxoupdatepsbt(new_psbt(utxos[1]), [private])
+        with_schnorr = node.descriptorprocesspsbt(updated_2, [private], "DEFAULT", True, False)["psbt"]
+        final_schnorr = node.finalizepsbt(with_schnorr)
+        assert_equal(final_schnorr["complete"], True)
+        tx = tx_from_hex(final_schnorr["hex"])
+        sighash = TaprootSignatureHash(tx, [utxos[1][1]], SIGHASH_DEFAULT, 0, scriptpath=True, leaf_script=slh_leaf.script, leaf_ver=slh_leaf.version, codeseparator_pos=0xffffffff, key_version=SLHDSA_KEY_VERSION)
+        signature = slhdsa.sign(sighash, slh[0][0])
+        slhdsa_sig_key = pq_field_key(PSBT_IN_PQ_SLHDSA_SIG, slh[0][1] + slh_leaf.leaf_hash)
+        with_slhdsa = PSBT.from_base64(updated_2)
+        with_slhdsa.i[0].map[slhdsa_sig_key] = signature
+        with_slhdsa = canonical(with_slhdsa.to_base64())
+        assert_equal(node.analyzepsbt(with_slhdsa)["inputs"][0]["next"], "finalizer")
+        final_slhdsa = node.finalizepsbt(with_slhdsa)
+        assert_equal(final_slhdsa["complete"], True)
+        assert_equal(witness_of(final_slhdsa["hex"]), [signature, bytes(slh_leaf.script), p2mr_control_block(slh_leaf)])
+        assert_equal(node.decoderawtransaction(final_slhdsa["hex"])["weight"], 4 * 94 + 2 + 7929)
+        # So does a signer that has no private key: it makes no signature, and it takes the one that is there.
+        fixed = descsum_create(f"mr({{pk({xonly[0].hex()}),slh({slh[0][1].hex()})}})")
+        assert_equal(node.descriptorprocesspsbt(with_slhdsa, [fixed])["hex"], final_slhdsa["hex"])
+        # A signer that has the key of its own leaf signs through that one.
+        assert_equal(node.descriptorprocesspsbt(with_slhdsa, [private])["hex"], final_schnorr["hex"])
+
+        self.log.info("- two PSBTs with one signature each are combined; the smaller witness is made")
+        combined = node.combinepsbt([with_slhdsa, with_schnorr])
+        both = PSBT.from_base64(combined).i[0].map
+        assert slhdsa_sig_key in both and bytes([PSBT_IN_TAP_SCRIPT_SIG]) + xonly[0] + pk_leaf.leaf_hash in both
+        assert_equal(node.finalizepsbt(combined), final_schnorr)
+
+        self.log.info("- both spends are mined")
+        for tx_hex in (final["hex"], final_slhdsa["hex"]):
+            node.sendrawtransaction(tx_hex)
+        self.generate(wallet, 1, sync_fun=self.no_op)
+        assert_equal(node.getrawmempool(), [])
+        assert_equal(node.gettxout(node.decoderawtransaction(final_slhdsa["hex"])["txid"], 0)["scriptPubKey"]["address"], addresses[1])
+
+        self.log.info("- a field that is not well-formed is kept and not used")
+        broken = PSBT.from_base64(updated_2)
+        broken.i[0].map[slhdsa_sig_key] = signature[:-1]
+        broken.i[0].map[pq_field_key(0x7f, b"key")] = b"value"
+        broken = canonical(broken.to_base64())
+        assert_equal(len(pq_fields(PSBT.from_base64(broken).i[0])), 6)
+        assert_equal(node.finalizepsbt(broken), {"psbt": broken, "complete": False})
+        assert_equal(node.descriptorprocesspsbt(broken, [fixed]), {"psbt": broken, "complete": False})
+
+        self.log.info("- an input with a tree that the signer does not know is not signed")
+        foreign = p2mr_construct([("pk", pk_leaf.script), ("other", CScript([bytes(32), OP_CHECKSLHDSA]))])
+        foreign_utxo = self.fund(wallet, node, foreign.scriptPubKey)
+        self.generate(wallet, 1, sync_fun=self.no_op)
+        from_other_party = PSBT.from_base64(node.utxoupdatepsbt(new_psbt(foreign_utxo)))
+        for leaf in foreign.leaves.values():
+            from_other_party.i[0].map[pq_field_key(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, p2mr_control_block(leaf))] = bytes(leaf.script) + b"\xc0"
+        from_other_party.i[0].map[pq_field_key(PSBT_IN_PQ_P2MR_MERKLE_ROOT)] = foreign.merkle_root
+        from_other_party = canonical(from_other_party.to_base64())
+        res = node.descriptorprocesspsbt(from_other_party, [private])
+        assert_equal(res["complete"], False)
+        # The signer has the key of one leaf. It adds no signature and says nothing about its key.
+        assert_equal(PSBT.from_base64(res["psbt"]).i[0].map, PSBT.from_base64(from_other_party).i[0].map)
+        assert_equal(node.finalizepsbt(res["psbt"])["complete"], False)
+
+        self.log.info("- with the deployment off, the fields are proprietary fields that nothing reads")
+        for psbt in (updated, partly["psbt"], with_slhdsa, combined, broken, from_other_party):
+            assert_equal(node_off.decodepsbt(psbt)["inputs"][0]["proprietary"], node.decodepsbt(psbt)["inputs"][0]["proprietary"])
+            assert_equal(node_off.finalizepsbt(psbt), {"psbt": psbt, "complete": False})
+            assert_equal(node_off.combinepsbt([psbt, psbt]), psbt)
+            assert_equal(node_off.analyzepsbt(psbt)["inputs"][0]["is_final"], False)
+        for psbt in (updated, with_slhdsa, broken, from_other_party):
+            assert_equal(node_off.utxoupdatepsbt(psbt), psbt)
+            assert_equal(node_off.descriptorprocesspsbt(psbt, []), {"psbt": psbt, "complete": False})
+
     def test_activation(self, node, wallet, tree, keys):
         self.log.info("The rules apply from the activation height on, in blocks and in the mempool")
 
@@ -753,6 +927,7 @@ class P2MRTest(BitcoinTestFramework):
         self.test_signrawtransaction(tree, keys)
         self.test_psbt_and_wallet(tree, keys)
         self.test_descriptors()
+        self.test_psbt_fields(wallets[0])
         self.test_activation(self.nodes[2], wallets[2], tree, keys)
 
 

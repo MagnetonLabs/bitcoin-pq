@@ -7,14 +7,27 @@
 #include <common/types.h>
 #include <node/types.h>
 #include <policy/policy.h>
+#include <pqkey.h>
 #include <primitives/transaction.h>
+#include <script/interpreter.h>
+#include <script/keyorigin.h>
+#include <script/sign.h>
 #include <script/signingprovider.h>
+#include <serialize.h>
+#include <streams.h>
+#include <uint256.h>
 #include <util/check.h>
 #include <util/result.h>
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <ios>
+#include <optional>
 #include <set>
+#include <span>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 using common::PSBTError;
 
@@ -287,6 +300,153 @@ COutPoint PSBTInput::GetOutPoint() const
     return COutPoint(prev_txid, prev_out);
 }
 
+PSBTProprietary MakePQField(uint64_t subtype, std::span<const unsigned char> key_data, std::vector<unsigned char> value)
+{
+    PSBTProprietary field;
+    field.identifier = PSBT_PQ_IDENTIFIER;
+    field.subtype = subtype;
+    VectorWriter key{field.key, 0};
+    key << CompactSizeWriter(PSBT_IN_PROPRIETARY) << field.identifier << CompactSizeWriter(subtype);
+    field.key.insert(field.key.end(), key_data.begin(), key_data.end());
+    field.value = std::move(value);
+    return field;
+}
+
+namespace {
+using P2MRTree = std::vector<std::tuple<int, std::vector<unsigned char>, int>>;
+using SLHDSADerivation = std::pair<std::set<uint256>, KeyOriginInfo>;
+
+//! The key data of a field, if it is a "bitcoin-pq" field with this subtype.
+std::optional<std::span<const unsigned char>> PQKeyData(const PSBTProprietary& field, uint64_t subtype)
+{
+    const std::vector<unsigned char> start{MakePQField(subtype, {}, {}).key};
+    if (field.key.size() < start.size() || !std::equal(start.begin(), start.end(), field.key.begin())) return std::nullopt;
+    return std::span{field.key}.subspan(start.size());
+}
+
+//! Put a "bitcoin-pq" field. A field with the same key is replaced. Callers write what they
+//! read from the well-formed fields, with what they found in addition: so a well-formed field
+//! is replaced by itself or by more, and one that is not well-formed by one that is.
+void PutPQField(std::set<PSBTProprietary>& fields, PSBTProprietary field)
+{
+    if (const auto it{fields.find(field)}; it != fields.end()) {
+        if (it->value == field.value) return;
+        fields.erase(it);
+    }
+    fields.insert(std::move(field));
+}
+
+std::vector<unsigned char> SerializeSLHDSADerivation(const SLHDSADerivation& derivation)
+{
+    std::vector<unsigned char> value;
+    VectorWriter s_value{value, 0};
+    s_value << derivation.first;
+    SerializeKeyOrigin(s_value, derivation.second);
+    return value;
+}
+
+//! The leaf hashes and the key origin of a derivation field: as PSBT_IN_TAP_BIP32_DERIVATION has
+//! them. Only the one way to write them that SerializeSLHDSADerivation has is well-formed.
+std::optional<SLHDSADerivation> ParseSLHDSADerivation(const std::vector<unsigned char>& value)
+{
+    try {
+        SpanReader s_value{value};
+        SLHDSADerivation derivation;
+        s_value >> derivation.first;
+        derivation.second = DeserializeKeyOrigin(s_value, s_value.size());
+        if (SerializeSLHDSADerivation(derivation) != value) return std::nullopt;
+        return derivation;
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+}
+
+std::vector<unsigned char> SerializeP2MRTree(const P2MRTree& tree)
+{
+    std::vector<unsigned char> value;
+    VectorWriter s_value{value, 0};
+    for (const auto& [depth, script, leaf_version] : tree) {
+        s_value << static_cast<uint8_t>(depth) << static_cast<uint8_t>(leaf_version) << script;
+    }
+    return value;
+}
+
+//! The script tree of a tree field: as PSBT_OUT_TAP_TREE has it. It must be a tree that a P2MR
+//! output can have. (There is one way only to write a tree: lengths are read in their shortest
+//! form or not at all.)
+std::optional<P2MRTree> ParseP2MRTree(const std::vector<unsigned char>& value)
+{
+    try {
+        SpanReader s_value{value};
+        P2MRTree tree;
+        while (!s_value.empty()) {
+            uint8_t depth, leaf_version;
+            std::vector<unsigned char> script;
+            s_value >> depth >> leaf_version >> script;
+            tree.emplace_back(depth, std::move(script), leaf_version);
+        }
+        if (!BuildP2MRTree(tree)) return std::nullopt;
+        return tree;
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+}
+
+//! Whether a control block can have this size: one byte, and 32 bytes for every node on the path.
+bool IsP2MRControlSize(size_t size)
+{
+    static_assert(P2MR_CONTROL_BASE_SIZE < TAPROOT_CONTROL_NODE_SIZE);
+    return size <= P2MR_CONTROL_MAX_SIZE && size % TAPROOT_CONTROL_NODE_SIZE == P2MR_CONTROL_BASE_SIZE;
+}
+} // namespace
+
+PSBTP2MRInputFields PSBTInput::GetP2MRFields() const
+{
+    PSBTP2MRInputFields fields;
+    for (const auto& field : m_proprietary) {
+        if (const auto control{PQKeyData(field, PSBT_IN_PQ_P2MR_LEAF_SCRIPT)}) {
+            // Key: the control block. Value: the script, then one byte of leaf version.
+            if (!IsP2MRControlSize(control->size()) || field.value.empty()) continue;
+            P2MRSpendData leaf;
+            leaf.scripts[{std::vector<unsigned char>{field.value.begin(), field.value.end() - 1}, int{field.value.back()}}].assign(control->begin(), control->end());
+            // Of two control blocks for one leaf, the shorter one is kept.
+            fields.spenddata.Merge(std::move(leaf));
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_SLHDSA_SIG)}) {
+            // Key: the public key, then the leaf hash. Value: the signature, with one byte of
+            // hash type if that is not SIGHASH_DEFAULT.
+            if (key->size() != SLHDSAPubKey::SIZE + uint256::size()) continue;
+            if (field.value.size() != SLHDSA_SIGNATURE_SIZE && field.value.size() != SLHDSA_SIGNATURE_SIZE + 1) continue;
+            fields.slhdsa_sigs.emplace(std::pair{SLHDSAPubKey{key->first<SLHDSAPubKey::SIZE>()}, uint256{key->subspan(SLHDSAPubKey::SIZE)}}, field.value);
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_SLHDSA_DERIVATION)}) {
+            if (key->size() != SLHDSAPubKey::SIZE) continue;
+            if (auto derivation{ParseSLHDSADerivation(field.value)}) {
+                fields.slhdsa_derivations.emplace(SLHDSAPubKey{key->first<SLHDSAPubKey::SIZE>()}, std::move(*derivation));
+            }
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_P2MR_MERKLE_ROOT)}) {
+            if (!key->empty() || field.value.size() != uint256::size()) continue;
+            fields.spenddata.merkle_root = uint256{field.value};
+        }
+    }
+    return fields;
+}
+
+PSBTP2MROutputFields PSBTOutput::GetP2MRFields() const
+{
+    PSBTP2MROutputFields fields;
+    for (const auto& field : m_proprietary) {
+        if (const auto key{PQKeyData(field, PSBT_OUT_PQ_P2MR_TREE)}) {
+            if (!key->empty()) continue;
+            if (auto tree{ParseP2MRTree(field.value)}) fields.tree = std::move(*tree);
+        } else if (const auto key{PQKeyData(field, PSBT_OUT_PQ_SLHDSA_DERIVATION)}) {
+            if (key->size() != SLHDSAPubKey::SIZE) continue;
+            if (auto derivation{ParseSLHDSADerivation(field.value)}) {
+                fields.slhdsa_derivations.emplace(SLHDSAPubKey{key->first<SLHDSAPubKey::SIZE>()}, std::move(*derivation));
+            }
+        }
+    }
+    return fields;
+}
+
 void PSBTInput::FillSignatureData(SignatureData& sigdata) const
 {
     if (!final_script_sig.empty()) {
@@ -349,6 +509,12 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
     for (const auto& [agg_key_lh, psigs] : m_musig2_partial_sigs) {
         sigdata.musig2_partial_sigs[agg_key_lh].insert(psigs.begin(), psigs.end());
     }
+    // What the "bitcoin-pq" fields say. Only the signing of a P2MR output looks at it, and that
+    // checks every leaf against the output.
+    PSBTP2MRInputFields p2mr{GetP2MRFields()};
+    sigdata.p2mr_spenddata.Merge(std::move(p2mr.spenddata));
+    sigdata.slhdsa_sigs.merge(p2mr.slhdsa_sigs);
+    sigdata.slhdsa_misc_pubkeys.merge(p2mr.slhdsa_derivations);
 }
 
 void PSBTInput::FromSignatureData(const SignatureData& sigdata)
@@ -414,6 +580,24 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
     }
     for (const auto& [hash, preimage] : sigdata.hash256_preimages) {
         hash256_preimages.emplace(std::vector<unsigned char>(hash.begin(), hash.end()), preimage);
+    }
+    for (const auto& [leaf, control] : sigdata.p2mr_spenddata.scripts) {
+        const auto& [leaf_script, leaf_version] = leaf;
+        if (!IsP2MRControlSize(control.size()) || leaf_version < 0 || leaf_version > 0xff) continue;
+        std::vector<unsigned char> value{leaf_script};
+        value.push_back(static_cast<unsigned char>(leaf_version));
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, control, std::move(value)));
+    }
+    if (!sigdata.p2mr_spenddata.merkle_root.IsNull()) {
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_P2MR_MERKLE_ROOT, {}, ToByteVector(sigdata.p2mr_spenddata.merkle_root)));
+    }
+    for (const auto& [pubkey_leaf, sig] : sigdata.slhdsa_sigs) {
+        std::vector<unsigned char> key_data{pubkey_leaf.first.Bytes().begin(), pubkey_leaf.first.Bytes().end()};
+        key_data.insert(key_data.end(), pubkey_leaf.second.begin(), pubkey_leaf.second.end());
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SLHDSA_SIG, key_data, sig));
+    }
+    for (const auto& [pubkey, derivation] : sigdata.slhdsa_misc_pubkeys) {
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SLHDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
     }
 }
 
@@ -528,6 +712,12 @@ void PSBTOutput::FromSignatureData(const SignatureData& sigdata)
         m_tap_bip32_paths.emplace(pubkey, leaf_origin);
     }
     m_musig2_participants.insert(sigdata.musig2_pubkeys.begin(), sigdata.musig2_pubkeys.end());
+    if (const auto tree{InferP2MRTree(sigdata.p2mr_spenddata)}; tree && !tree->empty()) {
+        PutPQField(m_proprietary, MakePQField(PSBT_OUT_PQ_P2MR_TREE, {}, SerializeP2MRTree(*tree)));
+    }
+    for (const auto& [pubkey, derivation] : sigdata.slhdsa_misc_pubkeys) {
+        PutPQField(m_proprietary, MakePQField(PSBT_OUT_PQ_SLHDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
+    }
 }
 
 void PSBTOutput::Merge(const PSBTOutput& output)
@@ -596,7 +786,7 @@ size_t CountPSBTUnsignedInputs(const PartiallySignedTransaction& psbt) {
     return count;
 }
 
-void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index)
+void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, bool p2mr_active)
 {
     std::optional<CMutableTransaction> unsigned_tx = psbt.GetUnsignedTx();
     if (!unsigned_tx) {
@@ -604,6 +794,16 @@ void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransactio
     }
     const CTxOut& out = unsigned_tx->vout.at(index);
     PSBTOutput& psbt_out = psbt.outputs.at(index);
+
+    if (p2mr_active && out.scriptPubKey.IsPayToMerkleRoot()) {
+        // The script tree that the provider knows for the output, and where its keys come from.
+        // What the output says about its tree is not used: a tree that the provider knows
+        // replaces it. The signature creator makes no signature: the dummy ones are dropped.
+        SignatureData sigdata;
+        ProduceSignature(provider, DummySignatureCreatorP2MR(P2MRLeaf::SCHNORR, /*max_sig=*/false), out.scriptPubKey, sigdata);
+        psbt_out.FromSignatureData(sigdata);
+        return;
+    }
 
     // Fill a SignatureData with output info
     SignatureData sigdata;
@@ -684,8 +884,8 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
         return util::Unexpected{PSBTError::MISSING_INPUTS};
     }
 
-    // Nothing here can sign for a P2MR output. A final witness that did not pass the check above
-    // is invalid, and the code below would take it as it is.
+    // A final witness of a P2MR input that did not pass the check above is invalid, and the code
+    // below would take it as it is.
     if (options.p2mr_active && utxo.scriptPubKey.IsPayToMerkleRoot() && PSBTInputSigned(input)) {
         return util::Unexpected{PSBTError::INCOMPLETE};
     }
@@ -695,7 +895,10 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     // If only the parameter is provided, use it and add it to the PSBT if it is other than SIGHASH_DEFAULT
     // for all input types, and not SIGHASH_ALL for non-taproot input types.
     // If neither are provided, use SIGHASH_DEFAULT if it is taproot, and SIGHASH_ALL for everything else.
-    int sighash{options.sighash_type.value_or(utxo.scriptPubKey.IsPayToTaproot() ? SIGHASH_DEFAULT : SIGHASH_ALL)};
+    // A P2MR output is signed as a Taproot output is, while the rules for it are active.
+    const bool p2mr{options.p2mr_active && utxo.scriptPubKey.IsPayToMerkleRoot()};
+    const bool default_hash_type{utxo.scriptPubKey.IsPayToTaproot() || p2mr};
+    int sighash{options.sighash_type.value_or(default_hash_type ? SIGHASH_DEFAULT : SIGHASH_ALL)};
 
     // For user safety, the desired sighash must be provided if the PSBT wants something other than the default set in the previous line.
     if (input.sighash_type && input.sighash_type != sighash) {
@@ -704,8 +907,8 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     // Set the PSBT sighash field when sighash is not DEFAULT or ALL
     // DEFAULT is allowed for non-taproot inputs since DEFAULT may be passed for them (e.g. the psbt being signed also has taproot inputs)
     // Note that signing already aliases DEFAULT to ALL for non-taproot inputs.
-    if (utxo.scriptPubKey.IsPayToTaproot() ? sighash != SIGHASH_DEFAULT :
-                                            (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL)) {
+    if (default_hash_type ? sighash != SIGHASH_DEFAULT :
+                            (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL)) {
         input.sighash_type = sighash;
     }
 
@@ -728,14 +931,27 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             if (sig.second.back() != sighash) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
     }
+    if (p2mr) {
+        for (const auto& [_, sig] : sigdata.slhdsa_sigs) {
+            const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == SLHDSA_SIGNATURE_SIZE : (sig.size() == SLHDSA_SIGNATURE_SIZE + 1 && sig.back() == sighash)};
+            if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+        }
+    }
 
     sigdata.witness = false;
     bool sig_complete;
     if (txdata == nullptr) {
         sig_complete = ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, utxo.scriptPubKey, sigdata);
     } else {
-        MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash});
+        MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf});
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
+        if (!sig_complete && p2mr) {
+            // A signature for the leaf of the other kind that is in the PSBT completes the input
+            // as well: whoever made that signature chose the leaf. None is made here.
+            const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
+            MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
+            sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
+        }
     }
     // Verify that a witness signature was produced in case one was required.
     if (require_witness_sig && !sigdata.witness) return util::Unexpected{PSBTError::INCOMPLETE};

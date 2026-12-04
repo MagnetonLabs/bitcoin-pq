@@ -6,6 +6,7 @@
 #include <psbt.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <script/signingprovider.h>
 #include <streams.h>
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
@@ -58,6 +59,7 @@ FUZZ_TARGET(psbt)
 
     for (const PSBTInput& input : psbt.inputs) {
         (void)PSBTInputSigned(input);
+        (void)input.GetP2MRFields();
         PSBTInput input_mod = input;
         CTxOut tx_out;
         if (input.GetUTXO(tx_out)) {
@@ -83,7 +85,15 @@ FUZZ_TARGET(psbt)
             // Timelocks don't go into SignatureData
             input_mod.time_locktime.reset();
             input_mod.height_locktime.reset();
-            // Proprietary fields are not included in SignatureData
+            // Of the proprietary fields, only the well-formed "bitcoin-pq" fields are included in
+            // SignatureData. Each one comes back as the field that it was, so that a PSBT that
+            // is read and written again does not change.
+            for (const auto& field : input_fill.m_proprietary) {
+                const auto original{input_mod.m_proprietary.find(field)};
+                Assert(original != input_mod.m_proprietary.end());
+                Assert(original->value == field.value);
+            }
+            input_fill.m_proprietary.clear();
             input_mod.m_proprietary.clear();
             // Unknown fields are not included in SignatureData
             input_mod.unknown.clear();
@@ -94,6 +104,8 @@ FUZZ_TARGET(psbt)
     (void)CountPSBTUnsignedInputs(psbt);
 
     for (const PSBTOutput& output : psbt.outputs) {
+        // A tree that the fields of an output give is one that a P2MR output can have.
+        if (const auto fields{output.GetP2MRFields()}; !fields.tree.empty()) Assert(BuildP2MRTree(fields.tree).has_value());
         PSBTOutput output_mod = output;
         // A PSBT output must roundtrip to signature data.
         PSBTOutput output_fill{psbt_version, output_mod.amount, output_mod.script};

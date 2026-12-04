@@ -112,6 +112,43 @@ struct PSBTProprietary
     }
 };
 
+//! The identifier of the proprietary fields that carry what P2MR (BIP 360) inputs and outputs
+//! need: "bitcoin-pq". The fields are specified in doc/pq/spec.md.
+inline const std::vector<unsigned char> PSBT_PQ_IDENTIFIER{'b', 'i', 't', 'c', 'o', 'i', 'n', '-', 'p', 'q'};
+
+// Subtypes of the "bitcoin-pq" fields of an input
+inline constexpr uint64_t PSBT_IN_PQ_P2MR_LEAF_SCRIPT{0x00};
+inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_SIG{0x01};
+inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_DERIVATION{0x02};
+inline constexpr uint64_t PSBT_IN_PQ_P2MR_MERKLE_ROOT{0x03};
+
+// Subtypes of the "bitcoin-pq" fields of an output
+inline constexpr uint64_t PSBT_OUT_PQ_P2MR_TREE{0x00};
+inline constexpr uint64_t PSBT_OUT_PQ_SLHDSA_DERIVATION{0x01};
+
+/** A "bitcoin-pq" field: its key is the type 0xFC, the identifier, the subtype and the key data. */
+PSBTProprietary MakePQField(uint64_t subtype, std::span<const unsigned char> key_data, std::vector<unsigned char> value);
+
+/** What the "bitcoin-pq" fields of a PSBT input say. The fields stay proprietary fields of the
+ *  input, so that a PSBT is read and written as Bitcoin Core does; a field that is not
+ *  well-formed is not in here, and stays in the PSBT as it is. */
+struct PSBTP2MRInputFields {
+    //! Leaf scripts with their control blocks, and the Merkle root if the input names it.
+    //! Nothing here is checked against the output that the input spends.
+    P2MRSpendData spenddata;
+    //! (SLH-DSA public key, leaf hash) -> signature, with the hash type byte if there is one
+    std::map<std::pair<SLHDSAPubKey, uint256>, std::vector<unsigned char>> slhdsa_sigs;
+    //! SLH-DSA public key -> (hashes of the leaves it is in, where it is derived from)
+    std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_derivations;
+};
+
+/** What the "bitcoin-pq" fields of a PSBT output say; see PSBTP2MRInputFields. */
+struct PSBTP2MROutputFields {
+    //! The script tree as BuildP2MRTree takes it: (depth, script, leaf version), depth first.
+    std::vector<std::tuple<int, std::vector<unsigned char>, int>> tree;
+    std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_derivations;
+};
+
 // Takes a stream and multiple arguments and serializes them as if first serialized into a vector and then into the stream
 // The resulting output into the stream has the total serialized length of all of the objects followed by all objects concatenated with each other.
 template<typename Stream, typename... X>
@@ -322,6 +359,7 @@ public:
     std::set<PSBTProprietary> m_proprietary;
     std::optional<int> sighash_type;
 
+    PSBTP2MRInputFields GetP2MRFields() const;
     void FillSignatureData(SignatureData& sigdata) const;
     void FromSignatureData(const SignatureData& sigdata);
     void Merge(const PSBTInput& input);
@@ -956,6 +994,7 @@ public:
     CAmount amount;
     CScript script;
 
+    PSBTP2MROutputFields GetP2MRFields() const;
     void FillSignatureData(SignatureData& sigdata) const;
     void FromSignatureData(const SignatureData& sigdata);
     void Merge(const PSBTOutput& output);
@@ -1659,7 +1698,7 @@ size_t CountPSBTUnsignedInputs(const PartiallySignedTransaction& psbt);
  *
  * This fills in the redeem_script, witness_script, and hd_keypaths where possible.
  */
-void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index);
+void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, bool p2mr_active = false);
 
 /**
  * Finalizes a PSBT if possible, combining partial signatures.

@@ -723,11 +723,14 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
         if (!schnorr && !IsP2MRKeyLeaf(script, OP_CHECKSLHDSA)) continue;
         const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
 
-        // Where the key comes from, for every leaf: who signs through the other kind of leaf
-        // needs it too.
+        // Where the key comes from, for the leaves of both kinds: who signs through the other
+        // kind of leaf needs it too. Not for a leaf of a tree that the provider does not know:
+        // nothing is signed for that one, so nothing is said about its keys either.
         const std::span key_bytes{std::span{script}.subspan(1, 32)};
         KeyOriginInfo info;
-        if (schnorr) {
+        if (!own.scripts.contains(leaf)) {
+            // Nothing to record.
+        } else if (schnorr) {
             const XOnlyPubKey pubkey{key_bytes};
             if (provider.GetKeyOriginByXOnly(pubkey, info)) {
                 sigdata.taproot_misc_pubkeys.try_emplace(pubkey, std::set<uint256>{}, info).first->second.first.insert(leaf_hash);
