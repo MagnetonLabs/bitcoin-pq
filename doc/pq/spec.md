@@ -1,7 +1,7 @@
 # Post-quantum rules implemented by this fork
 
 This document is the normative description of the consensus and policy rules this fork adds to
-Bitcoin Core v32.1. Where it and the code disagree, that is a bug: please report it (see
+Bitcoin Core v32.1, and of what its descriptors, PSBTs and wallet do with them. Where it and the code disagree, that is a bug: please report it (see
 [SECURITY.md](/SECURITY.md)).
 
 Everything else, including the block chain, all existing output types, the transaction format and
@@ -13,6 +13,7 @@ the supply schedule, is unchanged.
 |---|---|---|
 | 1 | Pay-to-Merkle-Root outputs (P2MR, [BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) v0.12.1) | Implemented |
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
+| 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
 
 ## Deployment
 
@@ -49,7 +50,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are two differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are four differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -60,6 +61,11 @@ There are two differences from Bitcoin Core v32.1 that do not depend on the depl
    `listreceivedbyaddress`, `listaddressgroupings`) put a P2MR address before every other
    address of an undefined witness program. v32.1 sorts all of those by witness version and
    program. Only the order of entries differs, and only in a wallet that holds both kinds.
+3. The wallet RPC `migratetop2mr` exists (Part 3). While the deployment is not active it answers
+   "P2MR addresses are not available: the pq deployment is not active" where v32.1 answers
+   "Method not found". It is not in the list that `help` prints; `help migratetop2mr` describes it.
+4. The option `-p2mrspend` exists (Part 3). It is a debug option: `-help` does not list it and
+   `-help-debug` does. v32.1 refuses to start with it.
 
 ## Part 1: P2MR
 
@@ -135,12 +141,12 @@ While the deployment is active:
 P2MR outputs are standard to create on every network, as outputs of undefined witness versions
 already are in Bitcoin Core v32.1.
 
-### Not provided yet
+### Inputs that already have their witness
 
-The wallet does not create addresses for P2MR outputs and does not sign for them, and no RPC signs
-for one. As for any address, a wallet can pay to a P2MR address it is given and can watch one that
-is imported with `addr()`. While the deployment is active for the next block, an input that spends
-a P2MR output and already has its witness is checked and left as it is by:
+Signing for P2MR outputs is Part 3. As for any address, every wallet can pay to a P2MR address it
+is given and can watch one that is imported with `addr()`. While the deployment is active for the
+next block, an input that spends a P2MR output and already has its witness is checked and left as
+it is by:
 
 * `signrawtransactionwithkey` and `signrawtransactionwithwallet`: a valid witness is kept and the
   input is complete, an invalid one is reported with its script error;
@@ -159,9 +165,9 @@ large, or of a leaf at depth zero is reported as complete although the mempool r
 
 While the deployment is off, all of them treat the input as an undefined witness program, exactly
 as v32.1 does; `combinerawtransaction` removes its witness. `bitcoin-tx` has no access to the state of the deployment and
-always behaves as v32.1 does: its `sign` command removes the witness of a P2MR input. A PSBT has
-no fields for an unfinished P2MR input. The graphical interface does not pass the state of the
-deployment and treats these inputs as v32.1 does.
+always behaves as v32.1 does: its `sign` command removes the witness of a P2MR input. The
+graphical interface does not pass the state of the deployment and treats these inputs as v32.1
+does.
 
 If the tip moves back over the activation height (a reorganisation of the block before the first
 block with the rules), P2MR spends that were accepted stay in the mempool. They are valid in the
@@ -170,10 +176,6 @@ rejected as non-standard until the rules apply again.
 
 The `pq` deployment cannot be changed outside regtest by `-vbparams`, and the chain parameters of
 the other four networks cannot be built with it changed by any other caller either.
-
-No program in this repository creates SLH-DSA keys or signatures for transactions. The functions
-exist (`src/crypto/slhdsa.h`, and `test/functional/test_framework/slhdsa.py` for tests), but no RPC
-or wallet calls them.
 
 ### Tests
 
@@ -328,3 +330,214 @@ and Schnorr entries.
 | Fuzz target `p2mr_spend`: spends of P2MR outputs that commit to the leaf in the witness; a spend valid with the rules is valid without `SLHDSA` and without `P2MR` | `src/test/fuzz/checkslhdsa.cpp` |
 | Fuzz target `script_sigcache`: a valid signature and versions of it changed in one byte; the cache never changes the result of a verification | `src/test/fuzz/script_sigcache.cpp` |
 | Fuzz target `script_flags`: reaches the rules only from inputs built with the Merkle root; none are in the tree | `src/test/fuzz/script_flags.cpp` |
+
+## Part 3: Keys, descriptors, PSBT and the wallet
+
+BIP 360 defines no key derivation, no descriptor and no PSBT fields. What this part describes is
+this fork's own, and it will change when a BIP defines them. Nothing in it is a consensus or a
+relay rule, and all of it is available only while the deployment is active.
+
+### SLH-DSA keys from a BIP 32 key
+
+An SLH-DSA key is made from the private key of a BIP 32 child key, so a wallet has no new secret
+to store or to back up:
+
+1. `I = HMAC-SHA512(key = "bitcoin-pq SLH-DSA-SHA2-128s", data = the 32 bytes of the private key)`
+2. `SK.seed = I[0:16]`, `SK.prf = I[16:32]`, `PK.seed = I[32:48]`
+3. The key pair is `slh_keygen_internal(SK.seed, SK.prf, PK.seed)` (FIPS 205, Algorithm 18). The
+   public key is `PK.seed` followed by `PK.root`.
+
+| Private key of the child | SLH-DSA public key |
+|---|---|
+| `01` 32 times | `c2c2241235f7a5539bbb85b9ef97ca72609212f0978cfa0538f8632a2b8ae261` |
+| `fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140` | `906b9928fc6abe73bf21961f80985bfedfcbf4f0612465040c7e4ee71c9e0a1c` |
+| `2b483c8355cdc225f3672038c93a23f0d4638ef7f1d9175e25f3d335443c132c` | `116db5f3755126ea2bb528e75d96195a72cb3a47c7b5e51aba02936255072033` |
+
+A signature is `slh_sign` with an empty context string, in the deterministic variant, of the
+signature message of Part 2.
+
+The child is a hardened child of a key that is called the node here. **No public key of the node
+or of a key above it is ever shown**, in a descriptor, a PSBT or an RPC answer: a quantum computer
+gets the private key from a public key, and from the private key of the node or of a key above it
+every SLH-DSA key below. The public keys of SLH-DSA keys cannot be derived from anything public.
+Software without the private key of the node knows only the public keys it was given.
+
+### Descriptors
+
+`mr(TREE)` describes a P2MR output. `TREE` is written as the script tree of `tr()`; there is no
+internal key. A leaf is one of:
+
+| Leaf | Script | Key |
+|---|---|---|
+| `pk(KEY)` | `<32-byte key> OP_CHECKSIG` | An x-only key as in a leaf of `tr()` |
+| `slh(HEX)` | `<32-byte key> OP_CHECKSLHDSA` | 64 hex characters: a fixed SLH-DSA public key |
+| `slh(XPRV/path/*h)` | the same | The keys made from the hardened children of the node `XPRV/path`. With a hardened step in place of `*h`: one key. |
+| `slh([origin]KEYID:CHAINCODE/*h)` | the same | The form of the line above without the private key: the HASH160 of the public key of the node and its chain code, in hex, after the key origin of the node. |
+
+* A tree has at least two leaves ("mr() needs at least two leaves"): BIP 360 lets a tree be one
+  leaf, and the mempool does not relay a spend of such an output.
+* `mr()` is a top level function only, `slh()` is a leaf of `mr()` only, and `musig()`, multipath
+  keys, and other scripts are not allowed in a leaf.
+* An extended public key in `slh()` is refused. A key in `pk()` that is the node of an `slh()`
+  key, above it or below it is refused, as far as key origins and key identifiers show it.
+* A descriptor without the private key of the node gives scripts only for the keys that are in the
+  descriptor cache of the caller. `deriveaddresses` has none and fails for such a descriptor.
+* A script is described as `mr(...)` when the signing provider knows its tree and all leaves are
+  of the two kinds, and as `addr(...)` otherwise.
+
+`getdescriptorinfo`, `deriveaddresses`, `scantxoutset`, `scanblocks`, `getdescriptoractivity`,
+`generatetodescriptor`, `generateblock`, `utxoupdatepsbt`, `descriptorprocesspsbt` and
+`importdescriptors` read `mr()` while the deployment is active. Otherwise `mr` is not a
+descriptor function, as in v32.1. A wallet reads the descriptors it
+already has whatever the state of the deployment is.
+
+### PSBT
+
+What a P2MR input or output needs is carried in proprietary fields (BIP 174 type `0xFC`) with the
+identifier `bitcoin-pq`. The key of a field is `0xFC`, the identifier with its length, the
+subtype, and the key data.
+
+| Map | Subtype | Key data | Value |
+|---|---|---|---|
+| Input | `0x00` leaf script | The control block | The script, then one byte of leaf version (as `PSBT_IN_TAP_LEAF_SCRIPT`) |
+| Input | `0x01` SLH-DSA signature | The public key (32 bytes), then the leaf hash (32 bytes) | The signature: 7,856 bytes, or 7,857 with a hash type |
+| Input | `0x02` SLH-DSA key origin | The public key | The number of leaf hashes, the leaf hashes, the fingerprint and the path (as `PSBT_IN_TAP_BIP32_DERIVATION`) |
+| Input | `0x03` Merkle root | None | 32 bytes |
+| Output | `0x00` script tree | None | For each leaf, depth first: one byte of depth, one byte of leaf version, the script with its length (as `PSBT_OUT_TAP_TREE`) |
+| Output | `0x01` SLH-DSA key origin | The public key | As input `0x02` |
+
+The signature and the key origin of a Schnorr leaf are in the fields that Taproot leaves use
+(`PSBT_IN_TAP_SCRIPT_SIG`, `PSBT_IN_TAP_BIP32_DERIVATION`, `PSBT_OUT_TAP_BIP32_DERIVATION`).
+
+* The fields stay proprietary fields: a PSBT is read, ordered and written as v32.1 does, and
+  `decodepsbt` shows them under `proprietary`. While the deployment is not active nothing reads
+  them.
+* A field that is not well-formed is kept as it is and not used. Well-formed is: key data and
+  value of the sizes above; a control block of `1 + 32 * m` bytes with `m` at most 128; a tree
+  that a P2MR output can have; a key origin written in the one way that the writer writes it.
+* A leaf script from a PSBT is used only if its control block shows that it is in the tree of the
+  output that the input spends. A signer makes signatures only for leaves of a tree that it has
+  itself, from a descriptor: for a tree that only the PSBT names it signs nothing, and it adds no
+  key origin.
+* A signer signs through one kind of leaf (the Schnorr leaf, unless the wallet is set otherwise).
+  It never signs through the other kind in its place. An input is complete as soon as there is
+  a signature for a leaf of either kind; with both, the finalizer takes the smaller witness.
+* The default hash type of a P2MR input is `SIGHASH_DEFAULT`.
+* No field has a public key above an SLH-DSA key: a key origin is a fingerprint and a path.
+
+### Wallet addresses
+
+A wallet has no P2MR addresses until it is asked: `createwalletdescriptor "p2mr"` adds two
+descriptors, for receiving and for change. The wallet must have private keys and be unlocked.
+After that `getnewaddress "" "p2mr"` and `getrawchangeaddress "p2mr"` give addresses. While the
+deployment is not active, `p2mr` is not an address type ("Unknown address type 'p2mr'", as in
+v32.1), and the options and help texts that list address types never list it.
+
+An address is a tree of two leaves at depth 1:
+
+| Leaf | Key, with `c` 0 for receiving and 1 for change, and `coin` 0 on main and 1 elsewhere |
+|---|---|
+| `<key> OP_CHECKSIG` | The BIP 32 key `m/360h/coinh/0h/c/i` |
+| `<key> OP_CHECKSLHDSA` | The SLH-DSA key made from the hardened child `i` of the node `m/360h/coinh/1h/ch` |
+
+```
+mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KEYID:CHAINCODE/*h)})
+```
+
+* The descriptor has the extended public key of `m/360h/coinh/0h`, which is not above the node.
+  The wallet stores the private keys of that key and of the node for these descriptors, not the
+  master private key.
+* **Limit:** the SLH-DSA keys are made from the same master key as the keys of the other
+  descriptors of the wallet. The wallet file holds the master extended public key without
+  encryption, and `gethdkeys` prints it. Who has either and a quantum computer gets every key of
+  the wallet, the SLH-DSA keys included. The output scripts, the transactions, `listdescriptors`
+  and PSBTs do not give it.
+* Each SLH-DSA public key is stored when it is made, since nothing public gives it. Making one
+  takes 9 ms: `createwalletdescriptor "p2mr"` takes 18 s with the default key pool of 1,000
+  (2,000 keys). A locked wallet gives out the addresses whose keys it has made, and then reports that
+  the key pool ran out. A copy of the wallet without private keys (`exportwatchonlywallet`) knows
+  the same addresses and cannot make more. The descriptors without private keys cannot be
+  imported into another wallet.
+* `listdescriptors true` gives the descriptors with the private keys; imported into another
+  wallet they give the same addresses. A backup from before the wallet had P2MR addresses finds
+  them again with `createwalletdescriptor "p2mr"` and a rescan, as long as the wallet was not
+  encrypted in between: `encryptwallet` gives a wallet a new master key, and with it new P2MR
+  descriptors, as it does for the other address types.
+* While the deployment is not active, a wallet that has P2MR descriptors loads, counts its P2MR
+  coins in its balance and does not spend them: they are listed as not solvable.
+
+### Wallet spending
+
+A wallet spends its P2MR coins through one kind of leaf, for all of them: the Schnorr leaf, or
+the SLH-DSA leaf when it is started with `-p2mrspend=slhdsa` (the default is `schnorr`). The
+option decides the signature and the size that the fee is set for:
+
+| Leaf | Witness | Weight of an input | Size that the fee is set for |
+|---|---|---|---|
+| Schnorr | A signature of 64 bytes, the script of 34 bytes, the control block of 33 bytes | 299 | 75 vB |
+| SLH-DSA | A signature of 7,856 bytes, the same two | 8,093 | 2,024 vB |
+
+* A transaction of standard size has room for 49 inputs with an SLH-DSA signature. With 50 the
+  wallet answers "Transaction too large".
+* The change of a wallet that has P2MR descriptors goes to a P2MR address while the deployment
+  is active, unless `-changetype` or `change_type` say otherwise. `change_type` takes `p2mr`.
+* **Limit:** a transaction that is funded under one value of `-p2mrspend` and signed under the
+  other pays the fee of the wrong leaf: for each such input up to 27 times too little for an
+  SLH-DSA witness, or that much too much for a Schnorr witness. This can happen with
+  `fundrawtransaction` or `walletcreatefundedpsbt` when the transaction is signed after a
+  restart with the other value, or by another node.
+* For a P2MR input that is not the wallet's, the wallet does not know the size: give it with
+  `input_weights`.
+* `signrawtransactionwithkey` cannot sign a P2MR input: it has no way to be told the script tree.
+
+### Moving coins to P2MR addresses
+
+`migratetop2mr ( {"dry_run": true, "fee_rate": n, "max_inputs": 200} )` moves the coins of a
+wallet to P2MR addresses of the same wallet.
+
+1. It refuses while the deployment is not active, for a wallet without P2MR descriptors, for a
+   wallet without private keys and for a locked wallet.
+2. Without `"dry_run": false` it sends nothing, uses no address and answers what it would send.
+3. It moves the coins that are confirmed, not locked with `lockunspent`, not at a P2MR address
+   already, not a block reward of fewer than 101 confirmations, and worth a transaction of their
+   own at the fee rate (the fee of a transaction with that one input, plus the least amount that
+   an output may hold). The oldest coins go first.
+4. Each transaction spends at most `max_inputs` coins and pays everything, less the fee, to one
+   new change address of the P2MR type. There is no other output.
+5. **Before a transaction is made, the wallet signs a spend of a made-up output of that address
+   through the Schnorr leaf and one through the SLH-DSA leaf, and checks both witnesses against
+   the rules.** If either fails, nothing goes to that address.
+6. It stops at the first transaction that cannot be made. If one was sent before, the answer
+   lists what was sent and has the reason in `error`; otherwise the reason is the error of the
+   call.
+
+The answer is `{"transactions": [{"txid", "inputs", "amount", "fee", "address"}], "remaining",
+"complete", "dry_run"}`: `remaining` counts the coins of the wallet that are not at a P2MR
+address after these transactions, whatever the reason, and `complete` says that there is none.
+
+One output a transaction links the coins that are moved together to each other, for everyone
+who reads the chain. A coin that the wallet cannot sign for alone stops the call at its
+transaction; lock it to leave it out.
+
+### Not provided
+
+* The graphical interface, external signers and hardware wallets: they do not pass the state of
+  the deployment and treat P2MR inputs as v32.1 does.
+* Miniscript, multisignature scripts or a leaf that needs both kinds of signature inside `mr()`.
+* A choice of the leaf for one transaction or one coin.
+* `analyzepsbt` gives no size and no fee estimate for a P2MR input that is not signed yet.
+* `bitcoin-tx` does not sign for P2MR outputs.
+
+### Tests
+
+| What | Where |
+|---|---|
+| Key derivation: the three vectors above, computed by the Python implementation; signing and verifying | `src/test/pqkey_tests.cpp` |
+| Descriptors: parsing and printing, the scripts of the BIP 360 vectors, every refusal, the descriptor cache, sizes by kind of leaf, no public key above an SLH-DSA key in any form | `src/test/p2mr_descriptor_tests.cpp` |
+| Signing through each kind of leaf; no signing through the other kind, for a tree that is not known, or with the rules off | `src/test/p2mr_sign_tests.cpp` |
+| PSBT fields: each field read and written, fields that are not well-formed, combining, finalizing | `src/test/p2mr_psbt_tests.cpp` |
+| Descriptors and PSBT through the RPCs, with the deployment on and off | `test/functional/feature_p2mr.py` |
+| The wallet: addresses, the keys of BIP 32, locked and encrypted wallets, copies, restarts, spending through each leaf, fees, change, 49 and 50 inputs, deployment off | `test/functional/wallet_p2mr.py` |
+| The check that a P2MR address can be spent from through both leaves | `src/wallet/test/scriptpubkeyman_tests.cpp` |
+| `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before, an address that cannot be spent from | `test/functional/wallet_p2mr_migrate.py` |
+| Fuzz targets `descriptor_parse`, `psbt` and `script_sign` cover `mr()`, the fields and the signer | `src/test/fuzz/` |
