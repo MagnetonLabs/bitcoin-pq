@@ -641,6 +641,49 @@ BOOST_AUTO_TEST_CASE(pk_key_above_slh_keys_refused)
     ParseOne("mr({" + slh_private + "," + slh_private + "})", keys);
 }
 
+BOOST_AUTO_TEST_CASE(pk_key_related_to_slh_keys_through_another_extended_key_refused)
+{
+    // The same relations, where the two leaves name the keys by different extended keys and no
+    // key origin tells. What tells is the key that an extended key gives on its path, and the
+    // fingerprint of the key above it that every extended key carries.
+    const std::string error{"mr(): the key in pk() must not be above, at or below the node of the slh() keys"};
+    const CExtKey a{DecodeExtKey(XPRV)};
+    CExtKey b, c, d, e, f;
+    BOOST_REQUIRE(a.Derive(b, 0) && b.Derive(c, 5) && b.Derive(d, 1) && a.Derive(e, 0x80000000U) && e.Derive(e, 2) && a.Derive(f, 9));
+    const auto pub{[](const CExtKey& key) { return EncodeExtPubKey(key.Neuter()); }};
+    const auto prv{[](const CExtKey& key) { return EncodeExtKey(key); }};
+    const CKeyID b_id{b.key.GetPubKey().GetID()};
+    const std::string b_fingerprint{HexStr(b_id.fingerprint())};
+    const std::string b_public{"slh([" + b_fingerprint + "]" + HexStr(b_id) + ":" + HexStr(b.chaincode) + "/*h)"};
+
+    // The key of pk() is the node: the last key on the path of the extended key in pk().
+    CheckUnparsable("mr({pk(" + pub(a) + "/0/1),slh(" + prv(d) + "/*h)})", error);
+    CheckUnparsable("mr({pk(" + pub(a) + "/0)," + b_public + "})", error);
+    CheckUnparsable("mr({slh(" + prv(e) + "/*h),pk(" + prv(a) + "/0h/2)})", error);
+    // A key on that path is the node, and the keys of pk() are below it.
+    CheckUnparsable("mr({pk(" + pub(a) + "/0/3/*)," + b_public + "})", error);
+    // The extended key in pk() is the key above the one given in slh().
+    CheckUnparsable("mr({pk(" + pub(a) + "/1/*),slh(" + prv(b) + "/*h)})", error);
+    CheckUnparsable("mr({pk(" + pub(a) + "/1/*),slh(" + prv(b) + "/4h/*h)})", error);
+    // The extended key in pk() is a key right below the node.
+    CheckUnparsable("mr({pk(" + pub(c) + "/*),slh(" + prv(b) + "/*h)})", error);
+    CheckUnparsable("mr({pk(" + pub(c) + ")," + b_public + "})", error);
+    CheckUnparsable("mr({pk(" + pub(c) + "/*),slh(" + prv(a) + "/0/*h)})", error);
+    // A key origin in pk() that starts at the node, where slh() gives the place of the node
+    // from the master key.
+    const std::string seed_fingerprint{HexStr(DecodeExtPubKey(SEED_XPUB).pubkey.GetID().fingerprint())};
+    CheckUnparsable("mr({pk([" + seed_fingerprint + "/5]" + K + ")," + SLH_PUBLIC + "})", error);
+    CheckUnparsable("mr({pk([" + seed_fingerprint + "]" + K + ")," + SLH_PUBLIC + "})", error);
+    CheckUnparsable("mr({pk([" + b_fingerprint + "/5]" + K + "),slh(" + prv(a) + "/0/*h)})", error);
+
+    // Not refused: a key beside the node. Here it is below the key given in slh(), on another
+    // path than the node, as the keys of the wallet are below its master key.
+    FlatSigningProvider keys;
+    ParseOne("mr({pk(" + pub(f) + "/*),slh(" + prv(a) + "/0/*h)})", keys);
+    ParseOne("mr({pk([" + HexStr(a.key.GetPubKey().GetID().fingerprint()) + "/9]" + K + "),slh(" + prv(a) + "/0/*h)})", keys);
+    ParseOne("mr({pk(" + pub(a) + "/9/*),slh(" + prv(c) + "/*h)})", keys);
+}
+
 BOOST_AUTO_TEST_CASE(signing_providers)
 {
     FlatSigningProvider keys, expanded;

@@ -3116,9 +3116,13 @@ struct MRKeyPlace {
     //! The key origin given with the key and, for an extended key, the key itself as the start of
     //! a path. For slh() made from an extended private key, both end at the node of the keys.
     std::vector<KeyOriginInfo> origins;
-    //! The identifiers of the key. For slh() made from an extended private key, those of every
-    //! key from that one to the node.
+    //! The identifiers of the key. For slh(), the last one is that of the node; made from an
+    //! extended private key, they are those of every key from that one to the node. For pk() with
+    //! an extended key, those of that key and of every key that follows from it on its path.
     std::vector<CKeyID> ids;
+    //! For a key written as an extended key: the fingerprint of the key above it, which an
+    //! extended key carries.
+    std::vector<KeyFingerprint> parents;
 };
 
 //! Whether two key origins name keys of which one is the other or is above it.
@@ -3135,7 +3139,11 @@ bool OnOnePath(const MRKeyPlace& pk, const MRKeyPlace& slh)
 {
     for (const CKeyID& id : pk.ids) {
         if (std::ranges::find(slh.ids, id) != slh.ids.end()) return true;
+        // The extended key given in slh() is right below this key.
+        if (std::ranges::find(slh.parents, id.fingerprint()) != slh.parents.end()) return true;
     }
+    // The extended key in pk() is right below the node.
+    if (!slh.ids.empty() && std::ranges::find(pk.parents, slh.ids.back().fingerprint()) != pk.parents.end()) return true;
     for (const KeyOriginInfo& a : pk.origins) {
         for (const KeyOriginInfo& b : slh.origins) {
             if (OnOnePath(a, b)) return true;
@@ -3259,13 +3267,19 @@ std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<c
     } else {
         const CKeyID given_id{extkey.key.GetPubKey().GetID()};
         place.ids.push_back(given_id);
+        if (extkey.nDepth > 0) place.parents.push_back(extkey.fingerprint);
         CExtKey node{extkey};
-        for (const uint32_t step : path) {
-            if (!node.Derive(node, step)) {
+        for (size_t i{0}; i < path.size(); ++i) {
+            if (!node.Derive(node, path[i])) {
                 error = "the key cannot be derived";
                 return nullptr;
             }
             place.ids.push_back(node.key.GetPubKey().GetID());
+            // The rest of the path, as a key origin that starts at this key.
+            KeyOriginInfo from_here;
+            from_here.fingerprint = place.ids.back().fingerprint();
+            from_here.path.assign(path.begin() + i + 1, path.end());
+            place.origins.push_back(std::move(from_here));
         }
         KeyOriginInfo from_given;
         from_given.fingerprint = given_id.fingerprint();
@@ -3281,7 +3295,41 @@ std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<c
         out.keys.emplace(node_id, node.key);
     }
     place.origins.push_back(*origin);
+    if (by_id) {
+        // The node as the start of a path, as pk() may give a key origin that starts there.
+        KeyOriginInfo from_node;
+        from_node.fingerprint = node_id.fingerprint();
+        place.origins.push_back(std::move(from_node));
+    }
     return std::make_unique<SLHDerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
+}
+
+/** For an extended key in pk(), without its key origin: add the fingerprint of the key above it
+ *  and the identifier of every key that follows from it on the fixed steps of its path. A step
+ *  that is not hardened follows from the public key, any step from the private key. */
+void AddMRPathKeys(std::span<const char> key, MRKeyPlace& place)
+{
+    auto split{Split(key, '/')};
+    const std::string str{split[0].begin(), split[0].end()};
+    CExtKey extkey{DecodeExtKey(str)};
+    const bool has_private{extkey.key.IsValid()};
+    CExtPubKey extpub{has_private ? extkey.Neuter() : DecodeExtPubKey(str)};
+    if (!extpub.pubkey.IsValid()) return;
+    if (extpub.nDepth > 0) place.parents.push_back(extpub.fingerprint);
+    bool apostrophe{false};
+    ParseDeriveType(split, apostrophe);
+    std::vector<KeyPath> paths;
+    std::string ignored;
+    if (!ParseKeyPath(split, paths, apostrophe, ignored, /*allow_multipath=*/false) || paths.size() != 1) return;
+    for (const uint32_t step : paths[0]) {
+        if (has_private) {
+            if (!extkey.Derive(extkey, step)) return;
+            extpub = extkey.Neuter();
+        } else if ((step >> 31) || !extpub.Derive(extpub, step)) {
+            return;
+        }
+        place.ids.push_back(extpub.pubkey.GetID());
+    }
 }
 
 /** Parse a leaf of mr(): pk(KEY) with an x-only key as in tr(), or slh(KEY). */
@@ -3310,6 +3358,7 @@ std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<c
         if (ParseMRKeyOrigin(key, origin, ignored) && origin) place.origins.push_back(std::move(*origin));
         if (const auto extpub{providers[0]->GetRootExtPubKey()}) {
             place.ids.push_back(extpub->pubkey.GetID());
+            AddMRPathKeys(key, place);
         } else if (const auto pubkey{providers[0]->GetRootPubKey()}) {
             // The script has the key without its sign, so it may be either of two keys.
             place.ids = XOnlyPubKey{*pubkey}.GetKeyIDs();

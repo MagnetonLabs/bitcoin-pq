@@ -379,7 +379,21 @@ internal key. A leaf is one of:
 * `mr()` is a top level function only, `slh()` is a leaf of `mr()` only, and `musig()`, multipath
   keys, and other scripts are not allowed in a leaf.
 * An extended public key in `slh()` is refused. A key in `pk()` that is the node of an `slh()`
-  key, above it or below it is refused, as far as key origins and key identifiers show it.
+  key, above it or below it is refused, as far as the descriptor shows it. Three things show it:
+  1. Key origins with one fingerprint, of which one path is the start of the other. A key that is
+     written out counts as the start of a path as well: the extended key or the key in `pk()`,
+     the extended key in `slh()` and each key from it to the node, and the node of the form
+     without private key.
+  2. The same key on both sides. On the side of `pk()` that is the extended key and each key on
+     the fixed steps of its path (from an extended public key the steps that are not hardened);
+     on the side of `slh()` the keys of the line above.
+  3. The fingerprint of the key above it, which every extended key carries: the extended key in
+     `pk()` is right below the node, or the extended key in `slh()` is right below a key of
+     `pk()`.
+
+  **Limit:** two keys that are more than one step apart and are written as different extended
+  keys, without key origins of one master key, are not seen as related. Write both keys with
+  their key origin.
 * A descriptor without the private key of the node gives scripts only for the keys that are in the
   descriptor cache of the caller. `deriveaddresses` has none and fails for such a descriptor.
 * A script is described as `mr(...)` when the signing provider knows its tree and all leaves are
