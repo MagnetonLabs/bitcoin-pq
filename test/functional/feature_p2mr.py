@@ -30,6 +30,12 @@ from test_framework.messages import (
     CTxIn,
     CTxInWitness,
     CTxOut,
+    ser_string_vector,
+)
+from test_framework.psbt import (
+    PSBT,
+    PSBT_IN_FINAL_SCRIPTWITNESS,
+    PSBT_IN_WITNESS_UTXO,
 )
 from test_framework.script import (
     ANNEX_TAG,
@@ -74,6 +80,8 @@ ERR_UNDEFINED_WITNESS_VERSION = "Witness version reserved for soft-fork upgrades
 class P2MRTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 3
+        # The wallet is only used by one part of the test, which is skipped without it.
+        self.uses_wallet = None
         self.extra_args = [
             ["-acceptnonstdtxn=0"],
             ["-acceptnonstdtxn=0", PQ_OFF],
@@ -413,6 +421,99 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(res["errors"][0]["witness"], [])
         assert_equal(node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
 
+    def finished_psbt(self, node, tx, utxo):
+        """A PSBT for tx. Its only input has the spent output and the witness of tx as its final witness."""
+        psbt = PSBT.from_base64(node.converttopsbt(tx.serialize_without_witness().hex()))
+        psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
+        psbt.i[0].map[PSBT_IN_FINAL_SCRIPTWITNESS] = ser_string_vector(tx.wit.vtxinwit[0].scriptWitness.stack)
+        return psbt.to_base64()
+
+    def test_psbt_and_wallet(self, tree, keys):
+        self.log.info("PSBT RPCs accept a finished P2MR input while the rules are active")
+        leaf = tree.leaves["a"]
+        witness = lambda tx, utxo: [self.sign(tx, utxo, leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)]
+        txs = []
+        for node, wallet in zip(self.nodes[:2], self.wallets[:2]):
+            utxo = self.fund(wallet, node, tree.scriptPubKey)
+            self.generate(wallet, 1, sync_fun=self.no_op)
+            tx = self.spend(wallet, utxo)
+            self.set_witness(tx, witness(tx, utxo))
+            txs.append((tx, utxo))
+
+        node = self.nodes[0]
+        tx, utxo = txs[0]
+        psbt = self.finished_psbt(node, tx, utxo)
+        assert_equal(node.finalizepsbt(psbt), {"hex": tx.serialize().hex(), "complete": True})
+        analysis = node.analyzepsbt(psbt)
+        assert_equal(analysis["inputs"][0]["is_final"], True)
+        assert_equal(analysis["next"], "extractor")
+        res = node.descriptorprocesspsbt(psbt, [])
+        assert_equal((res["complete"], res["hex"]), (True, tx.serialize().hex()))
+        assert_equal(node.testmempoolaccept([res["hex"]])[0]["allowed"], True)
+
+        self.log.info("- a finished input with an invalid witness is not complete")
+        bad = self.spend(wallet=self.wallets[0], utxo=utxo)
+        sig = tx.wit.vtxinwit[0].scriptWitness.stack[0]
+        self.set_witness(bad, [sig[:-1] + bytes([sig[-1] ^ 1]), leaf.script, p2mr_control_block(leaf)])
+        bad_psbt = self.finished_psbt(node, bad, utxo)
+        assert_equal(node.finalizepsbt(bad_psbt)["complete"], False)
+        assert_equal(node.analyzepsbt(bad_psbt)["inputs"][0]["is_final"], False)
+        assert_equal(node.descriptorprocesspsbt(bad_psbt, [])["complete"], False)
+
+        self.log.info("- with the deployment off, the input is treated as any undefined witness program")
+        off_node = self.nodes[1]
+        off_tx, off_utxo = txs[1]
+        off_psbt = self.finished_psbt(off_node, off_tx, off_utxo)
+        assert_equal(off_node.finalizepsbt(off_psbt)["complete"], False)
+        assert_equal(off_node.analyzepsbt(off_psbt)["inputs"][0]["is_final"], False)
+        assert_equal(off_node.descriptorprocesspsbt(off_psbt, [])["complete"], False)
+
+        if not self.is_wallet_compiled():
+            return
+
+        self.log.info("The wallet keeps a finished P2MR input while the rules are active")
+        node.createwallet("w")
+        w = node.get_wallet_rpc("w")
+        res = w.signrawtransactionwithwallet(tx.serialize().hex())
+        assert_equal(res, {"hex": tx.serialize().hex(), "complete": True})
+        res = w.walletprocesspsbt(psbt)
+        assert_equal((res["complete"], res["hex"]), (True, tx.serialize().hex()))
+        assert_equal(w.walletprocesspsbt(bad_psbt)["complete"], False)
+        res = w.signrawtransactionwithwallet(bad.serialize().hex())
+        assert_equal(res["complete"], False)
+        assert_equal(res["errors"][0]["error"], ERR_SIG)
+        assert_equal(res["hex"], bad.serialize().hex())
+
+        self.log.info("- next to an input that the wallet signs")
+        mini = self.wallets[0]
+        funding = mini.send_to(from_node=node, scriptPubKey=address_to_scriptpubkey(w.getnewaddress(address_type="bech32m")), amount=AMOUNT)
+        self.generate(mini, 1, sync_fun=self.no_op)
+        own = (COutPoint(int(funding["txid"], 16), funding["sent_vout"]), funding["tx"].vout[funding["sent_vout"]])
+        mixed = CTransaction()
+        mixed.version = 2
+        mixed.vin = [CTxIn(utxo[0]), CTxIn(own[0])]
+        mixed.vout = [CTxOut(2 * AMOUNT - FEE, mini.get_output_script())]
+        sighash = TaprootSignatureHash(mixed, [utxo[1], own[1]], SIGHASH_DEFAULT, 0, scriptpath=True, leaf_script=leaf.script, leaf_ver=leaf.version, codeseparator_pos=0xffffffff)
+        mixed.wit.vtxinwit = [CTxInWitness(), CTxInWitness()]
+        mixed.wit.vtxinwit[0].scriptWitness.stack = [sign_schnorr(keys["a"], sighash), leaf.script, p2mr_control_block(leaf)]
+        res = w.signrawtransactionwithwallet(mixed.serialize().hex())
+        assert_equal(res["complete"], True)
+        assert "errors" not in res
+        signed = node.decoderawtransaction(res["hex"])
+        assert_equal(signed["vin"][0]["txinwitness"], [e.hex() for e in mixed.wit.vtxinwit[0].scriptWitness.stack])
+        assert_equal(len(signed["vin"][1]["txinwitness"]), 1)
+        assert_equal(node.testmempoolaccept([res["hex"]])[0]["allowed"], True)
+
+        self.log.info("- with the deployment off, the wallet treats the input as any undefined witness program")
+        off_node.createwallet("w")
+        off_w = off_node.get_wallet_rpc("w")
+        res = off_w.signrawtransactionwithwallet(off_tx.serialize().hex())
+        assert_equal(res["complete"], False)
+        assert_equal(res["errors"][0]["error"], ERR_UNDEFINED_WITNESS_VERSION)
+        assert_equal(res["errors"][0]["witness"], [])
+        assert_equal(off_node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
+        assert_equal(off_w.walletprocesspsbt(off_psbt)["complete"], False)
+
     def test_activation(self, node, wallet, tree, keys):
         self.log.info("The rules apply from the activation height on, in blocks and in the mempool")
 
@@ -484,6 +585,7 @@ class P2MRTest(BitcoinTestFramework):
         self.test_mixed_inputs(self.nodes[0], wallets[0], tree, keys)
         self.test_pq_off(self.nodes[1], wallets[1], tree, keys)
         self.test_signrawtransaction(tree, keys)
+        self.test_psbt_and_wallet(tree, keys)
         self.test_activation(self.nodes[2], wallets[2], tree, keys)
 
 

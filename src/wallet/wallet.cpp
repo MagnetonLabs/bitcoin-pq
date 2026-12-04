@@ -2212,11 +2212,12 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
 
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
+    const SignOptions options{.sighash_type = sighash, .p2mr_active = IsP2MRActive()};
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
         // so we can exit early and return true if that happens
-        if (spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
+        if (spk_man->SignTransaction(tx, coins, options, input_errors)) {
             return true;
         }
     }
@@ -2225,11 +2226,13 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return false;
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& options, bool& complete, size_t* n_signed) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& fill_options, bool& complete, size_t* n_signed) const
 {
     if (n_signed) {
         *n_signed = 0;
     }
+    common::PSBTFillOptions options{fill_options};
+    options.p2mr_active = IsP2MRActive();
     LOCK(cs_wallet);
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
@@ -2274,7 +2277,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active);
     }
 
     return {};

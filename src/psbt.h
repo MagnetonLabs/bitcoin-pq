@@ -1635,8 +1635,12 @@ std::optional<PrecomputedTransactionData> PrecomputePSBTData(const PartiallySign
 /** Checks whether a PSBTInput is already signed by checking for non-null finalized fields. */
 bool PSBTInputSigned(const PSBTInput& input);
 
-/** Checks whether a PSBTInput is already signed by doing script verification using final fields. */
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata);
+/** Checks whether a PSBTInput is already signed by doing script verification using final fields.
+ *
+ * p2mr_active says whether the P2MR rules apply to the next block. Without it, an input that spends
+ * a P2MR output is an undefined witness program and never verifies.
+ */
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false);
 
 /** Signs a PSBTInput, verifying that all provided data matches what is being signed.
  *
@@ -1661,18 +1665,20 @@ void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransactio
  * Finalizes a PSBT if possible, combining partial signatures.
  *
  * @param[in,out] psbtx PartiallySignedTransaction to finalize
+ * @param[in] p2mr_active Whether the P2MR rules apply to the next block (see PSBTInputSignedAndVerified)
  * return True if the PSBT is now complete, false otherwise
  */
-bool FinalizePSBT(PartiallySignedTransaction& psbtx);
+bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active = false);
 
 /**
  * Finalizes a PSBT if possible, and extracts it to a CMutableTransaction if it could be finalized.
  *
  * @param[in]  psbtx PartiallySignedTransaction
  * @param[out] result CMutableTransaction representing the complete transaction, if successful
+ * @param[in]  p2mr_active Whether the P2MR rules apply to the next block (see PSBTInputSignedAndVerified)
  * @return True if we successfully extracted the transaction, false otherwise
  */
-bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result);
+bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active = false);
 
 /**
  * Combines PSBTs with the same underlying transaction, resulting in a single PSBT with all partial signatures from each input.

@@ -285,6 +285,9 @@ public:
     //! Check if in IBD.
     virtual bool isInitialBlockDownload() = 0;
 
+    //! Check if the P2MR rules (the "pq" deployment) apply to the next block.
+    virtual bool isP2MRActive() = 0;
+
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;
 

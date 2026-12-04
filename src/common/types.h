@@ -48,6 +48,12 @@ struct PSBTFillOptions {
      * Whether to fill in bip32 derivation information if available.
      */
     bool bip32_derivs{true};
+
+    /**
+     * Whether the P2MR rules apply to the next block. If so, an input that spends a P2MR output
+     * and has a final witness is checked against those rules.
+     */
+    bool p2mr_active{false};
 };
 
 } // namespace common

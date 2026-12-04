@@ -121,10 +121,18 @@ already are in Bitcoin Core v32.1.
 
 ### Not provided yet
 
-The wallet does not create, track or sign for P2MR outputs. `signrawtransactionwithkey` cannot
-sign for one either; while the deployment is active it checks an input that spends a P2MR output
-against these rules and leaves its witness as it is. `signrawtransactionwithwallet` and PSBTs do
-not do that yet: they treat the input as an undefined witness program and remove its witness.
+The wallet does not create, track or sign for P2MR outputs, and no RPC signs for one. While the
+deployment is active, an input that spends a P2MR output and already has its witness is checked
+against these rules and left as it is by:
+
+* `signrawtransactionwithkey` and `signrawtransactionwithwallet`: a valid witness is kept and the
+  input is complete, an invalid one is reported with its script error;
+* `finalizepsbt`, `analyzepsbt`, `descriptorprocesspsbt` and `walletprocesspsbt`: an input whose
+  final witness is valid is complete.
+
+While the deployment is off, all of them treat the input as an undefined witness program, as
+v32.1 does. A PSBT has no fields for an unfinished P2MR input. The graphical interface does not
+pass the state of the deployment and treats these inputs as v32.1 does.
 
 No program in this repository creates SLH-DSA keys or signatures for transactions. The functions
 exist (`src/crypto/slhdsa.h`, and `test/functional/test_framework/slhdsa.py` for tests), but no RPC

@@ -151,6 +151,13 @@ static std::vector<RPCArg> CreateTxDoc()
     };
 }
 
+//! Whether the P2MR rules apply to the next block.
+static bool P2MRActive(const std::any& context)
+{
+    const ChainstateManager& chainman{EnsureChainman(EnsureAnyNodeContext(context))};
+    return WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ));
+}
+
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
 PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, std::optional<int> sighash_type, bool finalize)
@@ -212,6 +219,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         throw JSONRPCPSBTError(common::PSBTError::INVALID_TX);
     }
     const PrecomputedTransactionData& txdata = *txdata_res;
+    const bool p2mr_active{P2MRActive(context)};
 
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
         if (PSBTInputSigned(psbtx.inputs.at(i))) {
@@ -223,7 +231,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
         // Only error for mismatching sighash types as it is critical that the sighash to sign with matches the PSBT's
-        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize}, /*out_sigdata=*/nullptr);
+        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize, .p2mr_active = p2mr_active}, /*out_sigdata=*/nullptr);
         if (!sign_result.has_value() && sign_result.error() == common::PSBTError::SIGHASH_MISMATCH) {
             throw JSONRPCPSBTError(common::PSBTError::SIGHASH_MISMATCH);
         }
@@ -816,11 +824,8 @@ static RPCMethod signrawtransactionwithkey()
     // Parse the prevtxs array
     ParsePrevouts(request.params[2], &keystore, coins);
 
-    const ChainstateManager& chainman{EnsureChainman(node)};
-    const bool p2mr_active{WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ))};
-
     UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result, p2mr_active);
+    SignTransaction(mtx, &keystore, coins, request.params[3], result, P2MRActive(request.context));
     return result;
 },
     };
@@ -1709,7 +1714,7 @@ static RPCMethod finalizepsbt()
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, P2MRActive(request.context));
 
     UniValue result(UniValue::VOBJ);
     DataStream ssTx{};
@@ -2029,7 +2034,7 @@ static RPCMethod analyzepsbt()
     }
     const PartiallySignedTransaction& psbtx = *psbt_res;
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx);
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, P2MRActive(request.context));
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);
@@ -2148,10 +2153,11 @@ RPCMethod descriptorprocesspsbt()
 
     // Check whether or not all of the inputs are now correctly signed
     bool complete = true;
+    const bool p2mr_active{P2MRActive(request.context)};
     const std::optional<PrecomputedTransactionData> txdata_opt{PrecomputePSBTData(psbtx)};
     const PrecomputedTransactionData txdata{*CHECK_NONFATAL(txdata_opt)};
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
-        complete = complete && PSBTInputSignedAndVerified(psbtx, i, &txdata);
+        complete = complete && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active);
     }
 
     DataStream ssTx{};
@@ -2164,7 +2170,7 @@ RPCMethod descriptorprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx, p2mr_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));
