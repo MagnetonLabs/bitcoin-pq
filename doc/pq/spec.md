@@ -61,9 +61,11 @@ There are four differences from Bitcoin Core v32.1 that do not depend on the dep
    `listreceivedbyaddress`, `listaddressgroupings`) put a P2MR address before every other
    address of an undefined witness program. v32.1 sorts all of those by witness version and
    program. Only the order of entries differs, and only in a wallet that holds both kinds.
-3. The wallet RPC `migratetop2mr` exists (Part 3). While the deployment is not active it answers
-   "P2MR addresses are not available: the pq deployment is not active" where v32.1 answers
-   "Method not found". It is not in the list that `help` prints; `help migratetop2mr` describes it.
+3. The wallet RPC `migratetop2mr` exists (Part 3). While the deployment is not active a wallet
+   answers "P2MR addresses are not available: the pq deployment is not active", whatever the
+   options of the call are, where v32.1 answers "Method not found". It is not in the list that
+   `help` prints. `help migratetop2mr` describes it, and the calls that list hidden commands
+   have it: `getopenrpcinfo true` and `help dump_all_command_conversions`.
 4. The option `-p2mrspend` exists (Part 3). It is a debug option: `-help` does not list it and
    `-help-debug` does. v32.1 refuses to start with it.
 
@@ -485,7 +487,10 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
   wallet they give the same addresses. A backup from before the wallet had P2MR addresses finds
   them again with `createwalletdescriptor "p2mr"` and a rescan, as long as the wallet was not
   encrypted in between: `encryptwallet` gives a wallet a new master key, and with it new P2MR
-  descriptors, as it does for the other address types.
+  descriptors, as it does for the other address types. As for every descriptor, a rescan looks
+  as many addresses past the last one it found as the key pool holds (`-keypool`, 1,000 unless
+  set). If more addresses in a row were given out and never paid to, the payments after them
+  are not found: make the key pool larger with `keypoolrefill` and rescan again.
 * While the deployment is not active, a wallet that has P2MR descriptors loads, counts its P2MR
   coins in its balance and does not spend them: they are listed as not solvable.
 
@@ -519,8 +524,12 @@ option decides the signature and the size that the fee is set for:
 wallet to P2MR addresses of the same wallet.
 
 1. It refuses while the deployment is not active, for a wallet without P2MR descriptors, for a
-   wallet without private keys and for a locked wallet.
-2. Without `"dry_run": false` it sends nothing, uses no address and answers what it would send.
+   wallet without private keys and for a locked wallet. With `"dry_run": false` it also refuses
+   for a wallet that does not broadcast its transactions (`-walletbroadcast=0`).
+2. Without `"dry_run": false` it sends nothing and answers what it would send. It makes and signs
+   the same transactions, drops them, and gives their addresses back to the wallet: the next
+   call names the same addresses. Taking an address fills the key pool up, as every call for an
+   address does, so a dry run can make keys and store them.
 3. It moves the coins that are confirmed, not locked with `lockunspent`, not at a P2MR address
    already, not a block reward of fewer than 101 confirmations, and worth a transaction of their
    own at the fee rate (the fee of a transaction with that one input, plus the least amount that
@@ -530,17 +539,21 @@ wallet to P2MR addresses of the same wallet.
 5. **Before a transaction is made, the wallet signs a spend of a made-up output of that address
    through the Schnorr leaf and one through the SLH-DSA leaf, and checks both witnesses against
    the rules.** If either fails, nothing goes to that address.
-6. It stops at the first transaction that cannot be made. If one was sent before, the answer
-   lists what was sent and has the reason in `error`; otherwise the reason is the error of the
-   call.
+6. It stops at the first transaction that cannot be made, and at the first one that the mempool
+   of the node does not take. If one was sent before, the answer lists what was sent and has the
+   reason in `error`; otherwise the reason is the error of the call. A transaction that the
+   mempool did not take is in the wallet and is named in the reason: its address is not given
+   out again, the wallet sends it again later, and `abandontransaction` gives its coins back.
 
 The answer is `{"transactions": [{"txid", "inputs", "amount", "fee", "address"}], "remaining",
 "complete", "dry_run"}`: `remaining` counts the coins of the wallet that are not at a P2MR
 address after these transactions, whatever the reason, and `complete` says that there is none.
+A coin that only a wallet transaction outside the mempool spends is such a coin. `complete` says
+nothing about the coins that are at a P2MR address already.
 
 One output a transaction links the coins that are moved together to each other, for everyone
 who reads the chain. A coin that the wallet cannot sign for alone stops the call at its
-transaction; lock it to leave it out.
+transaction, in a dry run too; lock it to leave it out.
 
 ### Not provided
 
@@ -562,5 +575,5 @@ transaction; lock it to leave it out.
 | Descriptors and PSBT through the RPCs, with the deployment on and off | `test/functional/feature_p2mr.py` |
 | The wallet: addresses, the keys of BIP 32, locked and encrypted wallets, copies, restarts, spending through each leaf, fees, change, 49 and 50 inputs, deployment off | `test/functional/wallet_p2mr.py` |
 | The check that a P2MR address can be spent from through both leaves | `src/wallet/test/scriptpubkeyman_tests.cpp` |
-| `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before, an address that cannot be spent from | `test/functional/wallet_p2mr_migrate.py` |
+| `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before and one with a row of unused addresses, an address that cannot be spent from, a coin that cannot be signed for, coins that only count, a wallet that does not broadcast, transactions that the mempool refuses | `test/functional/wallet_p2mr_migrate.py` |
 | Fuzz targets `descriptor_parse`, `psbt` and `script_sign` cover `mr()`, the fields and the signer | `src/test/fuzz/` |

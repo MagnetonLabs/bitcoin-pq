@@ -12,6 +12,7 @@ SLH-DSA leaf. A backup of the wallet from before it had P2MR addresses finds the
 from decimal import Decimal
 import os
 
+from test_framework.authproxy import JSONRPCException
 from test_framework.descriptors import descsum_create
 from test_framework.messages import COIN
 from test_framework.test_framework import BitcoinTestFramework
@@ -71,7 +72,10 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         self.test_immature_coinbase()
         self.test_destination_is_checked()
         self.test_coin_that_cannot_be_signed_for()
-        self.test_address_is_used_once()
+        self.test_coins_that_count()
+        self.test_backup_and_a_row_of_unused_addresses()
+        self.test_wallet_that_does_not_broadcast()
+        self.test_transaction_that_the_mempool_refuses()
 
     def unspent(self, wallet):
         """All coins of the wallet, the locked ones too, by outpoint."""
@@ -116,9 +120,16 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         off = node_off.get_wallet_rpc(self.default_wallet_name)
         assert_raises_rpc_error(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active", off.migratetop2mr)
         assert_raises_rpc_error(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active", off.migratetop2mr, {"dry_run": False})
-        # The list of commands is the one of Bitcoin Core v32.1. The command has its own help.
+        # That is the answer whatever the options are.
+        for options in ({"max_inputs": 0}, {"no_such_option": 1}, {"dry_run": "false"}):
+            assert_raises_rpc_error(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active", off.migratetop2mr, options)
+        # The list of commands is the one of Bitcoin Core v32.1. The command has its own help, and
+        # is in what a call for the hidden commands gets.
         assert "migratetop2mr" not in off.help()
         assert "Move the coins of this wallet to P2MR (BIP 360) addresses" in off.help("migratetop2mr")
+        assert "migratetop2mr" not in [method["name"] for method in off.getopenrpcinfo()["methods"]]
+        assert "migratetop2mr" in [method["name"] for method in off.getopenrpcinfo(True)["methods"]]
+        assert "migratetop2mr" in str(off.help("dump_all_command_conversions"))
 
         self.log.info("Nor by a locked wallet, which cannot show that it can spend from the new addresses")
         node.createwallet("encrypted", passphrase=PASSPHRASE)
@@ -410,40 +421,144 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         assert_equal(first["desc"].startswith("wsh(multi(2,"), True)
         before = next_addresses(wallet)
 
-        # A dry run does not sign, and cannot know.
+        # A dry run makes and signs the same transactions, and stops at the same one.
         options = {"fee_rate": FEE_RATE, "max_inputs": 1}
-        assert_equal([t["inputs"] for t in wallet.migratetop2mr(options)["transactions"]], [1, 1])
-        assert_raises_rpc_error(RPC_WALLET_ERROR, "Signing transaction failed", wallet.migratetop2mr, options | {"dry_run": False})
+        for dry_run in (True, False):
+            assert_raises_rpc_error(RPC_WALLET_ERROR, "Signing transaction failed", wallet.migratetop2mr, options | {"dry_run": dry_run})
         assert_equal(node.getrawmempool(), [])
         assert_equal(next_addresses(wallet), before)
 
         wallet.lockunspent(False, [{"txid": first["txid"], "vout": first["vout"]}])
+        assert_equal([t["inputs"] for t in wallet.migratetop2mr(options)["transactions"]], [1])
         result = wallet.migratetop2mr(options | {"dry_run": False})
         assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([1], 1, False))
         assert "error" not in result
         self.generate(node, 1)
 
-    def test_address_is_used_once(self):
-        self.log.info("An address that a transaction was made for is not given out again, also if the transaction was not sent on")
+    def test_coins_that_count(self):
+        self.log.info("Every coin that is not at a P2MR address counts, also one that the wallet leaves out of every other transaction")
         node = self.nodes[0]
         default = node.get_wallet_rpc(self.default_wallet_name)
-        default.sendtoaddress(node.get_wallet_rpc("stops").getnewaddress("", "bech32"), 1)
+        node.createwallet("counted")
+        wallet = node.get_wallet_rpc("counted")
+        wallet.createwalletdescriptor("p2mr")
+        assert_equal(wallet.migratetop2mr(), {"transactions": [], "remaining": 0, "complete": True, "dry_run": True})
+
+        def pay(amount, version):
+            coin = next(coin for coin in default.listunspent() if coin["amount"] > 1)
+            outputs = [{wallet.getnewaddress("", "bech32"): amount}, {default.getrawchangeaddress(): coin["amount"] - amount - Decimal("0.0001")}]
+            raw = default.createrawtransaction(inputs=[{"txid": coin["txid"], "vout": coin["vout"]}], outputs=outputs, version=version)
+            signed = default.signrawtransactionwithwallet(raw)
+            assert_equal(signed["complete"], True)
+            return signed["hex"]
+
+        # A confirmed coin that holds nothing (the mempool takes no such output, a block may have
+        # it), and a coin of a version 3 transaction in the mempool.
+        self.generateblock(node, default.getnewaddress(), [pay(0, 2)])
+        node.sendrawtransaction(pay(Decimal("0.5"), 3))
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(sorted(coin["amount"] for coin in wallet.listunspent(0)), [0, Decimal("0.5")])
+        for dry_run in (True, False):
+            assert_equal(wallet.migratetop2mr({"dry_run": dry_run, "fee_rate": FEE_RATE}), {"transactions": [], "remaining": 2, "complete": False, "dry_run": dry_run})
+        self.generate(node, 1)
+
+    def test_backup_and_a_row_of_unused_addresses(self):
+        self.log.info("A backup from before finds a payment past a row of unused addresses once the key pool is made larger")
+        node = self.nodes[0]
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        node.createwallet("row")
+        wallet = node.get_wallet_rpc("row")
+        backup = os.path.join(node.datadir_path, "row.bak")
+        wallet.backupwallet(backup)
+        wallet.createwalletdescriptor("p2mr")
+        addresses = [wallet.getnewaddress("", "p2mr") for _ in range(KEYPOOL + 2)]
+        default.sendtoaddress(addresses[-1], 1)
+        self.generate(node, 1)
+        assert_equal(wallet.getbalance(), 1)
+
+        node.restorewallet("row_restored", backup)
+        restored = node.get_wallet_rpc("row_restored")
+        restored.createwalletdescriptor("p2mr")
+        restored.rescanblockchain()
+        # The wallet looks as many addresses ahead as its key pool holds. The payment is past them.
+        assert_equal(restored.getbalance(), 0)
+        restored.keypoolrefill(KEYPOOL + 2)
+        restored.rescanblockchain()
+        assert_equal(restored.getbalance(), 1)
+        restored.unloadwallet()
+        wallet.unloadwallet()
+
+    def test_wallet_that_does_not_broadcast(self):
+        self.log.info("A wallet that does not broadcast its transactions makes none")
+        node = self.nodes[0]
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        for _ in range(2):
+            default.sendtoaddress(node.get_wallet_rpc("stops").getnewaddress("", "bech32"), 1)
         self.generate(node, 1)
         self.restart_node(0, extra_args=self.extra_args[0] + ["-walletbroadcast=0"])
         node.loadwallet("stops")
         wallet = node.get_wallet_rpc("stops")
+        before = (next_addresses(wallet), len(wallet.listtransactions("*", 1000)))
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "This wallet does not broadcast its transactions (-walletbroadcast=0)", wallet.migratetop2mr, {"dry_run": False, "fee_rate": FEE_RATE})
+        assert_equal((next_addresses(wallet), len(wallet.listtransactions("*", 1000))), before)
+        assert_equal(node.getrawmempool(), [])
+        # A dry run sends nothing in any wallet, and is answered.
+        result = wallet.migratetop2mr({"fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([2], 0, True))
+
+    def test_transaction_that_the_mempool_refuses(self):
+        self.log.info("A transaction that the mempool of the node refuses stops the call, and its coins count as not moved")
+        node = self.nodes[0]
+        # This node counts a transaction as larger for every signature check in it. The wallet
+        # does not, so it makes a transaction whose fee the node finds too low.
+        self.restart_node(0, extra_args=self.extra_args[0] + ["-bytespersigop=1000000"])
+        node.loadwallet("stops")
+        wallet = node.get_wallet_rpc("stops")
         (internal,) = [d["desc"] for d in mr_descriptors(wallet) if d["internal"]]
         before = next_addresses(wallet)[internal]
+        options = {"fee_rate": FEE_RATE, "max_inputs": 1}
 
-        result = wallet.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})
-        (made,) = result["transactions"]
-        assert_equal((made["inputs"], result["remaining"], result["complete"]), (1, 0, True))
-        # The wallet has the transaction, the node does not.
-        assert_equal(wallet.gettransaction(made["txid"])["confirmations"], 0)
-        assert_equal(node.getrawmempool(), [])
+        def refused():
+            """Make the next transaction for real, and return its id from the error."""
+            try:
+                wallet.migratetop2mr(options | {"dry_run": False})
+                raise AssertionError("No exception raised")
+            except JSONRPCException as e:
+                assert_equal(e.error["code"], RPC_WALLET_ERROR)
+                message = e.error["message"]
+            txid = message.split()[1]
+            assert_equal(message, f"Transaction {txid} is in the wallet, but the mempool of the node did not accept it. The wallet sends it again later; abandontransaction gives its coins back to the wallet.")
+            assert_equal(node.getrawmempool(), [])
+            assert_equal(wallet.gettransaction(txid)["confirmations"], 0)
+            return txid
+
+        def dry_run():
+            result = wallet.migratetop2mr(options)
+            return [t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]
+
+        # The call stops at the first of the two transactions. Its address is not given out again.
+        assert_equal(dry_run(), ([1, 1], 0, True))
+        first = refused()
+        paid_to = wallet.gettransaction(txid=first, verbose=True)["decoded"]["vout"][0]["scriptPubKey"]["address"]
         assert_equal(next_addresses(wallet)[internal], before + 1)
-        assert made["address"] != wallet.getrawchangeaddress("p2mr")
-        assert_equal(wallet.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})["transactions"], [])
+        assert paid_to != wallet.getrawchangeaddress("p2mr")
+        # As far as the node knows, its coin is where it was: it counts, in this call and the next.
+        assert_equal(dry_run(), ([1], 1, False))
+        second = refused()
+        assert_equal(dry_run(), ([], 2, False))
+        assert_equal(wallet.migratetop2mr(options | {"dry_run": False}), {"transactions": [], "remaining": 2, "complete": False, "dry_run": False})
+        # The coin of a transaction that the wallet gave up is a coin to move again.
+        wallet.abandontransaction(first)
+        assert_equal(dry_run(), ([1], 1, False))
+
+        # A wallet sends its transactions again when it is loaded. This node takes them.
+        self.restart_node(0, extra_args=self.extra_args[0])
+        node.loadwallet("stops")
+        wallet = node.get_wallet_rpc("stops")
+        self.wait_until(lambda: node.getrawmempool() == [second])
+        result = wallet.migratetop2mr(options | {"dry_run": False})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([1], 0, True))
+        assert_equal(sorted(node.getrawmempool()), sorted([second, result["transactions"][0]["txid"]]))
 
 
 if __name__ == '__main__':

@@ -25,6 +25,7 @@
 #include <univalue.h>
 
 #include <list>
+#include <set>
 #include <span>
 #include <tuple>
 
@@ -1645,6 +1646,12 @@ RPCMethod migratetop2mr()
             // the user could have gotten from another RPC command prior to now
             pwallet->BlockUntilSyncedToCurrentChain();
 
+            // Before anything is read from the options: without the deployment the answer of
+            // this command is this one.
+            if (!pwallet->IsP2MRActive()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active");
+            }
+
             const UniValue options{request.params[0].isNull() ? UniValue::VOBJ : request.params[0]};
             RPCTypeCheckObj(options,
                 {
@@ -1657,11 +1664,12 @@ RPCMethod migratetop2mr()
             const int64_t max_inputs{options.exists("max_inputs") ? options["max_inputs"].getInt<int64_t>() : 200};
             if (max_inputs < 1) throw JSONRPCError(RPC_INVALID_PARAMETER, "max_inputs must be at least 1");
 
-            if (!pwallet->IsP2MRActive()) {
-                throw JSONRPCError(RPC_WALLET_ERROR, "P2MR addresses are not available: the pq deployment is not active");
-            }
             if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Error: Private keys are disabled for this wallet");
+            }
+            // A coin has moved when the node has the transaction, not when the wallet has it.
+            if (!dry_run && !pwallet->GetBroadcastTransactions()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "This wallet does not broadcast its transactions (-walletbroadcast=0). migratetop2mr makes transactions only to send them.");
             }
 
             CCoinControl fee_control;
@@ -1694,6 +1702,8 @@ RPCMethod migratetop2mr()
             CoinFilterParams list_params;
             list_params.skip_locked = false;
             list_params.include_immature_coinbase = true;
+            list_params.min_amount = 0;
+            list_params.check_version_trucness = false;
             int64_t remaining{0};
             std::vector<COutput> movable;
             for (const COutput& coin : AvailableCoins(*pwallet, &list_control, fee_rate, list_params).All()) {
@@ -1704,6 +1714,21 @@ RPCMethod migratetop2mr()
                 if (coin.txout.nValue - fee_rate.GetFee(empty_tx_bytes + coin.input_bytes) < dust) continue;
                 movable.push_back(coin);
             }
+            // A coin that only a transaction outside the mempool spends is where it was, as far
+            // as the node knows. The wallet does not list it any more; here it counts.
+            std::set<COutPoint> spent_outside_mempool;
+            for (const auto& [txid, wtx] : pwallet->mapWallet) {
+                if (pwallet->GetTxDepthInMainChain(wtx) != 0 || wtx.InMempool() || wtx.isAbandoned()) continue;
+                for (const CTxIn& txin : wtx.GetTx()->vin) {
+                    const CWalletTx* from{pwallet->GetWalletTx(txin.prevout.hash)};
+                    if (!from || txin.prevout.n >= from->GetTx()->vout.size()) continue;
+                    if (pwallet->GetTxDepthInMainChain(*from) < 1 && !from->InMempool()) continue;
+                    const CTxOut& spent{from->GetTx()->vout[txin.prevout.n]};
+                    if (pwallet->IsMine(spent) && !spent.scriptPubKey.IsPayToMerkleRoot()) spent_outside_mempool.insert(txin.prevout);
+                }
+            }
+            remaining += spent_outside_mempool.size();
+
             // The oldest coins first, and the same order in every call.
             std::ranges::sort(movable, [](const COutput& a, const COutput& b) {
                 return std::tie(b.depth, a.outpoint) < std::tie(a.depth, b.outpoint);
@@ -1741,7 +1766,9 @@ RPCMethod migratetop2mr()
                 }
                 // All of it to the one address; the fee is taken from the amount.
                 const std::vector<CRecipient> recipients{{*dest, total, /*fSubtractFeeFromAmount=*/true}};
-                const auto created{CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, coin_control, /*sign=*/!dry_run)};
+                // A dry run signs as well, and drops the transaction: so it stops where the
+                // real run would stop.
+                const auto created{CreateTransaction(*pwallet, recipients, /*change_pos=*/std::nullopt, coin_control, /*sign=*/true)};
                 if (!created) {
                     error = util::ErrorString(created).original;
                     break;
@@ -1755,7 +1782,14 @@ RPCMethod migratetop2mr()
                 UniValue entry{UniValue::VOBJ};
                 if (!dry_run) {
                     pwallet->CommitTransaction(tx, /*replaces_txid=*/{}, /*comment=*/{}, /*comment_to=*/{});
+                    // The wallet has the transaction now, and it pays to this address.
                     reserve.KeepDestination();
+                    // Whether the node has it too is another matter: the wallet does not say.
+                    if (!pwallet->chain().isInMempool(tx->GetHash())) {
+                        error = strprintf("Transaction %s is in the wallet, but the mempool of the node did not accept it. "
+                                          "The wallet sends it again later; abandontransaction gives its coins back to the wallet.", tx->GetHash().GetHex());
+                        break;
+                    }
                     entry.pushKV("txid", tx->GetHash().GetHex());
                 }
                 entry.pushKV("inputs", tx->vin.size());
