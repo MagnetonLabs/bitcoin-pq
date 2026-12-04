@@ -1,0 +1,288 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <test/data/bip360_p2mr_construction.json.h>
+#include <test/data/bip360_p2mr_spending.json.h>
+
+#include <addresstype.h>
+#include <coins.h>
+#include <consensus/validation.h>
+#include <key_io.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
+#include <script/interpreter.h>
+#include <script/script.h>
+#include <script/script_error.h>
+#include <script/solver.h>
+#include <streams.h>
+#include <test/util/setup_common.h>
+#include <uint256.h>
+#include <univalue.h>
+#include <util/check.h>
+#include <util/strencodings.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+//! Consensus flags of a block in which the P2MR rules are active.
+const script_verify_flags P2MR_CONSENSUS_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT | SCRIPT_VERIFY_P2MR};
+//! Consensus flags of a block in which the P2MR rules are not active.
+const script_verify_flags PRE_P2MR_CONSENSUS_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT};
+
+const std::map<std::string, ScriptError> EXPECTED_ERRORS{
+    {"invalid signature", SCRIPT_ERR_SCHNORR_SIG},
+    {"invalid hash type", SCRIPT_ERR_SCHNORR_SIG_HASHTYPE},
+    {"witness program mismatch", SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH},
+    {"invalid control byte", SCRIPT_ERR_P2MR_WRONG_CONTROL_BYTE},
+    {"invalid control block size", SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE},
+    {"empty witness", SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY},
+    {"fewer than two witness elements", SCRIPT_ERR_P2MR_WRONG_WITNESS_SIZE},
+    {"annex with fewer than two remaining witness elements", SCRIPT_ERR_P2MR_WRONG_WITNESS_SIZE},
+};
+
+CScript ScriptFromHex(const std::string& hex)
+{
+    const auto bytes{ParseHex(hex)};
+    return CScript{bytes.begin(), bytes.end()};
+}
+
+CTxOut UtxoFromJSON(const UniValue& utxo)
+{
+    return CTxOut{CAmount{utxo["amountSats"].getInt<int64_t>()}, ScriptFromHex(utxo["scriptPubKey"].get_str())};
+}
+
+CMutableTransaction TxFromHex(const std::string& hex)
+{
+    const auto bytes{ParseHex(hex)};
+    CMutableTransaction tx;
+    SpanReader{bytes} >> TX_WITH_WITNESS(tx);
+    return tx;
+}
+
+//! Verify the spend of input `in` of `tx`, which spends `utxos[in]`.
+bool VerifyInput(const CMutableTransaction& mtx, const std::vector<CTxOut>& utxos, unsigned int in, script_verify_flags flags, ScriptError& err)
+{
+    const CTransaction tx{mtx};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::vector<CTxOut>{utxos});
+    const TransactionSignatureChecker checker{&tx, in, utxos[in].nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
+    return VerifyScript(tx.vin[in].scriptSig, utxos[in].scriptPubKey, &tx.vin[in].scriptWitness, flags, checker, &err);
+}
+
+//! Collect the leaves of a script tree in the order of their "id".
+void CollectLeaves(const UniValue& tree, std::map<int, const UniValue*>& leaves)
+{
+    if (tree.isArray()) {
+        for (const auto& child : tree.getValues()) CollectLeaves(child, leaves);
+    } else if (tree.isObject()) {
+        leaves[tree["id"].getInt<int>()] = &tree;
+    }
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(p2mr_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(bip360_construction_vectors)
+{
+    UniValue tests;
+    Assert(tests.read(json_tests::bip360_p2mr_construction));
+
+    unsigned int checked{0};
+    for (const auto& vec : tests["test_vectors"].getValues()) {
+        const auto& expected{vec["expected"]};
+        if (!expected.exists("scriptPathControlBlocks")) continue; // Vectors about wallet-side errors
+        const std::string id{vec["id"].get_str()};
+
+        const CScript spk{ScriptFromHex(expected["scriptPubKey"].get_str())};
+        const uint256 merkle_root{ParseHex(vec["intermediary"]["merkleRoot"].get_str())};
+
+        // The scriptPubKey is OP_2 followed by a push of the Merkle root.
+        BOOST_CHECK_MESSAGE(spk == (CScript() << OP_2 << ToByteVector(merkle_root)), id);
+
+        // The output type is recognized.
+        std::vector<std::vector<unsigned char>> solutions;
+        BOOST_CHECK_MESSAGE(Solver(spk, solutions) == TxoutType::WITNESS_V2_P2MR, id);
+        BOOST_REQUIRE_EQUAL(solutions.size(), 1U);
+        BOOST_CHECK_MESSAGE(solutions[0] == ToByteVector(merkle_root), id);
+
+        // The destination round-trips through the script and the address.
+        CTxDestination dest;
+        BOOST_CHECK_MESSAGE(ExtractDestination(spk, dest), id);
+        BOOST_REQUIRE_MESSAGE(std::holds_alternative<WitnessV2P2MR>(dest), id);
+        BOOST_CHECK_MESSAGE(std::get<WitnessV2P2MR>(dest).GetMerkleRoot() == merkle_root, id);
+        BOOST_CHECK_MESSAGE(GetScriptForDestination(dest) == spk, id);
+        BOOST_CHECK_MESSAGE(IsValidDestination(dest), id);
+        const std::string address{expected["bip350Address"].get_str()};
+        BOOST_CHECK_EQUAL(EncodeDestination(dest), address);
+        const CTxDestination decoded{DecodeDestination(address)};
+        BOOST_REQUIRE_MESSAGE(std::holds_alternative<WitnessV2P2MR>(decoded), id);
+        BOOST_CHECK_MESSAGE(GetScriptForDestination(decoded) == spk, id);
+
+        // Every leaf commits to the Merkle root through its control block.
+        std::map<int, const UniValue*> leaves;
+        CollectLeaves(vec["given"]["scriptTree"], leaves);
+        const auto& leaf_hashes{vec["intermediary"]["leafHashes"].getValues()};
+        const auto& control_blocks{expected["scriptPathControlBlocks"].getValues()};
+        BOOST_REQUIRE_EQUAL(leaves.size(), leaf_hashes.size());
+        BOOST_REQUIRE_EQUAL(leaves.size(), control_blocks.size());
+        for (const auto& [leaf_id, leaf] : leaves) {
+            const auto script{ParseHex((*leaf)["script"].get_str())};
+            const uint8_t leaf_version{(*leaf)["leafVersion"].getInt<uint8_t>()};
+            const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
+            BOOST_CHECK_EQUAL(HexStr(leaf_hash), leaf_hashes[leaf_id].get_str());
+
+            const auto control{ParseHex(control_blocks[leaf_id].get_str())};
+            BOOST_REQUIRE_MESSAGE(control.size() >= P2MR_CONTROL_BASE_SIZE && control.size() <= P2MR_CONTROL_MAX_SIZE, id);
+            BOOST_REQUIRE_MESSAGE((control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE == 0, id);
+            BOOST_CHECK_MESSAGE(control[0] == (leaf_version | 1), id);
+            BOOST_CHECK_MESSAGE(ComputeP2MRMerkleRoot(control, leaf_hash) == merkle_root, id);
+        }
+        ++checked;
+    }
+    BOOST_CHECK_EQUAL(checked, 7U);
+}
+
+BOOST_AUTO_TEST_CASE(bip360_valid_spending_vectors)
+{
+    UniValue tests;
+    Assert(tests.read(json_tests::bip360_p2mr_spending));
+
+    unsigned int checked{0};
+    for (const auto& vec : tests["scriptPathSpending"].getValues()) {
+        const CMutableTransaction tx{TxFromHex(vec["auxiliary"]["fullySignedTx"].get_str())};
+        std::vector<CTxOut> utxos;
+        for (const auto& utxo : vec["given"]["utxosSpent"].getValues()) utxos.push_back(UtxoFromJSON(utxo));
+        BOOST_REQUIRE_EQUAL(tx.vin.size(), utxos.size());
+
+        for (const auto& input : vec["inputSpending"].getValues()) {
+            const unsigned int in{input["given"]["txinIndex"].getInt<unsigned int>()};
+            const std::string comment{input["comment"].get_str()};
+
+            // The witness in the signed transaction is the expected one.
+            const auto& expected_witness{input["expected"]["witness"].getValues()};
+            BOOST_REQUIRE_EQUAL(tx.vin[in].scriptWitness.stack.size(), expected_witness.size());
+            for (size_t i{0}; i < expected_witness.size(); ++i) {
+                BOOST_CHECK_EQUAL(HexStr(tx.vin[in].scriptWitness.stack[i]), expected_witness[i].get_str());
+            }
+
+            ScriptError err;
+            // Valid under the P2MR rules.
+            BOOST_CHECK_MESSAGE(VerifyInput(tx, utxos, in, P2MR_CONSENSUS_FLAGS, err), comment << ": " << ScriptErrorString(err));
+            BOOST_CHECK_MESSAGE(err == SCRIPT_ERR_OK, comment);
+            // Valid for nodes that do not enforce the P2MR rules.
+            BOOST_CHECK_MESSAGE(VerifyInput(tx, utxos, in, PRE_P2MR_CONSENSUS_FLAGS, err), comment);
+            // Not relayed while the P2MR rules are not active.
+            BOOST_CHECK_MESSAGE(!VerifyInput(tx, utxos, in, STANDARD_SCRIPT_VERIFY_FLAGS, err), comment);
+            BOOST_CHECK_MESSAGE(err == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, comment);
+            ++checked;
+        }
+    }
+    BOOST_CHECK_EQUAL(checked, 12U);
+}
+
+BOOST_AUTO_TEST_CASE(bip360_invalid_spending_vectors)
+{
+    UniValue tests;
+    Assert(tests.read(json_tests::bip360_p2mr_spending));
+
+    unsigned int checked{0};
+    for (const auto& vec : tests["invalidSpending"].getValues()) {
+        const std::string id{vec["id"].get_str()};
+        const CMutableTransaction tx{TxFromHex(vec["given"]["rawTx"].get_str())};
+        const std::vector<CTxOut> utxos{UtxoFromJSON(vec["given"]["utxoSpent"])};
+        BOOST_REQUIRE_EQUAL(tx.vin.size(), 1U);
+
+        const auto expected_error{EXPECTED_ERRORS.find(vec["expected"]["error"].get_str())};
+        BOOST_REQUIRE_MESSAGE(expected_error != EXPECTED_ERRORS.end(), id);
+
+        ScriptError err;
+        // Invalid under the P2MR rules, for the expected reason.
+        BOOST_CHECK_MESSAGE(!VerifyInput(tx, utxos, 0, P2MR_CONSENSUS_FLAGS, err), id);
+        BOOST_CHECK_MESSAGE(err == expected_error->second, id << ": " << ScriptErrorString(err));
+        // The P2MR rules are a soft fork: nodes that do not enforce them accept the same spend.
+        BOOST_CHECK_MESSAGE(VerifyInput(tx, utxos, 0, PRE_P2MR_CONSENSUS_FLAGS, err), id);
+        ++checked;
+    }
+    BOOST_CHECK_EQUAL(checked, 10U);
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_not_p2sh_wrapped_or_other_sizes)
+{
+    // Only a native witness version 2 program of exactly 32 bytes is P2MR.
+    const std::vector<unsigned char> program31(31, 0x42);
+    const std::vector<unsigned char> program33(33, 0x42);
+    std::vector<std::vector<unsigned char>> solutions;
+    BOOST_CHECK(Solver(CScript() << OP_2 << program31, solutions) == TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK(Solver(CScript() << OP_2 << program33, solutions) == TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK(Solver(CScript() << OP_3 << std::vector<unsigned char>(32, 0x42), solutions) == TxoutType::WITNESS_UNKNOWN);
+    BOOST_CHECK(Solver(CScript() << OP_1 << std::vector<unsigned char>(32, 0x42), solutions) == TxoutType::WITNESS_V1_TAPROOT);
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_inputs_standardness)
+{
+    // Spending a P2MR output is only standard while the P2MR rules are active. Otherwise it is rejected like
+    // any other undefined witness program, with the same reason.
+    CCoinsViewCache coins{&CoinsViewEmpty::Get()};
+    CMutableTransaction tx_create;
+    tx_create.vout.emplace_back(CAmount{1000}, GetScriptForDestination(WitnessV2P2MR{uint256::ONE}));
+    AddCoins(coins, CTransaction{tx_create}, 0, false);
+    CMutableTransaction tx_spend;
+    tx_spend.vin.emplace_back(tx_create.GetHash(), 0);
+
+    for (const auto& res : {ValidateInputsStandardness(CTransaction{tx_spend}, coins),
+                            ValidateInputsStandardness(CTransaction{tx_spend}, coins, /*p2mr_active=*/false)}) {
+        BOOST_CHECK(res.IsInvalid());
+        BOOST_CHECK_EQUAL(res.GetRejectReason(), "bad-txns-nonstandard-inputs");
+        BOOST_CHECK_EQUAL(res.GetDebugMessage(), "input 0 witness program is undefined");
+    }
+    BOOST_CHECK(ValidateInputsStandardness(CTransaction{tx_spend}, coins, /*p2mr_active=*/true).IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_witness_standardness)
+{
+    const CScript leaf_script{CScript() << OP_DROP << OP_TRUE};
+    const uint256 leaf_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf_script)};
+    const uint256 sibling{uint256::ONE};
+    const std::vector<unsigned char> script{leaf_script.begin(), leaf_script.end()};
+    std::vector<unsigned char> control{TAPROOT_LEAF_TAPSCRIPT | 1};
+    control.insert(control.end(), sibling.begin(), sibling.end());
+
+    CCoinsViewCache coins{&CoinsViewEmpty::Get()};
+    CMutableTransaction tx_create;
+    // A tree with two leaves, and a tree that consists of the leaf only.
+    tx_create.vout.emplace_back(CAmount{1000}, GetScriptForDestination(WitnessV2P2MR{ComputeTapbranchHash(leaf_hash, sibling)}));
+    tx_create.vout.emplace_back(CAmount{1000}, GetScriptForDestination(WitnessV2P2MR{leaf_hash}));
+    AddCoins(coins, CTransaction{tx_create}, 0, false);
+
+    const auto is_standard{[&](uint32_t vout, const std::vector<std::vector<unsigned char>>& witness) {
+        CMutableTransaction tx_spend;
+        tx_spend.vin.emplace_back(tx_create.GetHash(), vout);
+        tx_spend.vin[0].scriptWitness.stack = witness;
+        // The spend is valid by consensus in every case.
+        ScriptError err;
+        BOOST_CHECK(VerifyInput(tx_spend, {tx_create.vout[vout]}, 0, P2MR_CONSENSUS_FLAGS, err));
+        return IsWitnessStandard(CTransaction{tx_spend}, coins);
+    }};
+
+    const std::vector<unsigned char> item{0x42};
+    const std::vector<unsigned char> annex{ANNEX_TAG, 0x00};
+    BOOST_CHECK(is_standard(0, {item, script, control}));
+    BOOST_CHECK(is_standard(0, {std::vector<unsigned char>(MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE, 0x42), script, control}));
+    // Stack items are limited as they are for Taproot script path spends.
+    BOOST_CHECK(!is_standard(0, {std::vector<unsigned char>(MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE + 1, 0x42), script, control}));
+    // An annex has no defined meaning.
+    BOOST_CHECK(!is_standard(0, {item, script, control, annex}));
+    // A leaf at depth zero is not executed, so that spend path is reserved for future rules. Any number of
+    // unused stack items could be attached to such a spend.
+    const std::vector<unsigned char> control_depth_zero{TAPROOT_LEAF_TAPSCRIPT | 1};
+    BOOST_CHECK(!is_standard(1, {script, control_depth_zero}));
+    BOOST_CHECK(!is_standard(1, {item, script, control_depth_zero}));
+    BOOST_CHECK(!is_standard(1, {item, item, item, script, control_depth_zero}));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
