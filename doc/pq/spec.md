@@ -28,7 +28,14 @@ The rules are one version bits deployment named `pq` (bit 3).
 rest of the network does not would reject blocks that everyone else accepts.
 
 `getdeploymentinfo` lists the deployment, and `getblocktemplate` lists `pq` in `rules` while it
-is active, except where it is never active: there their output is the same as Bitcoin Core's. While the deployment is active for a block, the script verification flags
+is active, except where it is never active: there their output is the same as Bitcoin Core's.
+On regtest, a deployment that `-vbparams` has scheduled but that is not active yet is visible in
+the way of every version bits deployment: `getdeploymentinfo` shows its state, and while it is
+`started` or `locked_in`, `getblocktemplate` lists `pq` in `vbavailable` and sets bit 3 in the
+block version. "Not active" below is about the rules; only "never active" means that no RPC
+output differs.
+
+While the deployment is active for a block, the script verification flags
 `SCRIPT_VERIFY_P2MR` and `SCRIPT_VERIFY_SLHDSA` (shown as `P2MR` and `SLHDSA`) are part of that
 block's consensus flags. The second has no effect without the first.
 
@@ -267,7 +274,13 @@ they only make spends invalid: a soft fork.
 ### Cost
 
 A block has 4,000,000 weight units, and a byte of witness is one unit. The numbers are from an
-Apple M-series CPU, one thread; "portable" means SHA-256 without hardware instructions.
+Apple M-series CPU, one thread; "portable" means SHA-256 without hardware instructions. The
+second column is measured by the benchmarks in `src/bench/slhdsa.cpp`. The third is the second
+multiplied by 4,000,000: no block of that kind was built and timed. The row for moving elements
+is the time for each byte of a script that repeats `OP_2ROT`, `OP_5 OP_ROLL` or `OP_TOALTSTACK
+OP_FROMALTSTACK` on a stack of six 7,856-byte elements (the slowest of the three); the witness
+bytes of those elements are not counted, which makes the figure an upper bound for each weight
+unit.
 
 | What a block can be filled with | Time for each weight unit | Whole block |
 |---|---|---|
