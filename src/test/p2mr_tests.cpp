@@ -347,8 +347,8 @@ BOOST_AUTO_TEST_CASE(control_block_sizes)
         // Sizes that are not 1 + 32 * m.
         for (const int delta : {-1, 1, 31, 33}) {
             valtype resized{control};
-            resized.resize(resized.size() + delta, 0);
-            if ((resized.size() - 1) % 32 == 0) continue;
+            resized.resize(static_cast<size_t>(static_cast<int>(control.size()) + delta), 0);
+            if (resized.size() % 32 == 1) continue;
             const auto bad_size{Spend(script_pubkey, {}, {script, resized}, P2MR_CONSENSUS_FLAGS)};
             BOOST_CHECK_MESSAGE(!bad_size.ok && bad_size.err == SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE, depth);
             BOOST_CHECK(Spend(script_pubkey, {}, {script, resized}, PRE_P2MR_CONSENSUS_FLAGS).ok);
