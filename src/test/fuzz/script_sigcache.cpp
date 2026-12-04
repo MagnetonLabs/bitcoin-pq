@@ -15,13 +15,33 @@
 #include <test/util/setup_common.h>
 #include <uint256.h>
 
+#include <array>
+#include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <vector>
+
+namespace {
+//! A valid SLH-DSA signature, so that the accepting path and a cache hit are reached.
+struct ValidSLHDSASignature {
+    std::array<uint8_t, slhdsa::SECRET_KEY_SIZE> sk;
+    std::array<uint8_t, slhdsa::PUBLIC_KEY_SIZE> pk;
+    uint256 sighash{uint256::ONE};
+    std::array<uint8_t, slhdsa::SIGNATURE_SIZE> sig;
+};
+const ValidSLHDSASignature* g_valid_slhdsa;
+} // namespace
 
 void initialize_script_sigcache()
 {
     static const auto testing_setup = MakeNoLogFileContext<>();
+    static ValidSLHDSASignature valid;
+    const std::array<uint8_t, slhdsa::N> sk_seed{1}, sk_prf{2}, pk_seed{3};
+    slhdsa::KeyGenInternal(sk_seed, sk_prf, pk_seed, valid.sk, valid.pk);
+    const bool signed_ok{slhdsa::Sign(valid.sighash, valid.sk, /*ctx=*/{}, /*addrnd=*/{}, valid.sig)};
+    assert(signed_ok);
+    g_valid_slhdsa = &valid;
 }
 
 FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
@@ -55,14 +75,21 @@ FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
         }
     }
     if (fuzzed_data_provider.ConsumeBool()) {
-        const auto pub_key = fuzzed_data_provider.ConsumeBytes<unsigned char>(SLHDSA_PUBKEY_SIZE);
-        const uint256 sighash{ConsumeUInt256(fuzzed_data_provider)};
-        const auto random_bytes = fuzzed_data_provider.ConsumeBytes<unsigned char>(SLHDSA_SIGNATURE_SIZE);
-        if (pub_key.size() == SLHDSA_PUBKEY_SIZE && random_bytes.size() == SLHDSA_SIGNATURE_SIZE) {
-            // Whether the result comes from the cache or not, it is the result of the verification.
-            const bool valid{caching_transaction_signature_checker.VerifySLHDSASignature(random_bytes, pub_key, sighash)};
-            assert(valid == slhdsa::Verify(sighash, random_bytes, pub_key));
-            assert(valid == caching_transaction_signature_checker.VerifySLHDSASignature(random_bytes, pub_key, sighash));
+        // The valid signature, with any of its parts changed in one byte or none.
+        std::vector<unsigned char> sig{g_valid_slhdsa->sig.begin(), g_valid_slhdsa->sig.end()};
+        std::vector<unsigned char> pub_key{g_valid_slhdsa->pk.begin(), g_valid_slhdsa->pk.end()};
+        uint256 sighash{g_valid_slhdsa->sighash};
+        if (fuzzed_data_provider.ConsumeBool()) sig[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, sig.size() - 1)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        if (fuzzed_data_provider.ConsumeBool()) pub_key[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, pub_key.size() - 1)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        if (fuzzed_data_provider.ConsumeBool()) sighash.data()[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, 31)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        // Whether the result comes from the cache or not, it is the result of the verification.
+        const bool valid{slhdsa::Verify(sighash, sig, pub_key)};
+        for (int i{0}; i < 3; ++i) {
+            assert(caching_transaction_signature_checker.VerifySLHDSASignature(sig, pub_key, sighash) == valid);
         }
+        // A changed signature is never accepted because the unchanged one is in the cache.
+        std::vector<unsigned char> other{sig};
+        other[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, other.size() - 1)] ^= 0x01;
+        assert(caching_transaction_signature_checker.VerifySLHDSASignature(other, pub_key, sighash) == slhdsa::Verify(sighash, other, pub_key));
     }
 }

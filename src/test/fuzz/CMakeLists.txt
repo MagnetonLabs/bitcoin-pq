@@ -26,6 +26,7 @@ add_executable(fuzz
   buffered_file.cpp
   chain.cpp
   checkqueue.cpp
+  checkslhdsa.cpp
   cluster_linearize.cpp
   cmpctblock.cpp
   coins_view.cpp
