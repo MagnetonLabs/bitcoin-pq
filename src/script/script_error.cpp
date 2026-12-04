@@ -113,6 +113,10 @@ std::string ScriptErrorString(const ScriptError serror)
             return "OP_IF/NOTIF argument must be minimal in tapscript";
         case SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY:
             return "Empty public key in tapscript";
+        case SCRIPT_ERR_P2MR_WRONG_WITNESS_SIZE:
+            return "P2MR witness must contain a script and a control block";
+        case SCRIPT_ERR_P2MR_WRONG_CONTROL_BYTE:
+            return "Invalid P2MR control byte";
         case SCRIPT_ERR_OP_CODESEPARATOR:
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:

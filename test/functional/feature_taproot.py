@@ -1422,6 +1422,9 @@ class TaprootTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        # This test spends witness version 2 outputs as an undefined witness program, so it runs
+        # with the post-quantum rules (P2MR) off. They are covered by feature_p2mr.py.
+        self.extra_args = [["-vbparams=pq:-2:9223372036854775807"]]
 
     def block_submit(self, node, txs, msg, err_msg, cb_pubkey=None, fees=0, sigops_weight=0, witness=False, accept=False):
 

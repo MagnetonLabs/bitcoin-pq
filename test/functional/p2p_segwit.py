@@ -222,6 +222,10 @@ class SegWitTest(BitcoinTestFramework):
             ["-acceptnonstdtxn=1", f"-testactivationheight=segwit@{SEGWIT_HEIGHT}", "-par=1"],
             ["-acceptnonstdtxn=0", f"-testactivationheight=segwit@{SEGWIT_HEIGHT}"],
         ]
+        # This test spends witness version 2 outputs as an undefined witness program, so it runs
+        # with the post-quantum rules (P2MR) off. They are covered by feature_p2mr.py.
+        for args in self.extra_args:
+            args.append("-vbparams=pq:-2:9223372036854775807")
 
     # Helper functions
 

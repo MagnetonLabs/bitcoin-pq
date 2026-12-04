@@ -217,11 +217,19 @@ CTxDestination ConsumeTxDestination(FuzzedDataProvider& fuzzed_data_provider) no
             tx_destination = PayToAnchor{};
         },
         [&] {
+            tx_destination = WitnessV2P2MR{ConsumeUInt256(fuzzed_data_provider)};
+        },
+        [&] {
             std::vector<unsigned char> program{ConsumeRandomLengthByteVector(fuzzed_data_provider, /*max_length=*/40)};
             if (program.size() < 2) {
                 program = {0, 0};
             }
-            tx_destination = WitnessUnknown{fuzzed_data_provider.ConsumeIntegralInRange<unsigned int>(2, 16), program};
+            const auto version{fuzzed_data_provider.ConsumeIntegralInRange<unsigned int>(2, 16)};
+            if (version == 2 && program.size() == WITNESS_V2_P2MR_SIZE) {
+                // A 32-byte version 2 program is a WitnessV2P2MR destination, not an unknown one.
+                program.push_back(0);
+            }
+            tx_destination = WitnessUnknown{version, program};
         })};
     Assert(call_size == std::variant_size_v<CTxDestination>);
     return tx_destination;

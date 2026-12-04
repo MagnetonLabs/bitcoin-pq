@@ -186,6 +186,10 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
                 return PayToAnchor();
             }
 
+            if (version == 2 && data.size() == WITNESS_V2_P2MR_SIZE) {
+                return WitnessV2P2MR{uint256{std::span<const unsigned char>{data}}};
+            }
+
             if (version > 16) {
                 error_str = "Invalid Bech32 address witness version";
                 return CNoDestination();

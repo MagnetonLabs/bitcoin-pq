@@ -216,7 +216,7 @@ class BlockchainTest(BitcoinTestFramework):
         assert_equal(gdi_result, {
           "hash": blockhash,
           "height": height,
-          "script_flags": ["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2SH","TAPROOT","WITNESS"],
+          "script_flags": ["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2MR","P2SH","TAPROOT","WITNESS"],
           "deployments": {
             'bip34': {'type': 'buried', 'active': True, 'height': 2},
             'bip66': {'type': 'buried', 'active': True, 'height': 3},
@@ -243,6 +243,19 @@ class BlockchainTest(BitcoinTestFramework):
                     'signalling': '#'*(height-143),
                 },
                 'active': False
+            },
+            'pq': {
+                'type': 'bip9',
+                'height': 0,
+                'bip9': {
+                    'start_time': -1,
+                    'timeout': 0x7fffffffffffffff,  # pq does not have a timeout so is set to the max int64 value
+                    'min_activation_height': 0,
+                    'status': 'active',
+                    'status_next': 'active',
+                    'since': 0,
+                },
+                'active': True
             },
           }
         })
