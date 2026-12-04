@@ -795,4 +795,56 @@ BOOST_AUTO_TEST_CASE(witness_standardness)
     BOOST_CHECK(!standard(valtype(slhdsa::SIGNATURE_SIZE + 2, 1)));
 }
 
+BOOST_AUTO_TEST_CASE(sigcache_bound_to_key_and_message)
+{
+    // The leaf takes the public key from the witness, so the signature message does not commit to it
+    // and only the cache entry tells two keys apart.
+    P2MRSpend spend{ToBytes(CScript() << OP_CHECKSLHDSA)};
+    const valtype sig{spend.Sign(Key())};
+    SignatureCache cache{1 << 20};
+    const auto verify = [&](const valtype& signature, const valtype& pubkey) {
+        spend.tx.vin[0].scriptWitness.stack = {signature, pubkey, spend.script, spend.Control()};
+        const CTransaction signed_tx{spend.tx};
+        PrecomputedTransactionData txdata;
+        txdata.Init(signed_tx, std::vector<CTxOut>{spend.prevout}, /*force=*/true);
+        const CachingTransactionSignatureChecker checker{&signed_tx, 0, spend.prevout.nValue, /*store=*/true, cache, txdata};
+        return VerifyScript(signed_tx.vin[0].scriptSig, spend.prevout.scriptPubKey, &signed_tx.vin[0].scriptWitness, PQ_FLAGS, checker);
+    };
+    BOOST_CHECK(verify(sig, Key().PubKey())); // now in the cache
+    BOOST_CHECK_MESSAGE(!verify(sig, SLHDSAKey{2}.PubKey()), "cached signature accepted for another public key");
+    spend.tx.vout[0].nValue -= 1;
+    BOOST_CHECK_MESSAGE(!verify(sig, Key().PubKey()), "cached signature accepted for another transaction");
+}
+
+BOOST_AUTO_TEST_CASE(large_element_with_hash_type_not_copied_or_hashed)
+{
+    // A signature with a hash type byte has 7,857 bytes. The rules for large elements apply to it too.
+    const CScript tail{CScript() << OP_0 << OP_IF << OP_CHECKSLHDSA << OP_ENDIF};
+    const valtype large(slhdsa::SIGNATURE_SIZE + 1, 1);
+    P2MRSpend dup{ToBytes((CScript() << OP_DUP << OP_2DROP) + tail + (CScript() << OP_1))};
+    dup.CheckInvalid({large}, SCRIPT_ERR_PUSH_SIZE, "OP_DUP of a 7,857-byte element");
+    P2MRSpend hash{ToBytes((CScript() << OP_SHA256 << OP_DROP) + tail + (CScript() << OP_1))};
+    hash.CheckInvalid({large}, SCRIPT_ERR_PUSH_SIZE, "OP_SHA256 of a 7,857-byte element");
+}
+
+BOOST_AUTO_TEST_CASE(annex_counts_towards_validation_weight)
+{
+    // Ten checks cost 500 units. The witness pays for 468 without an annex and for 569 with one of 100 bytes.
+    CScript many;
+    for (int i{0}; i < 10; ++i) many << valtype(33, 2) << OP_CHECKSLHDSA << OP_VERIFY;
+    many << OP_1;
+    P2MRSpend spend{ToBytes(many)};
+    const std::vector<valtype> stack(10, valtype{1});
+    spend.CheckInvalid(stack, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, "no annex");
+    spend.annex = valtype(100, 0x50);
+    spend.CheckValid(stack, "the annex counts towards the budget");
+}
+
+BOOST_AUTO_TEST_CASE(key_version_value)
+{
+    // The key version is part of every signature message, so its value is a consensus rule. The other
+    // tests sign with the constant; this one fixes its value. BIP 342 uses 0 and BIP 118 uses 1.
+    BOOST_CHECK_EQUAL(SLHDSA_KEY_VERSION, 2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
