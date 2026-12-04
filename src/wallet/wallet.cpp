@@ -2212,7 +2212,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
 
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
-    const SignOptions options{.sighash_type = sighash, .p2mr_active = IsP2MRActive()};
+    const SignOptions options{.sighash_type = sighash, .p2mr_active = IsP2MRActive(), .p2mr_leaf = m_p2mr_leaf};
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
@@ -2226,12 +2226,17 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return false;
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& options, bool& complete, size_t* n_signed) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed) const
 {
     if (n_signed) {
         *n_signed = 0;
     }
     LOCK(cs_wallet);
+    // What is done with inputs that spend P2MR outputs is not for the caller to say: the chain
+    // says whether the rules are active, and the wallet which kind of leaf it spends through.
+    common::PSBTFillOptions options{caller_options};
+    options.p2mr_active = IsP2MRActive();
+    options.p2mr_leaf = m_p2mr_leaf;
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {
@@ -2299,6 +2304,12 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
     // If -changetype is specified, always use that change type.
     if (change_type) {
         return *change_type;
+    }
+
+    // A wallet that was given P2MR descriptors keeps its change in P2MR outputs. With change of
+    // another type every payment would move coins out of its P2MR addresses again.
+    if (GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true) && IsP2MRActive()) {
+        return OutputType::P2MR;
     }
 
     // if m_default_address_type is legacy, use legacy address as change.
@@ -3026,6 +3037,17 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             return false;
         }
         wallet->m_default_change_type = parsed.value();
+    }
+
+    if (const auto arg{args.GetArg("-p2mrspend")}) {
+        if (*arg == "schnorr") {
+            wallet->m_p2mr_leaf = common::P2MRLeaf::SCHNORR;
+        } else if (*arg == "slhdsa") {
+            wallet->m_p2mr_leaf = common::P2MRLeaf::SLHDSA;
+        } else {
+            error = Untranslated(strprintf("Unknown -p2mrspend value '%s'", *arg));
+            return false;
+        }
     }
 
     if (const auto arg{args.GetArg("-mintxfee")}) {

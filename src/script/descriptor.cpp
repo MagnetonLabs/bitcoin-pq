@@ -1880,19 +1880,34 @@ public:
 
     std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }
 
-    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override
+    /** The size of the largest witness, without the number of its elements, over the leaves of
+     *  one kind or, with no kind given, over all leaves. Nothing if there is no such leaf. */
+    std::optional<int64_t> MaxWitnessSize(bool use_max_sig, std::optional<common::P2MRLeaf> kind) const
     {
-        // The leaf that is the most expensive to spend with. Which one a spender uses is not
-        // known here.
-        int64_t max_size{0};
+        std::optional<int64_t> max_size;
         for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            const bool slhdsa{dynamic_cast<const SLHDescriptor*>(m_subdescriptor_args[pos].get()) != nullptr};
+            if (kind && slhdsa != (*kind == common::P2MRLeaf::SLHDSA)) continue;
             const auto sat_size{m_subdescriptor_args[pos]->MaxSatSize(use_max_sig)};
             const auto script_size{m_subdescriptor_args[pos]->ScriptSize()};
             if (!sat_size || !script_size) return {};
             const int64_t control_size{static_cast<int64_t>(P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * m_depths[pos])};
-            max_size = std::max<int64_t>(max_size, *sat_size + GetSizeOfCompactSize(*script_size) + *script_size + GetSizeOfCompactSize(control_size) + control_size);
+            max_size = std::max<int64_t>(max_size.value_or(0), *sat_size + GetSizeOfCompactSize(*script_size) + *script_size + GetSizeOfCompactSize(control_size) + control_size);
         }
         return max_size;
+    }
+
+    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override
+    {
+        // The leaf that is the most expensive to spend with. Which one a spender uses is not
+        // known here.
+        return MaxWitnessSize(use_max_sig, /*kind=*/std::nullopt);
+    }
+
+    std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const override
+    {
+        // The deepest leaf of the kind. A signer takes the least deep one that it has the key of.
+        return MaxWitnessSize(/*use_max_sig=*/true, leaf);
     }
 
     std::optional<int64_t> MaxSatisfactionElems() const override

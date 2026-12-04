@@ -669,6 +669,14 @@ public:
     /** Fetch the inputs and sign with SIGHASH_ALL. */
     //! Whether the P2MR rules apply to the next block. False for a wallet that has no chain.
     bool IsP2MRActive() const { return HaveChain() && chain().isP2MRActive(); }
+
+    /** The kind of leaf that this wallet spends its P2MR outputs through: it signs through no
+     *  other, and it sets the fee of a transaction for the witness of this one. From -p2mrspend. */
+    common::P2MRLeaf m_p2mr_leaf{common::P2MRLeaf::SCHNORR};
+
+    /** That kind of leaf while the P2MR rules are active. Nothing while they are not: a P2MR
+     *  output is then one that this wallet does not spend. */
+    std::optional<common::P2MRLeaf> P2MRSpendLeaf() const { return IsP2MRActive() ? std::optional{m_p2mr_leaf} : std::nullopt; }
     bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Sign the tx given the input coins and sighash. */
     bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const;

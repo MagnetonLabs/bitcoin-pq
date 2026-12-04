@@ -23,6 +23,7 @@ from test_framework.address import (
 )
 from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
+from test_framework.messages import COIN
 from test_framework.key import (
     ECKey,
     compute_xonly_pubkey,
@@ -49,6 +50,10 @@ RPC_WALLET_ERROR = -4
 RPC_WALLET_KEYPOOL_RAN_OUT = -12
 RPC_WALLET_UNLOCK_NEEDED = -13
 PASSPHRASE = "a passphrase"
+FEE_RATE = 10  # sat/vB
+SCHNORR_WITNESS = (64, 34, 33)
+SLHDSA_WITNESS = (7856, 34, 33)
+MAX_STANDARD_TX_WEIGHT = 400_000
 
 
 class P2MRKeys:
@@ -125,6 +130,10 @@ class WalletP2MRTest(BitcoinTestFramework):
         self.test_watch_only_copy()
         self.test_locked_wallet()
         self.test_wallet_from_node_with_deployment_off()
+        self.test_spend_through_schnorr_leaf()
+        self.test_spend_through_slhdsa_leaf()
+        self.test_spend_option()
+        self.test_coins_with_deployment_off()
 
     def test_no_p2mr_until_asked(self):
         self.log.info("A new wallet has no P2MR descriptor and makes no P2MR address")
@@ -440,6 +449,204 @@ class WalletP2MRTest(BitcoinTestFramework):
         # This wallet has no other descriptors.
         assert_raises_rpc_error(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: No bech32 addresses available.", restored.getnewaddress)
         assert_equal(restored.getwalletinfo()["keypoolsize"], KEYPOOL)
+
+    def fund(self, wallet, amounts):
+        """Pay each amount to a new P2MR address of the wallet, in one confirmed transaction."""
+        node = self.nodes[0]
+        addresses = [wallet.getnewaddress("", "p2mr") for _ in amounts]
+        node.get_wallet_rpc(self.default_wallet_name).sendmany("", dict(zip(addresses, amounts)))
+        self.generate(node, 1, sync_fun=self.no_op)
+        return addresses
+
+    def check_fee(self, fee, decoded, fee_rate=FEE_RATE):
+        """The fee is the fee rate times the size that the wallet expected, which is the real size
+        and one byte of witness for each input: the wallet counts a signature with a hash type."""
+        fee_sat = int(abs(fee) * COIN)
+        assert_equal(fee_sat % fee_rate, 0)
+        expected_vsize, vsize = fee_sat // fee_rate, decoded["vsize"]
+        assert vsize <= expected_vsize <= vsize + (len(decoded["vin"]) + 3) // 4, f"the wallet paid for {expected_vsize} vB, the transaction has {vsize} vB"
+
+    def check_witnesses(self, decoded, sizes):
+        """Every input spends a P2MR output through a leaf with a witness of these sizes."""
+        opcode = OP_CHECKSIG if sizes == SCHNORR_WITNESS else OP_CHECKSLHDSA
+        for vin in decoded["vin"]:
+            witness = [bytes.fromhex(item) for item in vin["txinwitness"]]
+            assert_equal(tuple(len(item) for item in witness), sizes)
+            assert_equal(witness[1], bytes(CScript([witness[1][1:33], opcode])))
+
+    def check_wallet_spends(self, wallet, sizes):
+        """Fund, sign, send, replace: every way of making a transaction pays for the leaf that is signed through."""
+        node = self.nodes[0]
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        destination = default.getnewaddress()
+
+        self.log.info("- the fee of a funded transaction is the fee of the signed one")
+        raw = node.createrawtransaction([], {destination: 1})
+        funded = wallet.fundrawtransaction(raw, {"fee_rate": FEE_RATE})
+        signed = wallet.signrawtransactionwithwallet(funded["hex"])
+        assert_equal(signed["complete"], True)
+        decoded = node.decoderawtransaction(signed["hex"])
+        self.check_witnesses(decoded, sizes)
+        self.check_fee(funded["fee"], decoded)
+        assert_equal(node.testmempoolaccept([signed["hex"]])[0]["allowed"], True)
+
+        self.log.info("- change goes to a P2MR address of the wallet")
+        change = decoded["vout"][funded["changepos"]]["scriptPubKey"]["address"]
+        info = wallet.getaddressinfo(change)
+        assert_equal((info["ismine"], info["ischange"], info["witness_version"]), (True, True, 2))
+        for change_type, version in (("bech32", 0), ("bech32m", 1), ("p2mr", 2)):
+            other = wallet.fundrawtransaction(raw, {"fee_rate": FEE_RATE, "change_type": change_type})
+            address = node.decoderawtransaction(other["hex"])["vout"][other["changepos"]]["scriptPubKey"]["address"]
+            assert_equal(wallet.getaddressinfo(address)["witness_version"], version)
+
+        self.log.info("- a payment")
+        txid = wallet.sendtoaddress(address=destination, amount=1, fee_rate=FEE_RATE)
+        sent = wallet.gettransaction(txid=txid, verbose=True)
+        self.check_witnesses(sent["decoded"], sizes)
+        self.check_fee(sent["fee"], sent["decoded"])
+
+        self.log.info("- its replacement")
+        bumped = wallet.bumpfee(txid, {"fee_rate": 3 * FEE_RATE})
+        replacement = wallet.gettransaction(txid=bumped["txid"], verbose=True)
+        self.check_witnesses(replacement["decoded"], sizes)
+        self.check_fee(replacement["fee"], replacement["decoded"], 3 * FEE_RATE)
+        assert_equal(node.getrawmempool(), [bumped["txid"]])
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(wallet.gettransaction(bumped["txid"])["confirmations"], 1)
+
+        self.log.info("- a payment with send")
+        result = wallet.send(outputs=[{destination: 1}], fee_rate=FEE_RATE)
+        assert_equal(result["complete"], True)
+        sent = wallet.gettransaction(txid=result["txid"], verbose=True)
+        self.check_witnesses(sent["decoded"], sizes)
+        self.check_fee(sent["fee"], sent["decoded"])
+
+        self.log.info("- a PSBT that a copy of the wallet without private keys made")
+        path = os.path.join(node.datadir_path, f"p2mr_spend_{len(os.listdir(node.datadir_path))}.dat")
+        wallet.exportwatchonlywallet(path)
+        name = os.path.basename(path)
+        node.restorewallet(name, path)
+        copy = node.get_wallet_rpc(name)
+        assert_equal(copy.getbalance(), wallet.getbalance())
+        psbt = copy.walletcreatefundedpsbt([], [{destination: 1}], 0, {"fee_rate": FEE_RATE})
+        assert_equal(copy.walletprocesspsbt(psbt["psbt"])["complete"], False)
+        processed = wallet.walletprocesspsbt(psbt["psbt"])
+        assert_equal(processed["complete"], True)
+        decoded = node.decoderawtransaction(processed["hex"])
+        self.check_witnesses(decoded, sizes)
+        self.check_fee(psbt["fee"], decoded)
+        change = decoded["vout"][psbt["changepos"]]["scriptPubKey"]["address"]
+        assert_equal((wallet.getaddressinfo(change)["ischange"], wallet.getaddressinfo(change)["witness_version"]), (True, 2))
+        node.sendrawtransaction(processed["hex"])
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(copy.getbalance(), wallet.getbalance())
+        copy.unloadwallet()
+
+    def test_spend_through_schnorr_leaf(self):
+        self.log.info("A wallet spends P2MR coins through the Schnorr leaf, and pays the fee for that leaf")
+        node = self.nodes[0]
+        node.createwallet("p2mr_spend")
+        wallet = node.get_wallet_rpc("p2mr_spend")
+        wallet.createwalletdescriptor("p2mr")
+        self.fund(wallet, [2] * 4)
+        self.check_wallet_spends(wallet, SCHNORR_WITNESS)
+
+        # A wallet that was not given P2MR descriptors pays its change as Bitcoin Core v32.1 does,
+        # for which a P2MR address is one of a type that it has no change addresses of.
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        raw = node.createrawtransaction([], {wallet.getnewaddress("", "p2mr"): 1})
+        funded = default.fundrawtransaction(raw, {"fee_rate": FEE_RATE})
+        change = node.decoderawtransaction(funded["hex"])["vout"][funded["changepos"]]["scriptPubKey"]["address"]
+        assert_equal(default.getaddressinfo(change)["witness_version"], 1)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Transaction needs a change address, but we can't generate it.", default.fundrawtransaction, raw, {"change_type": "p2mr"})
+
+    def test_spend_through_slhdsa_leaf(self):
+        self.log.info("With -p2mrspend=slhdsa the wallet spends through the SLH-DSA leaf, and pays the fee for that leaf")
+        node = self.nodes[0]
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=slhdsa"])
+        node.loadwallet("p2mr_spend")
+        wallet = node.get_wallet_rpc("p2mr_spend")
+        self.check_wallet_spends(wallet, SLHDSA_WITNESS)
+
+        self.log.info("49 inputs with an SLH-DSA signature fit in a transaction, 50 do not")
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        destination = default.getnewaddress()
+        addresses = self.fund(wallet, [Decimal("0.02")] * 50)
+        coins = [{"txid": coin["txid"], "vout": coin["vout"]} for coin in wallet.listunspent(addresses=addresses)]
+        assert_equal(len(coins), 50)
+        result = wallet.sendall(recipients=[destination], inputs=coins[:49], fee_rate=FEE_RATE, add_to_wallet=False)
+        assert_equal(result["complete"], True)
+        decoded = node.decoderawtransaction(result["hex"])
+        assert_equal(len(decoded["vin"]), 49)
+        self.check_witnesses(decoded, SLHDSA_WITNESS)
+        assert MAX_STANDARD_TX_WEIGHT - 8094 < decoded["weight"] <= MAX_STANDARD_TX_WEIGHT
+        accepted = node.testmempoolaccept([result["hex"]])[0]
+        assert_equal(accepted["allowed"], True)
+        self.check_fee(accepted["fees"]["base"], decoded)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Transaction too large", wallet.sendall, recipients=[destination], inputs=coins, fee_rate=FEE_RATE, add_to_wallet=False)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Transaction too large", wallet.walletcreatefundedpsbt, coins, [{destination: Decimal("0.9")}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})
+        # Through the other leaf the same 50 coins are a small transaction.
+        self.restart_node(0)
+        node.loadwallet("p2mr_spend")
+        wallet = node.get_wallet_rpc("p2mr_spend")
+        result = wallet.sendall(recipients=[destination], inputs=coins, fee_rate=FEE_RATE, add_to_wallet=False)
+        decoded = node.decoderawtransaction(result["hex"])
+        self.check_witnesses(decoded, SCHNORR_WITNESS)
+        accepted = node.testmempoolaccept([result["hex"]])[0]
+        assert_equal(accepted["allowed"], True)
+        self.check_fee(accepted["fees"]["base"], decoded)
+
+    def test_spend_option(self):
+        self.log.info("-p2mrspend takes the two kinds of leaf and nothing else")
+        node = self.nodes[0]
+        self.stop_node(0)
+        for value in ("both", "", "SLHDSA"):
+            node.assert_start_raises_init_error([f"-keypool={KEYPOOL}", f"-p2mrspend={value}"], f"Error: Unknown -p2mrspend value '{value}'")
+        self.start_node(0, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=schnorr"])
+        node.loadwallet("p2mr_spend")
+
+    def test_coins_with_deployment_off(self):
+        self.log.info("With the deployment off a wallet counts its P2MR coins and does not spend them")
+        node, node_off = self.nodes
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        restored = node_off.get_wallet_rpc("p2mr_restored")
+        assert_equal(restored.getbalance(), 3)
+        destination = node_off.get_wallet_rpc(self.default_wallet_name).getnewaddress()
+        coins = restored.listunspent()
+        assert_equal(len(coins), 2)
+        for coin in coins:
+            assert_equal(coin["solvable"], False)
+        # As for any coin of Bitcoin Core v32.1 that the wallet has no solving data for.
+        assert_raises_rpc_error(-6, "Missing solving data for estimating transaction size", restored.sendtoaddress, destination, 1)
+        assert_raises_rpc_error(-4, "Not solvable pre-selected input", restored.walletcreatefundedpsbt, [{"txid": coins[0]["txid"], "vout": coins[0]["vout"]}], [{destination: 1}])
+        assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unknown change type 'p2mr'", restored.walletcreatefundedpsbt, [], [{destination: 1}], 0, {"change_type": "p2mr"})
+
+        self.log.info("With the deployment off the change of a wallet that has P2MR descriptors is that of Bitcoin Core v32.1")
+        backup = os.path.join(node.datadir_path, "p2mr_spend.bak")
+        node.get_wallet_rpc("p2mr_spend").backupwallet(backup)
+        node_off.restorewallet("p2mr_spend_off", backup)
+        spend_off = node_off.get_wallet_rpc("p2mr_spend_off")
+        assert_equal(len(mr_descriptors(spend_off)), 2)
+        txid = node_off.get_wallet_rpc(self.default_wallet_name).sendtoaddress(spend_off.getnewaddress(), 1)
+        self.generate(node_off, 1)
+        (coin,) = [coin for coin in spend_off.listunspent() if coin["txid"] == txid]
+        raw = node_off.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {destination: Decimal("0.5")})
+        funded = spend_off.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})
+        change = node_off.decoderawtransaction(funded["hex"])["vout"][funded["changepos"]]["scriptPubKey"]["address"]
+        assert_equal(spend_off.getaddressinfo(change)["witness_version"], 0)
+
+        # The node with the rules spends the coins, through the leaf that -p2mrspend=schnorr names.
+        node.loadwallet("p2mr_imported")
+        wallet = node.get_wallet_rpc("p2mr_imported")
+        txid = wallet.sendall(recipients=[node.get_wallet_rpc(self.default_wallet_name).getnewaddress()], fee_rate=FEE_RATE)["txid"]
+        sent = wallet.gettransaction(txid=txid, verbose=True)
+        assert_equal(len(sent["decoded"]["vin"]), 2)
+        self.check_witnesses(sent["decoded"], SCHNORR_WITNESS)
+        self.check_fee(sent["fee"], sent["decoded"])
+        self.generate(node, 1)
+        assert_equal(wallet.gettransaction(txid)["confirmations"], 1)
+        assert_equal(restored.getbalance(), 0)
 
 
 if __name__ == '__main__':

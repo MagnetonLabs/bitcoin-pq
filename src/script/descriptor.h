@@ -5,6 +5,7 @@
 #ifndef BITCOIN_SCRIPT_DESCRIPTOR_H
 #define BITCOIN_SCRIPT_DESCRIPTOR_H
 
+#include <common/types.h>
 #include <outputtype.h>
 #include <pqkey.h>
 #include <pubkey.h>
@@ -210,6 +211,13 @@ struct Descriptor {
 
     /** Get the maximum size number of stack elements for satisfying this descriptor. */
     virtual std::optional<int64_t> MaxSatisfactionElems() const = 0;
+
+    /** Get the maximum size of a satisfaction of a P2MR (BIP 360) output through a leaf of one
+     *  kind, in weight units. MaxSatisfactionWeight() is for the largest leaf of any kind.
+     *
+     * @return Nothing for a descriptor that is not mr(), and for a tree without such a leaf.
+     */
+    virtual std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const { return {}; }
 
     /** Return all (extended) public keys for this descriptor, including any from subdescriptors.
      *

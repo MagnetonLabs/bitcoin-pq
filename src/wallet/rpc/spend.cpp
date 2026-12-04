@@ -121,7 +121,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     }
 
     CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->IsP2MRActive());
 
     UniValue result(UniValue::VOBJ);
 
@@ -545,7 +545,7 @@ CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransact
             if (options.exists("changeAddress") || options.exists("change_address")) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot specify both change address and address type options");
             }
-            if (std::optional<OutputType> parsed = ParseOutputType(options["change_type"].get_str())) {
+            if (std::optional<OutputType> parsed = ParseWalletOutputType(wallet, options["change_type"].get_str())) {
                 coinControl.m_change_type.emplace(parsed.value());
             } else {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown change type '%s'", options["change_type"].get_str()));

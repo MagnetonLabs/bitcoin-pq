@@ -203,6 +203,41 @@ BOOST_AUTO_TEST_CASE(sizes)
     BOOST_CHECK_EQUAL(*schnorr_only->MaxSatisfactionWeight(/*use_max_sig=*/true), 66 + 35 + 34);
 }
 
+BOOST_AUTO_TEST_CASE(sizes_by_kind_of_leaf)
+{
+    using common::P2MRLeaf;
+    FlatSigningProvider keys;
+    const std::string k2{"669b8afcec803a0d323e9a17f3ea8e68e8abe5a278020a929adbec52421adbd0"};
+    // A Schnorr signature with a hash type byte (1 + 65), or an SLH-DSA signature with one
+    // (3 + 7857); the leaf script (1 + 34); the control block (1 + 33).
+    const auto desc{ParseOne(FIXED, keys)};
+    BOOST_CHECK_EQUAL(*desc->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR), 66 + 35 + 34);
+    BOOST_CHECK_EQUAL(*desc->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA), 7860 + 35 + 34);
+
+    // Of several leaves of a kind the deepest one counts: 32 bytes of control block a level.
+    const auto deeper{ParseOne("mr({pk(" + K + "),{pk(" + k2 + "),slh(" + H + ")}})", keys)};
+    BOOST_CHECK_EQUAL(*deeper->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR), 66 + 35 + 34 + 32);
+    BOOST_CHECK_EQUAL(*deeper->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA), 7860 + 35 + 34 + 32);
+    const auto schnorr_deeper{ParseOne("mr({slh(" + H + "),{pk(" + K + "),{pk(" + k2 + "),slh(" + k2 + ")}}})", keys)};
+    BOOST_CHECK_EQUAL(*schnorr_deeper->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR), 66 + 35 + 34 + 64);
+    BOOST_CHECK_EQUAL(*schnorr_deeper->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA), 7860 + 35 + 34 + 64);
+    BOOST_CHECK_EQUAL(*schnorr_deeper->MaxSatisfactionWeight(/*use_max_sig=*/true), 7860 + 35 + 34 + 64);
+
+    // A tree without a leaf of the kind is not spent through that kind.
+    const auto schnorr_only{ParseOne("mr({pk(" + K + "),pk(" + k2 + ")})", keys)};
+    BOOST_CHECK_EQUAL(*schnorr_only->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR), 66 + 35 + 34);
+    BOOST_CHECK(!schnorr_only->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA));
+    const auto slhdsa_only{ParseOne("mr({slh(" + H + "),slh(" + k2 + ")})", keys)};
+    BOOST_CHECK(!slhdsa_only->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR));
+    BOOST_CHECK_EQUAL(*slhdsa_only->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA), 7860 + 35 + 34);
+
+    // Other outputs have no leaf of either kind.
+    const auto taproot{ParseOne("tr(" + K + ",pk(" + k2 + "))", keys)};
+    BOOST_CHECK(taproot->MaxSatisfactionWeight(/*use_max_sig=*/true));
+    BOOST_CHECK(!taproot->MaxP2MRSatisfactionWeight(P2MRLeaf::SCHNORR));
+    BOOST_CHECK(!taproot->MaxP2MRSatisfactionWeight(P2MRLeaf::SLHDSA));
+}
+
 BOOST_AUTO_TEST_CASE(not_parsable)
 {
     const std::string xonly2{"669b8afcec803a0d323e9a17f3ea8e68e8abe5a278020a929adbec52421adbd0"};
