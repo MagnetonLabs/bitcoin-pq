@@ -12,6 +12,7 @@
 #include <test/fuzz/util.h>
 #include <uint256.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -223,8 +224,10 @@ FUZZ_TARGET(p2mr_spend)
     assert(!valid_pq || valid_p2mr);
     assert(!valid_p2mr || valid_before);
     // Without the rules the output is a witness program of an undefined version: any witness spends it,
-    // unless the program is zero, which is false as a stack element.
-    assert(valid_before == !merkle_root.IsNull());
+    // unless the program is false as a stack element (all zero bytes, or negative zero).
+    const std::vector<unsigned char> program{ToByteVector(merkle_root)};
+    const bool program_is_true{std::any_of(program.begin(), program.end() - 1, [](unsigned char byte) { return byte != 0; }) || (program.back() != 0 && program.back() != 0x80)};
+    assert(valid_before == program_is_true);
     // SCRIPT_VERIFY_SLHDSA does nothing without SCRIPT_VERIFY_P2MR.
     assert(verify(base | SCRIPT_VERIFY_SLHDSA) == valid_before);
 }

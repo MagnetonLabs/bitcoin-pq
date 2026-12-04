@@ -541,10 +541,20 @@ BOOST_AUTO_TEST_CASE(annex_and_codeseparator)
 
 BOOST_AUTO_TEST_CASE(signatures_bound_to_leaf_and_input)
 {
-    // The signature message commits to the leaf script.
+    // The signature message commits to the leaf script. The two leaves are in one tree and spend the
+    // same output, so the leaf is the only thing that differs between the two messages.
     P2MRSpend spend{CheckSLHDSAScript(Key().PubKey())};
-    P2MRSpend other_leaf{ToBytes(CScript() << Key().PubKey() << OP_CHECKSLHDSA << OP_1 << OP_DROP)};
-    spend.CheckInvalid({other_leaf.Sign(Key())}, SCRIPT_ERR_SLHDSA_SIG, "signature for another leaf with the same key");
+    {
+        P2MRSpend leaf_a{spend.script};
+        P2MRSpend leaf_b{ToBytes(CScript() << OP_1 << OP_DROP << Key().PubKey() << OP_CHECKSLHDSA)};
+        leaf_a.sibling = leaf_b.leaf_hash;
+        leaf_b.sibling = leaf_a.leaf_hash;
+        leaf_a.prevout.scriptPubKey = leaf_b.prevout.scriptPubKey = CScript() << OP_2 << ToByteVector(ComputeTapbranchHash(leaf_a.leaf_hash, leaf_b.leaf_hash));
+        leaf_a.CheckValid({leaf_a.Sign(Key())}, "first leaf");
+        leaf_b.CheckValid({leaf_b.Sign(Key())}, "second leaf");
+        leaf_a.CheckInvalid({leaf_b.Sign(Key())}, SCRIPT_ERR_SLHDSA_SIG, "signature for the other leaf of the tree");
+        leaf_b.CheckInvalid({leaf_a.Sign(Key())}, SCRIPT_ERR_SLHDSA_SIG, "signature for the other leaf of the tree");
+    }
 
     // With SIGHASH_NONE | SIGHASH_ANYONECANPAY it still commits to the input that is spent.
     const uint8_t hash_type{SIGHASH_NONE | SIGHASH_ANYONECANPAY};

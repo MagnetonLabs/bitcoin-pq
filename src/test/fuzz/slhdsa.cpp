@@ -43,14 +43,20 @@ FUZZ_TARGET(slhdsa)
     const Signed& s{GetSigned()};
 
     if (provider.ConsumeBool()) {
-        // Arbitrary inputs of arbitrary sizes: must not crash, and must not verify. Finding an input that
-        // does verify would be a forgery.
+        // Arbitrary inputs of arbitrary sizes: must not crash. Inputs of a wrong size must not verify.
+        // Inputs of the right sizes can be a valid signature that the corpus took from somewhere else
+        // (a test vector), so the only thing asserted for them is that the answer does not change.
         const auto pk{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, slhdsa::PUBLIC_KEY_SIZE + 1))};
         const auto ctx{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, slhdsa::MAX_CONTEXT_SIZE + 1))};
         const auto msg{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 128))};
         const auto sig{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, slhdsa::SIGNATURE_SIZE + 1))};
-        assert(!slhdsa::Verify(msg, sig, pk, ctx));
-        assert(!slhdsa::VerifyInternal(msg, sig, pk));
+        const bool right_sizes{pk.size() == slhdsa::PUBLIC_KEY_SIZE && sig.size() == slhdsa::SIGNATURE_SIZE};
+        const bool valid{slhdsa::Verify(msg, sig, pk, ctx)};
+        const bool valid_internal{slhdsa::VerifyInternal(msg, sig, pk)};
+        assert(!valid || (right_sizes && ctx.size() <= slhdsa::MAX_CONTEXT_SIZE));
+        assert(!valid_internal || right_sizes);
+        assert(valid == slhdsa::Verify(msg, sig, pk, ctx));
+        assert(valid_internal == slhdsa::VerifyInternal(msg, sig, pk));
         return;
     }
 
