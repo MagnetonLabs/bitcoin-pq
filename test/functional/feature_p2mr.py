@@ -167,7 +167,8 @@ class P2MRTest(BitcoinTestFramework):
             assert_equal(info["isvalid"], True)
             assert_equal(info["address"], address)
             assert_equal(info["scriptPubKey"], tree.scriptPubKey.hex())
-            assert_equal(info["isscript"], True)
+            # The same fields as for any other witness program that the wallet cannot solve.
+            assert "isscript" not in info
             assert_equal(info["iswitness"], True)
             assert_equal(info["witness_version"], 2)
             assert_equal(info["witness_program"], tree.merkle_root.hex())
