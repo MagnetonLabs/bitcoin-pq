@@ -88,6 +88,42 @@ void CollectLeaves(const UniValue& tree, std::map<int, const UniValue*>& leaves)
         leaves[tree["id"].getInt<int>()] = &tree;
     }
 }
+
+using valtype = std::vector<unsigned char>;
+
+struct SpendResult {
+    bool ok;
+    ScriptError err;
+};
+
+//! Verify the spend of an output with the given scriptPubKey by a transaction with one input and one output.
+SpendResult Spend(const CScript& script_pubkey, const CScript& script_sig, const std::vector<valtype>& witness, script_verify_flags flags)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+    tx.vin[0].scriptSig = script_sig;
+    tx.vin[0].scriptWitness.stack = witness;
+    tx.vout.emplace_back(CAmount{1}, CScript() << OP_TRUE);
+    ScriptError err;
+    const bool ok{VerifyInput(tx, {CTxOut{CAmount{1000}, script_pubkey}}, 0, flags, err)};
+    return {ok, err};
+}
+
+CScript P2MRScript(const uint256& merkle_root) { return CScript() << OP_2 << ToByteVector(merkle_root); }
+
+valtype ControlBlock(uint8_t control_byte, const std::vector<uint256>& path)
+{
+    valtype control{control_byte};
+    for (const auto& node : path) control.insert(control.end(), node.begin(), node.end());
+    return control;
+}
+
+uint256 MerkleRoot(uint8_t leaf_version, const valtype& script, const std::vector<uint256>& path)
+{
+    uint256 node{ComputeTapleafHash(leaf_version, script)};
+    for (const auto& sibling : path) node = ComputeTapbranchHash(node, sibling);
+    return node;
+}
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(p2mr_tests, BasicTestingSetup)
@@ -288,6 +324,151 @@ BOOST_AUTO_TEST_CASE(p2mr_witness_standardness)
     BOOST_CHECK(!is_standard(1, {script, control_depth_zero}));
     BOOST_CHECK(!is_standard(1, {item, script, control_depth_zero}));
     BOOST_CHECK(!is_standard(1, {item, item, item, script, control_depth_zero}));
+}
+
+BOOST_AUTO_TEST_CASE(control_block_sizes)
+{
+    // A leaf with an unknown leaf version, so that the script is not executed at any depth.
+    const valtype script{OP_RETURN};
+    for (size_t depth{0}; depth <= 130; ++depth) {
+        std::vector<uint256> path;
+        for (size_t i{0}; i < depth; ++i) path.emplace_back(static_cast<uint8_t>(i + 1));
+        const CScript script_pubkey{P2MRScript(MerkleRoot(0xc2, script, path))};
+        const valtype control{ControlBlock(0xc3, path)};
+
+        const auto spend{Spend(script_pubkey, {}, {script, control}, P2MR_CONSENSUS_FLAGS)};
+        if (depth <= 128) {
+            BOOST_CHECK_MESSAGE(spend.ok, depth);
+        } else {
+            BOOST_CHECK_MESSAGE(!spend.ok && spend.err == SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE, depth);
+        }
+        BOOST_CHECK(Spend(script_pubkey, {}, {script, control}, PRE_P2MR_CONSENSUS_FLAGS).ok);
+
+        // Sizes that are not 1 + 32 * m.
+        for (const int delta : {-1, 1, 31, 33}) {
+            valtype resized{control};
+            resized.resize(resized.size() + delta, 0);
+            if ((resized.size() - 1) % 32 == 0) continue;
+            const auto bad_size{Spend(script_pubkey, {}, {script, resized}, P2MR_CONSENSUS_FLAGS)};
+            BOOST_CHECK_MESSAGE(!bad_size.ok && bad_size.err == SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE, depth);
+            BOOST_CHECK(Spend(script_pubkey, {}, {script, resized}, PRE_P2MR_CONSENSUS_FLAGS).ok);
+        }
+
+        // The lowest bit of the control byte must be set at every depth.
+        const auto bad_byte{Spend(script_pubkey, {}, {script, ControlBlock(0xc2, path)}, P2MR_CONSENSUS_FLAGS)};
+        BOOST_CHECK_MESSAGE(!bad_byte.ok && bad_byte.err == (depth <= 128 ? SCRIPT_ERR_P2MR_WRONG_CONTROL_BYTE : SCRIPT_ERR_TAPROOT_WRONG_CONTROL_SIZE), depth);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(branch_is_not_a_leaf)
+{
+    // The two child hashes of a branch, given as the script of a leaf at depth zero, do not
+    // open the commitment for any leaf version: leaves and branches are hashed with different tags.
+    const uint256 left{ComputeTapleafHash(0xc0, valtype{OP_TRUE})}, right{ComputeTapleafHash(0xc0, valtype{OP_2})};
+    const CScript script_pubkey{P2MRScript(ComputeTapbranchHash(left, right))};
+    for (const auto& [first, second] : {std::pair{left, right}, std::pair{right, left}}) {
+        valtype children{first.begin(), first.end()};
+        children.insert(children.end(), second.begin(), second.end());
+        for (int leaf_version{0}; leaf_version < 256; leaf_version += 2) {
+            const auto spend{Spend(script_pubkey, {}, {children, ControlBlock(leaf_version | 1, {})}, P2MR_CONSENSUS_FLAGS)};
+            BOOST_CHECK_MESSAGE(!spend.ok && spend.err == SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH, leaf_version);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(other_programs_unchanged)
+{
+    // The P2MR flag changes nothing for a P2SH-wrapped version 2 program of 32 bytes, for
+    // version 2 programs of other sizes, or for programs of other versions.
+    const valtype script{OP_RETURN};
+    const uint256 merkle_root{MerkleRoot(0xc0, script, {uint256::ONE})};
+    const CScript native{P2MRScript(merkle_root)};
+    const std::vector<std::vector<valtype>> witnesses{
+        {},
+        {valtype{}},
+        {valtype{0x01}},
+        {script, valtype{0xc0}},
+        {script, valtype{0x50}},
+        {script, ControlBlock(0xc1, {uint256::ONE})},
+        {script, ControlBlock(0xc1, {uint256::ONE}), valtype{0x50}},
+        {valtype(600, 1), valtype(5000, 2)},
+    };
+
+    std::vector<std::pair<CScript, CScript>> outputs; // scriptPubKey and the scriptSig that spends it
+    outputs.emplace_back(GetScriptForDestination(ScriptHash(native)), CScript() << ToByteVector(native));
+    for (const size_t size : {2, 20, 31, 33, 40}) outputs.emplace_back(CScript() << OP_2 << valtype(size, 0x42), CScript());
+    outputs.emplace_back(CScript() << OP_3 << ToByteVector(merkle_root), CScript());
+    outputs.emplace_back(CScript() << OP_16 << ToByteVector(merkle_root), CScript());
+    outputs.emplace_back(CScript() << OP_1 << valtype(31, 1), CScript());
+
+    for (const auto& [script_pubkey, script_sig] : outputs) {
+        for (const auto& witness : witnesses) {
+            for (const auto& flags : {PRE_P2MR_CONSENSUS_FLAGS, STANDARD_SCRIPT_VERIFY_FLAGS, MANDATORY_SCRIPT_VERIFY_FLAGS}) {
+                const auto without{Spend(script_pubkey, script_sig, witness, flags)};
+                const auto with{Spend(script_pubkey, script_sig, witness, flags | SCRIPT_VERIFY_P2MR)};
+                BOOST_CHECK(without.ok == with.ok && without.err == with.err);
+            }
+        }
+    }
+
+    for (const auto& witness : witnesses) {
+        // Without the flag every witness is valid for the native output...
+        BOOST_CHECK(Spend(native, {}, witness, PRE_P2MR_CONSENSUS_FLAGS).ok);
+        // ...and a scriptSig that is not empty is invalid with and without it.
+        const auto with{Spend(native, CScript() << OP_TRUE, witness, P2MR_CONSENSUS_FLAGS)};
+        const auto without{Spend(native, CScript() << OP_TRUE, witness, PRE_P2MR_CONSENSUS_FLAGS)};
+        BOOST_CHECK(!with.ok && !without.ok && with.err == without.err);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(tapscript_rules_in_leaves)
+{
+    const uint256 sibling{uint256::ONE};
+    const auto spend_leaf = [&](const valtype& script, std::vector<valtype> stack, script_verify_flags flags = P2MR_CONSENSUS_FLAGS) {
+        stack.push_back(script);
+        stack.push_back(ControlBlock(0xc1, {sibling}));
+        return Spend(P2MRScript(MerkleRoot(0xc0, script, {sibling})), {}, stack, flags);
+    };
+
+    // OP_SUCCESSx makes the script valid, whatever follows it.
+    const valtype op_success{0x50, 0xff, 0x4c};
+    BOOST_CHECK(spend_leaf(op_success, {}).ok);
+    auto spend{spend_leaf(op_success, {}, P2MR_CONSENSUS_FLAGS | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS)};
+    BOOST_CHECK(!spend.ok && spend.err == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS);
+
+    // Every signature check with a signature that is not empty costs 50 units of a budget of
+    // 50 + the size of the serialized witness.
+    for (const int checks : {1, 2, 3, 10}) {
+        valtype script;
+        for (int i{0}; i < checks; ++i) script.insert(script.end(), {0x01, 0x01, OP_CHECKSIGVERIFY}); // unknown public key type
+        script.push_back(OP_1);
+        std::vector<valtype> stack(checks, valtype{0x01});
+        std::vector<valtype> witness{stack};
+        witness.push_back(script);
+        witness.push_back(ControlBlock(0xc1, {sibling}));
+        const int64_t budget{static_cast<int64_t>(::GetSerializeSize(witness)) + 50};
+        BOOST_REQUIRE_LT(budget, 150);
+        spend = spend_leaf(script, stack);
+        if (50 * checks <= budget) {
+            BOOST_CHECK_MESSAGE(spend.ok, checks);
+        } else {
+            BOOST_CHECK_MESSAGE(!spend.ok && spend.err == SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT, checks);
+        }
+    }
+
+    // Stack element of more than 520 bytes.
+    spend = spend_leaf({OP_DROP, OP_1}, {valtype(521, 0)});
+    BOOST_CHECK(!spend.ok && spend.err == SCRIPT_ERR_PUSH_SIZE);
+    BOOST_CHECK(spend_leaf({OP_DROP, OP_1}, {valtype(520, 0)}).ok);
+    // More than 1000 stack elements.
+    spend = spend_leaf({OP_1}, std::vector<valtype>(1001, valtype{}));
+    BOOST_CHECK(!spend.ok && spend.err == SCRIPT_ERR_STACK_SIZE);
+    // OP_CHECKMULTISIG is disabled.
+    spend = spend_leaf({OP_0, OP_0, OP_0, OP_CHECKMULTISIG}, {});
+    BOOST_CHECK(!spend.ok && spend.err == SCRIPT_ERR_TAPSCRIPT_CHECKMULTISIG);
+    // Exactly one element must be left on the stack.
+    spend = spend_leaf({OP_1, OP_1}, {});
+    BOOST_CHECK(!spend.ok && spend.err == SCRIPT_ERR_CLEANSTACK);
 }
 
 BOOST_AUTO_TEST_CASE(pq_deployment_only_changeable_on_regtest)

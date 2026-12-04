@@ -6,7 +6,8 @@
 
 Node 0 enforces the post-quantum deployment ("pq"), which is always active on
 regtest. Node 1 has the deployment turned off, so a P2MR output is an undefined
-witness program for it. The two nodes are not connected.
+witness program for it. Node 2 activates the deployment through version bits
+signalling. The nodes are not connected.
 """
 
 from test_framework.address import (
@@ -23,6 +24,7 @@ from test_framework.key import (
     sign_schnorr,
 )
 from test_framework.messages import (
+    COIN,
     COutPoint,
     CTransaction,
     CTxIn,
@@ -48,6 +50,10 @@ from test_framework.util import (
 from test_framework.wallet import MiniWallet
 
 PQ_OFF = "-vbparams=pq:-2:9223372036854775807"
+# Signalling starts at once. On regtest the deployment then locks in at height 432 and its
+# rules apply from block 576 on.
+PQ_SIGNALLED = "-vbparams=pq:0:9223372036854775807"
+PQ_ACTIVATION_HEIGHT = 576
 AMOUNT = 100_000
 FEE = 1_000
 UNKNOWN_LEAF_VERSION = 0xc2
@@ -67,10 +73,11 @@ ERR_UNDEFINED_WITNESS_VERSION = "Witness version reserved for soft-fork upgrades
 
 class P2MRTest(BitcoinTestFramework):
     def set_test_params(self):
-        self.num_nodes = 2
+        self.num_nodes = 3
         self.extra_args = [
             ["-acceptnonstdtxn=0"],
             ["-acceptnonstdtxn=0", PQ_OFF],
+            ["-acceptnonstdtxn=0", PQ_SIGNALLED],
         ]
 
     def setup_network(self):
@@ -341,6 +348,32 @@ class P2MRTest(BitcoinTestFramework):
         self.check_mempool_rejected(node, tx, "bad-txns-nonstandard-inputs")
         self.check_block_accepted(node, tx)
 
+    def test_mixed_inputs(self, node, wallet, tree, keys):
+        self.log.info("A P2MR output is spent together with an output of another type")
+        utxo = self.fund(wallet, node, tree.scriptPubKey)
+        self.generate(wallet, 1, sync_fun=self.no_op)
+        other = wallet.get_utxo()
+        other_prevout = CTxOut(int(other["value"] * COIN), wallet.get_output_script())
+
+        leaf = tree.leaves["a"]
+        tx = self.spend(wallet, utxo)
+        tx.vin.append(CTxIn(COutPoint(int(other["txid"], 16), other["vout"])))
+        tx.vout[0].nValue += other_prevout.nValue
+        wallet.sign_tx(tx)
+        # The wallet uses one witness object for all inputs.
+        tx.wit.vtxinwit[0] = CTxInWitness()
+
+        def sign(spent_outputs):
+            sighash = TaprootSignatureHash(tx, spent_outputs, SIGHASH_DEFAULT, 0, scriptpath=True, leaf_script=leaf.script, leaf_ver=leaf.version, codeseparator_pos=0xffffffff)
+            return sign_schnorr(keys["a"], sighash)
+
+        self.log.info("- the signature must commit to every spent output")
+        tx.wit.vtxinwit[0].scriptWitness.stack = [sign([utxo[1], utxo[1]]), leaf.script, p2mr_control_block(leaf)]
+        self.check_invalid(node, tx, ERR_SIG)
+
+        tx.wit.vtxinwit[0].scriptWitness.stack = [sign([utxo[1], other_prevout]), leaf.script, p2mr_control_block(leaf)]
+        self.check_standard(node, wallet, tx)
+
     def test_signrawtransaction(self, tree, keys):
         self.log.info("signrawtransactionwithkey keeps the witness of a P2MR input while the rules are active")
         leaf = tree.leaves["a"]
@@ -380,6 +413,52 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(res["errors"][0]["witness"], [])
         assert_equal(node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
 
+    def test_activation(self, node, wallet, tree, keys):
+        self.log.info("The rules apply from the activation height on, in blocks and in the mempool")
+
+        def pq():
+            return node.getdeploymentinfo()["deployments"]["pq"]
+
+        leaf = tree.leaves["a"]
+        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(3)]
+        self.generate(wallet, PQ_ACTIVATION_HEIGHT - 2 - node.getblockcount(), sync_fun=self.no_op)
+        valid = self.spend(wallet, utxos[0])
+        self.set_witness(valid, [self.sign(valid, utxos[0], leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)])
+
+        self.log.info("- two blocks before: not relayed, and any witness is valid in the next block")
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 2)
+        assert_equal((pq()["active"], pq()["bip9"]["status"], pq()["bip9"]["status_next"]), (False, "locked_in", "locked_in"))
+        self.check_mempool_rejected(node, valid, "bad-txns-nonstandard-inputs")
+        self.check_block_accepted(node, self.spend(wallet, utxos[1], [b"\x01"]))
+
+        self.log.info("- one block before: the mempool applies the rules of the next block")
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 1)
+        # "active" and "status_next" describe the next block, "status" and "script_flags" the tip.
+        assert_equal((pq()["active"], pq()["bip9"]["status"], pq()["bip9"]["status_next"]), (True, "locked_in", "active"))
+        assert "P2MR" not in node.getdeploymentinfo()["script_flags"]
+        invalid = self.spend(wallet, utxos[2], [b"\x01"])
+        self.check_invalid(node, invalid, ERR_WITNESS_SIZE, mempool_reason="bad-witness-nonstandard")
+        assert_equal(node.sendrawtransaction(valid.serialize().hex()), valid.txid_hex)
+
+        self.log.info("- the first block with the rules")
+        blockhash = self.generate(wallet, 1, sync_fun=self.no_op)[0]
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT)
+        assert_equal((pq()["active"], pq()["bip9"]["status"]), (True, "active"))
+        assert "P2MR" in node.getdeploymentinfo()["script_flags"]
+        assert valid.txid_hex in node.getblock(blockhash)["tx"]
+
+        self.log.info("- the same after that block is disconnected")
+        node.invalidateblock(blockhash)
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 1)
+        assert valid.txid_hex in node.getrawmempool()
+        self.check_mempool_rejected(node, invalid, "bad-witness-nonstandard")
+        # The block that was rejected above is still invalid.
+        assert_equal(self.submit_block(node, [invalid])[1], "duplicate-invalid")
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 1)
+        node.reconsiderblock(blockhash)
+        assert_equal(node.getbestblockhash(), blockhash)
+        assert_equal(node.getrawmempool(), [])
+
     def run_test(self):
         wallets = self.wallets = [MiniWallet(node) for node in self.nodes]
 
@@ -402,8 +481,10 @@ class P2MRTest(BitcoinTestFramework):
         self.test_invalid_spends(self.nodes[0], wallets[0], tree, keys)
         self.test_nonstandard_spends(self.nodes[0], wallets[0], tree, keys)
         self.test_depth_zero(self.nodes[0], wallets[0], keys)
+        self.test_mixed_inputs(self.nodes[0], wallets[0], tree, keys)
         self.test_pq_off(self.nodes[1], wallets[1], tree, keys)
         self.test_signrawtransaction(tree, keys)
+        self.test_activation(self.nodes[2], wallets[2], tree, keys)
 
 
 if __name__ == '__main__':
