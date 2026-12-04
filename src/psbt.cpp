@@ -576,8 +576,8 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
         return false;
     }
     const CMutableTransaction& tx = *unsigned_tx;
-    // The two flags only change the result for an input that spends a P2MR output.
-    const script_verify_flags flags{p2mr_active ? STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA : STANDARD_SCRIPT_VERIFY_FLAGS};
+    // p2mr_active only changes the result for an input that spends a P2MR output.
+    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active)};
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
@@ -682,6 +682,12 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
         require_witness_sig = true;
     } else {
         return util::Unexpected{PSBTError::MISSING_INPUTS};
+    }
+
+    // Nothing here can sign for a P2MR output. A final witness that did not pass the check above
+    // is invalid, and the code below would take it as it is.
+    if (options.p2mr_active && utxo.scriptPubKey.IsPayToMerkleRoot() && PSBTInputSigned(input)) {
+        return util::Unexpected{PSBTError::INCOMPLETE};
     }
 
     // Get the sighash type

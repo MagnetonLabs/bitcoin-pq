@@ -552,6 +552,8 @@ public:
     bool IsWitnessProgram(int& version, std::vector<unsigned char>& program) const;
 
     bool IsPayToTaproot() const;
+    /** Whether this is a P2MR output (BIP 360): witness version 2 with a 32-byte program. */
+    bool IsPayToMerkleRoot() const;
 
     /** Called by IsStandardTx and P2SH/BIP62 VerifyScript (which makes it consensus-critical). */
     bool IsPushOnly(const_iterator pc) const;

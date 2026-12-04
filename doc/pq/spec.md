@@ -35,7 +35,9 @@ block's consensus flags. The second has no effect without the first.
 The rules are a soft fork: every spend that is valid with them is valid without them. While the
 deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 
-* a P2MR output is a witness program of an undefined version, spendable by anyone by consensus;
+* a P2MR output is a witness program of an undefined version, spendable by anyone by consensus
+  (unless its program is false as a stack element, that is all zero bytes or 31 zero bytes and
+  `0x80`: such an output cannot be spent before or after activation);
 * spending one is non-standard and rejected from the mempool with `bad-txns-nonstandard-inputs`;
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
@@ -101,8 +103,9 @@ names the script error it produces.
 
 Signatures in a P2MR leaf script use the BIP 342 signature message unchanged, with the `TapLeaf`
 hash from step 7, key version 0 and the annex from step 3. The message commits to the scriptPubKey
-of every spent output, so a signature made for a P2MR output is not valid for a Taproot output
-with the same leaf, or the reverse.
+of the output it spends (with `SIGHASH_ANYONECANPAY`) or of every spent output (without), so a
+signature made for a P2MR output is not valid for a Taproot output with the same leaf, or the
+reverse.
 
 ### Policy
 
@@ -114,25 +117,44 @@ While the deployment is active:
   is reserved for future rules and could carry any number of unused witness elements;
 * a spend of a leaf version other than `0xc0` is non-standard
   (`SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION`);
-* for leaf version `0xc0`, initial stack elements larger than 80 bytes are non-standard.
+* for leaf version `0xc0`, initial stack elements larger than 80 bytes are non-standard, except
+  the two sizes of an SLH-DSA signature (part 2).
 
 P2MR outputs are standard to create on every network, as outputs of undefined witness versions
 already are in Bitcoin Core v32.1.
 
 ### Not provided yet
 
-The wallet does not create, track or sign for P2MR outputs, and no RPC signs for one. While the
-deployment is active, an input that spends a P2MR output and already has its witness is checked
-against these rules and left as it is by:
+The wallet does not create addresses for P2MR outputs and does not sign for them, and no RPC signs
+for one. As for any address, a wallet can pay to a P2MR address it is given and can watch one that
+is imported with `addr()`. While the deployment is active for the next block, an input that spends
+a P2MR output and already has its witness is checked and left as it is by:
 
 * `signrawtransactionwithkey` and `signrawtransactionwithwallet`: a valid witness is kept and the
   input is complete, an invalid one is reported with its script error;
-* `finalizepsbt`, `analyzepsbt`, `descriptorprocesspsbt` and `walletprocesspsbt`: an input whose
-  final witness is valid is complete.
+* `finalizepsbt`, `analyzepsbt`, `descriptorprocesspsbt` and `walletprocesspsbt`: an input is
+  complete if and only if its final witness is valid, whichever way the PSBT carries the spent
+  output;
+* `combinerawtransaction`: the witness of the first given transaction in which the input is valid
+  is kept.
 
-While the deployment is off, all of them treat the input as an undefined witness program, as
-v32.1 does. A PSBT has no fields for an unfinished P2MR input. The graphical interface does not
-pass the state of the deployment and treats these inputs as v32.1 does.
+"Valid" here means that the input passes the script checks of the mempool, the ones a block
+applies and the policy ones. A spend of a leaf version other than `0xc0` is valid in a block and
+is still reported as not complete. The checks on the shape of a witness that the mempool makes
+before running scripts are not applied: a spend with an annex, with a stack element that is too
+large, or of a leaf at depth zero is reported as complete although the mempool rejects it with
+`bad-witness-nonstandard`. `testmempoolaccept` gives the answer of the mempool.
+
+While the deployment is off, all of them treat the input as an undefined witness program, exactly
+as v32.1 does; `combinerawtransaction` removes its witness. `bitcoin-tx` has no access to the state of the deployment and
+always behaves as v32.1 does: its `sign` command removes the witness of a P2MR input. A PSBT has
+no fields for an unfinished P2MR input. The graphical interface does not pass the state of the
+deployment and treats these inputs as v32.1 does.
+
+If the tip moves back over the activation height (a reorganisation of the block before the first
+block with the rules), P2MR spends that were accepted stay in the mempool. They are valid in the
+next block, in which the rules do not apply yet, and a new submission of the same spend is
+rejected as non-standard until the rules apply again.
 
 No program in this repository creates SLH-DSA keys or signatures for transactions. The functions
 exist (`src/crypto/slhdsa.h`, and `test/functional/test_framework/slhdsa.py` for tests), but no RPC

@@ -121,7 +121,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     }
 
     CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->IsP2MRActive());
+    complete = FinalizeAndExtractPSBT(psbtx, mtx);
 
     UniValue result(UniValue::VOBJ);
 
@@ -1647,7 +1647,9 @@ RPCMethod walletprocesspsbt()
 
     if (sign) EnsureWalletIsUnlocked(*pwallet);
 
-    const auto err{wallet.FillPSBT(psbtx, {.sign = sign, .sighash_type = nHashType, .finalize = finalize, .bip32_derivs = bip32derivs}, complete)};
+    // Read once: the answer changes when the tip moves over the activation height.
+    const bool p2mr_active{wallet.IsP2MRActive()};
+    const auto err{wallet.FillPSBT(psbtx, {.sign = sign, .sighash_type = nHashType, .finalize = finalize, .bip32_derivs = bip32derivs, .p2mr_active = p2mr_active}, complete)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }
@@ -1660,7 +1662,7 @@ RPCMethod walletprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, pwallet->IsP2MRActive()));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

@@ -1066,8 +1066,12 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
                 ScriptError serror{SCRIPT_ERR_OK};
                 if (amount == MAX_MONEY && !txin.scriptWitness.IsNull()) {
                     input_errors[i] = _("Missing amount");
-                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA, TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
+                } else if (VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)) {
                     input_errors.erase(i);
+                } else if (!txdata.m_spent_outputs_ready && (serror == SCRIPT_ERR_SCHNORR_SIG_HASHTYPE || serror == SCRIPT_ERR_SLHDSA_SIG_HASHTYPE)) {
+                    // Without every spent output the signature message cannot be built, which the
+                    // interpreter reports as an invalid hash type.
+                    input_errors[i] = Untranslated("Unable to check the signature: an output spent by another input is not known");
                 } else {
                     input_errors[i] = Untranslated(ScriptErrorString(serror));
                 }

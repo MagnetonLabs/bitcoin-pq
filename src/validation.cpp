@@ -1133,12 +1133,8 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    script_verify_flags scriptVerifyFlags{STANDARD_SCRIPT_VERIFY_FLAGS};
-    // The post-quantum rules are only applied once they are active for the next block. Before that, spends of
-    // the output types they define are rejected through SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.
-    if (DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ)) {
-        scriptVerifyFlags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
-    }
+    // The post-quantum rules are only applied once they are active for the next block.
+    const script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ))};
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.

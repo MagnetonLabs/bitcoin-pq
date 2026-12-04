@@ -2226,13 +2226,11 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     return false;
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& fill_options, bool& complete, size_t* n_signed) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& options, bool& complete, size_t* n_signed) const
 {
     if (n_signed) {
         *n_signed = 0;
     }
-    common::PSBTFillOptions options{fill_options};
-    options.p2mr_active = IsP2MRActive();
     LOCK(cs_wallet);
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {

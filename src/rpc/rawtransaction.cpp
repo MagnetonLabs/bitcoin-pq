@@ -219,7 +219,6 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         throw JSONRPCPSBTError(common::PSBTError::INVALID_TX);
     }
     const PrecomputedTransactionData& txdata = *txdata_res;
-    const bool p2mr_active{P2MRActive(context)};
 
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
         if (PSBTInputSigned(psbtx.inputs.at(i))) {
@@ -231,7 +230,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
         // Only error for mismatching sighash types as it is critical that the sighash to sign with matches the PSBT's
-        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize, .p2mr_active = p2mr_active}, /*out_sigdata=*/nullptr);
+        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize}, /*out_sigdata=*/nullptr);
         if (!sign_result.has_value() && sign_result.error() == common::PSBTError::SIGHASH_MISMATCH) {
             throw JSONRPCPSBTError(common::PSBTError::SIGHASH_MISMATCH);
         }
@@ -697,6 +696,8 @@ static RPCMethod combinerawtransaction()
         view.SetBackend(CoinsViewEmpty::Get()); // switch back to avoid locking mempool for too long
     }
 
+    const bool p2mr_active{P2MRActive(request.context)};
+
     // Use CTransaction for the constant parts of the
     // transaction to avoid rehashing.
     const CTransaction txConst(mergedTx);
@@ -707,6 +708,31 @@ static RPCMethod combinerawtransaction()
         if (coin.IsSpent()) {
             throw JSONRPCError(RPC_VERIFY_ERROR, "Input not found or already spent");
         }
+
+        if (p2mr_active && coin.out.scriptPubKey.IsPayToMerkleRoot()) {
+            // The code below cannot merge the witnesses of a P2MR input and would remove them.
+            // Take the witness of the first transaction in which this input is valid.
+            txin.scriptWitness.SetNull();
+            for (const CMutableTransaction& txv : txVariants) {
+                if (txv.vin.size() <= i) continue;
+                // A signature for this input commits to every spent output, which are not all known here.
+                PrecomputedTransactionData txdata;
+                std::vector<CTxOut> spent_outputs;
+                for (const CTxIn& in : txv.vin) {
+                    const Coin& spent{view.AccessCoin(in.prevout)};
+                    if (spent.IsSpent()) break;
+                    spent_outputs.push_back(spent.out);
+                }
+                if (spent_outputs.size() != txv.vin.size()) break;
+                txdata.Init(txv, std::move(spent_outputs), /*force=*/true);
+                if (VerifyScript(txv.vin[i].scriptSig, coin.out.scriptPubKey, &txv.vin[i].scriptWitness, StandardScriptVerifyFlags(p2mr_active), MutableTransactionSignatureChecker(&txv, i, coin.out.nValue, txdata, MissingDataBehavior::FAIL))) {
+                    txin.scriptWitness = txv.vin[i].scriptWitness;
+                    break;
+                }
+            }
+            continue;
+        }
+
         SignatureData sigdata;
 
         // ... and merge in other signatures:

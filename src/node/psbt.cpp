@@ -131,8 +131,14 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, bool p2mr_active)
             PSBTInput& input = psbtx.inputs[i];
             Coin newcoin;
 
-            const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, nullptr, {.p2mr_active = p2mr_active});
-            if (!sign_result.has_value() || !input.GetUTXO(newcoin.out)) {
+            // The dummy signer has no transaction data, so it cannot check the signatures of a
+            // finished P2MR input. That input was checked above and is taken as it is.
+            const bool finished_p2mr{p2mr_active && input.GetUTXO(newcoin.out) && newcoin.out.scriptPubKey.IsPayToMerkleRoot() && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active)};
+            if (!finished_p2mr && !SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, nullptr, /*options=*/{}).has_value()) {
+                success = false;
+                break;
+            }
+            if (!input.GetUTXO(newcoin.out)) {
                 success = false;
                 break;
             } else {

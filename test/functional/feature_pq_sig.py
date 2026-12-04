@@ -22,11 +22,18 @@ from test_framework.key import (
     sign_schnorr,
 )
 from test_framework.messages import (
+    COIN,
     COutPoint,
     CTransaction,
     CTxIn,
     CTxInWitness,
     CTxOut,
+    ser_string_vector,
+)
+from test_framework.psbt import (
+    PSBT,
+    PSBT_IN_FINAL_SCRIPTWITNESS,
+    PSBT_IN_WITNESS_UTXO,
 )
 from test_framework.script import (
     CScript,
@@ -232,6 +239,25 @@ class PQSignatureTest(BitcoinTestFramework):
         self.set_witness(tx, [sig, leaf.script, control])
         self.check_standard(node, wallet, tx)
 
+    def test_psbt(self, node, wallet, tree):
+        self.log.info("A finished PSBT input with an SLH-DSA signature is complete only if the signature is valid")
+        leaf = tree.leaves["slhdsa"]
+        utxo = self.fund(wallet, node, tree.scriptPubKey)
+        self.generate(wallet, 1, sync_fun=self.no_op)
+        tx = self.spend(wallet, utxo)
+        sig = self.sign_slhdsa(tx, utxo, leaf, self.secret_key)
+        prevtxs = [{"txid": f"{utxo[0].hash:064x}", "vout": utxo[0].n, "scriptPubKey": utxo[1].scriptPubKey.hex(), "amount": utxo[1].nValue / COIN}]
+        for signature, valid in ((sig, True), (flip_bit(sig, 5000), False)):
+            self.set_witness(tx, [signature, leaf.script, p2mr_control_block(leaf)])
+            assert_equal(node.testmempoolaccept([tx.serialize().hex()])[0]["allowed"], valid)
+            psbt = PSBT.from_base64(node.converttopsbt(tx.serialize_without_witness().hex()))
+            psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
+            psbt.i[0].map[PSBT_IN_FINAL_SCRIPTWITNESS] = ser_string_vector(tx.wit.vtxinwit[0].scriptWitness.stack)
+            assert_equal(node.finalizepsbt(psbt.to_base64())["complete"], valid)
+            assert_equal(node.analyzepsbt(psbt.to_base64())["inputs"][0]["is_final"], valid)
+            assert_equal(node.descriptorprocesspsbt(psbt.to_base64(), [])["complete"], valid)
+            assert_equal(node.signrawtransactionwithkey(tx.serialize().hex(), [], prevtxs)["complete"], valid)
+
     def test_hybrid(self, node, wallet, tree):
         self.log.info("A leaf can require a Schnorr signature and an SLH-DSA signature")
         leaf = tree.leaves["hybrid"]
@@ -363,6 +389,7 @@ class PQSignatureTest(BitcoinTestFramework):
         assert "SLHDSA" in self.nodes[0].getdeploymentinfo()["script_flags"]
 
         self.test_signature(self.nodes[0], wallets[0], tree)
+        self.test_psbt(self.nodes[0], wallets[0], tree)
         self.test_hybrid(self.nodes[0], wallets[0], tree)
         self.test_limits(self.nodes[0], wallets[0], tree)
         self.test_taproot_unchanged(self.nodes[0], wallets[0])

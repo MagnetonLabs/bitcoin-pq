@@ -130,6 +130,19 @@ inline constexpr script_verify_flags STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRI
                                                              SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS |
                                                              SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE};
 
+/**
+ * The script verification flags of the mempool. p2mr_active says whether the post-quantum rules
+ * apply to the next block. Before that, spends of the output types they define are rejected
+ * through SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.
+ *
+ * Code that tells a user whether an input is finished uses this function too, so that its answer
+ * is the answer of the mempool.
+ */
+inline constexpr script_verify_flags StandardScriptVerifyFlags(bool p2mr_active)
+{
+    return p2mr_active ? STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA : STANDARD_SCRIPT_VERIFY_FLAGS;
+}
+
 /** For convenience, standard but not mandatory verify flags. */
 inline constexpr script_verify_flags STANDARD_NOT_MANDATORY_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS};
 

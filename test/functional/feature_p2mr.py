@@ -35,6 +35,7 @@ from test_framework.messages import (
 from test_framework.psbt import (
     PSBT,
     PSBT_IN_FINAL_SCRIPTWITNESS,
+    PSBT_IN_NON_WITNESS_UTXO,
     PSBT_IN_WITNESS_UTXO,
 )
 from test_framework.script import (
@@ -95,6 +96,7 @@ class P2MRTest(BitcoinTestFramework):
     def fund(self, wallet, node, script_pubkey):
         """Create a P2MR output. Returns the outpoint and the output."""
         res = wallet.send_to(from_node=node, scriptPubKey=script_pubkey, amount=AMOUNT)
+        self.funding_txs[int(res["txid"], 16)] = res["tx"]
         return COutPoint(int(res["txid"], 16), res["sent_vout"]), res["tx"].vout[res["sent_vout"]]
 
     def spend(self, wallet, utxo, witness=None):
@@ -421,12 +423,28 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(res["errors"][0]["witness"], [])
         assert_equal(node.decoderawtransaction(res["hex"])["vin"][0].get("txinwitness"), None)
 
-    def finished_psbt(self, node, tx, utxo):
-        """A PSBT for tx. Its only input has the spent output and the witness of tx as its final witness."""
+    def finished_psbt(self, node, tx, utxo, *, whole_prev_tx=False):
+        """A PSBT for tx. Its only input has the witness of tx as its final witness, and the spent
+        output or the whole transaction that created it."""
         psbt = PSBT.from_base64(node.converttopsbt(tx.serialize_without_witness().hex()))
-        psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
+        if whole_prev_tx:
+            psbt.i[0].map[PSBT_IN_NON_WITNESS_UTXO] = self.funding_txs[utxo[0].hash].serialize()
+        else:
+            psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
         psbt.i[0].map[PSBT_IN_FINAL_SCRIPTWITNESS] = ser_string_vector(tx.wit.vtxinwit[0].scriptWitness.stack)
         return psbt.to_base64()
+
+    def check_rpcs_agree_with_mempool(self, node, tx, utxo):
+        """Every RPC that says whether the input of tx is finished must give the answer of the mempool."""
+        allowed = node.testmempoolaccept([tx.serialize().hex()])[0]["allowed"]
+        prevtxs = [{"txid": f"{utxo[0].hash:064x}", "vout": utxo[0].n, "scriptPubKey": utxo[1].scriptPubKey.hex(), "amount": utxo[1].nValue / COIN}]
+        assert_equal(node.signrawtransactionwithkey(tx.serialize().hex(), [], prevtxs)["complete"], allowed)
+        for whole_prev_tx in (False, True):
+            psbt = self.finished_psbt(node, tx, utxo, whole_prev_tx=whole_prev_tx)
+            assert_equal(node.finalizepsbt(psbt)["complete"], allowed)
+            assert_equal(node.analyzepsbt(psbt)["inputs"][0]["is_final"], allowed)
+            assert_equal(node.descriptorprocesspsbt(psbt, [])["complete"], allowed)
+        return allowed
 
     def test_psbt_and_wallet(self, tree, keys):
         self.log.info("PSBT RPCs accept a finished P2MR input while the rules are active")
@@ -450,6 +468,10 @@ class P2MRTest(BitcoinTestFramework):
         res = node.descriptorprocesspsbt(psbt, [])
         assert_equal((res["complete"], res["hex"]), (True, tx.serialize().hex()))
         assert_equal(node.testmempoolaccept([res["hex"]])[0]["allowed"], True)
+        assert_equal(self.check_rpcs_agree_with_mempool(node, tx, utxo), True)
+        assert_equal(node.finalizepsbt(self.finished_psbt(node, tx, utxo, whole_prev_tx=True)), {"hex": tx.serialize().hex(), "complete": True})
+        # The size is estimated from the finished input.
+        assert_equal(analysis["estimated_vsize"], tx.get_vsize())
 
         self.log.info("- a finished input with an invalid witness is not complete")
         bad = self.spend(wallet=self.wallets[0], utxo=utxo)
@@ -459,6 +481,28 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(node.finalizepsbt(bad_psbt)["complete"], False)
         assert_equal(node.analyzepsbt(bad_psbt)["inputs"][0]["is_final"], False)
         assert_equal(node.descriptorprocesspsbt(bad_psbt, [])["complete"], False)
+        assert_equal(self.check_rpcs_agree_with_mempool(node, bad, utxo), False)
+
+        self.log.info("- the same for a witness that is too short and for an unknown leaf version")
+        short = self.spend(self.wallets[0], utxo, [b"\x01"])
+        assert_equal(self.check_rpcs_agree_with_mempool(node, short, utxo), False)
+        unknown = tree.leaves["unknown"]
+        upgradable = self.spend(self.wallets[0], utxo, [unknown.script, p2mr_control_block(unknown)])
+        assert_equal(self.check_rpcs_agree_with_mempool(node, upgradable, utxo), False)
+
+        self.log.info("- an input that cannot be checked because another spent output is unknown says so")
+        two_inputs = self.spend(self.wallets[0], utxo)
+        self.set_witness(two_inputs, tx.wit.vtxinwit[0].scriptWitness.stack)
+        two_inputs.vin.append(CTxIn(COutPoint(0xabcd, 0)))
+        prevtxs = [{"txid": f"{utxo[0].hash:064x}", "vout": utxo[0].n, "scriptPubKey": utxo[1].scriptPubKey.hex(), "amount": utxo[1].nValue / COIN}]
+        errors = node.signrawtransactionwithkey(two_inputs.serialize().hex(), [], prevtxs)["errors"]
+        assert_equal([e["error"] for e in errors], ["Unable to check the signature: an output spent by another input is not known", "Input not found or already spent"])
+
+        self.log.info("- combinerawtransaction keeps a valid witness")
+        unsigned = self.spend(self.wallets[0], utxo)
+        assert_equal(node.combinerawtransaction([tx.serialize().hex(), tx.serialize().hex()]), tx.serialize().hex())
+        assert_equal(node.combinerawtransaction([unsigned.serialize().hex(), bad.serialize().hex(), tx.serialize().hex()]), tx.serialize().hex())
+        assert_equal(node.combinerawtransaction([unsigned.serialize().hex(), bad.serialize().hex()]), unsigned.serialize().hex())
 
         self.log.info("- with the deployment off, the input is treated as any undefined witness program")
         off_node = self.nodes[1]
@@ -467,6 +511,11 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(off_node.finalizepsbt(off_psbt)["complete"], False)
         assert_equal(off_node.analyzepsbt(off_psbt)["inputs"][0]["is_final"], False)
         assert_equal(off_node.descriptorprocesspsbt(off_psbt, [])["complete"], False)
+        assert_equal(off_node.combinerawtransaction([off_tx.serialize().hex(), off_tx.serialize().hex()]), off_tx.serialize_without_witness().hex())
+        # With the whole previous transaction the answers are those of v32.1 too.
+        off_whole = self.finished_psbt(off_node, off_tx, off_utxo, whole_prev_tx=True)
+        assert_equal(off_node.finalizepsbt(off_whole), {"hex": off_tx.serialize().hex(), "complete": True})
+        assert_equal(off_node.analyzepsbt(off_whole)["inputs"][0]["is_final"], False)
 
         if not self.is_wallet_compiled():
             return
@@ -521,7 +570,7 @@ class P2MRTest(BitcoinTestFramework):
             return node.getdeploymentinfo()["deployments"]["pq"]
 
         leaf = tree.leaves["a"]
-        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(3)]
+        utxos = [self.fund(wallet, node, tree.scriptPubKey) for _ in range(5)]
         self.generate(wallet, PQ_ACTIVATION_HEIGHT - 2 - node.getblockcount(), sync_fun=self.no_op)
         valid = self.spend(wallet, utxos[0])
         self.set_witness(valid, [self.sign(valid, utxos[0], leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)])
@@ -530,6 +579,11 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 2)
         assert_equal((pq()["active"], pq()["bip9"]["status"], pq()["bip9"]["status_next"]), (False, "locked_in", "locked_in"))
         self.check_mempool_rejected(node, valid, "bad-txns-nonstandard-inputs")
+        valid_psbt = self.finished_psbt(node, valid, utxos[0])
+        valid_prevtxs = [{"txid": f"{utxos[0][0].hash:064x}", "vout": utxos[0][0].n, "scriptPubKey": utxos[0][1].scriptPubKey.hex(), "amount": utxos[0][1].nValue / COIN}]
+        assert_equal(node.finalizepsbt(valid_psbt)["complete"], False)
+        assert_equal(node.analyzepsbt(valid_psbt)["inputs"][0]["is_final"], False)
+        assert_equal(node.signrawtransactionwithkey(valid.serialize().hex(), [], valid_prevtxs)["complete"], False)
         self.check_block_accepted(node, self.spend(wallet, utxos[1], [b"\x01"]))
 
         self.log.info("- one block before: the mempool applies the rules of the next block")
@@ -539,6 +593,9 @@ class P2MRTest(BitcoinTestFramework):
         assert "P2MR" not in node.getdeploymentinfo()["script_flags"]
         invalid = self.spend(wallet, utxos[2], [b"\x01"])
         self.check_invalid(node, invalid, ERR_WITNESS_SIZE, mempool_reason="bad-witness-nonstandard")
+        assert_equal(node.finalizepsbt(valid_psbt), {"hex": valid.serialize().hex(), "complete": True})
+        assert_equal(node.analyzepsbt(valid_psbt)["inputs"][0]["is_final"], True)
+        assert_equal(node.signrawtransactionwithkey(valid.serialize().hex(), [], valid_prevtxs)["complete"], True)
         assert_equal(node.sendrawtransaction(valid.serialize().hex()), valid.txid_hex)
 
         self.log.info("- the first block with the rules")
@@ -560,8 +617,26 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(node.getbestblockhash(), blockhash)
         assert_equal(node.getrawmempool(), [])
 
+        self.log.info("- an accepted spend stays in the mempool when the tip moves back to two blocks before")
+        signed = []
+        for utxo in utxos[3:]:
+            tx = self.spend(wallet, utxo)
+            self.set_witness(tx, [self.sign(tx, utxo, leaf, keys["a"]), leaf.script, p2mr_control_block(leaf)])
+            signed.append(tx)
+        node.sendrawtransaction(signed[0].serialize().hex())
+        before = node.getblockhash(PQ_ACTIVATION_HEIGHT - 1)
+        node.invalidateblock(before)
+        assert_equal(node.getblockcount(), PQ_ACTIVATION_HEIGHT - 2)
+        assert_equal(pq()["active"], False)
+        assert signed[0].txid_hex in node.getrawmempool()
+        # It is valid in the next block, where the rules do not apply yet. A new one is not relayed.
+        self.check_mempool_rejected(node, signed[1], "bad-txns-nonstandard-inputs")
+        node.reconsiderblock(before)
+        assert_equal(node.getbestblockhash(), blockhash)
+
     def run_test(self):
         wallets = self.wallets = [MiniWallet(node) for node in self.nodes]
+        self.funding_txs = {}
 
         keys = {"a": (1).to_bytes(32, "big"), "b": (2).to_bytes(32, "big")}
         pubkeys = {name: compute_xonly_pubkey(key)[0] for name, key in keys.items()}
