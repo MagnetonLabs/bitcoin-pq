@@ -229,8 +229,8 @@ BOOST_AUTO_TEST_CASE(invalid_signatures)
     {
         P2MRSpend no_output{CheckSLHDSAScript(Key().PubKey())};
         no_output.tx.vout.clear();
-        valtype bad(slhdsa::SIGNATURE_SIZE, 1);
-        bad.push_back(SIGHASH_SINGLE);
+        valtype bad(slhdsa::SIGNATURE_SIZE + 1, 1);
+        bad.back() = SIGHASH_SINGLE;
         no_output.CheckInvalid({bad}, SCRIPT_ERR_SLHDSA_SIG_HASHTYPE, "SIGHASH_SINGLE without output");
     }
 

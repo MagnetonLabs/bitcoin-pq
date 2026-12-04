@@ -1575,11 +1575,13 @@ static bool HandleMissingData(MissingDataBehavior mdb)
 template<typename T>
 bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb, uint8_t tapscript_key_version)
 {
-    uint8_t ext_flag, key_version;
+    // key_version is initialized because gcc cannot see that it is only read for SigVersion::TAPSCRIPT
+    // (-Wmaybe-uninitialized), now that its value comes from a parameter.
+    uint8_t ext_flag, key_version{0};
     switch (sigversion) {
     case SigVersion::TAPROOT:
         ext_flag = 0;
-        // key_version is not used and left uninitialized.
+        // key_version is not used.
         break;
     case SigVersion::TAPSCRIPT:
         ext_flag = 1;
