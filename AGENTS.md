@@ -50,8 +50,13 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    A fuzz binary built without `BUILD_FOR_FUZZING` compiles the targets but refuses to run them.
 7. **Remove a worktree as soon as its branch is merged**, with its 1.8 GB build tree:
    `git worktree remove <path> && git worktree prune`.
-8. **Lint runs in CI, not locally.** `clang-format` and `flake8` are not installed here. The
-   `lint` job of the `PQ CI` workflow takes about 3 minutes; check it after every push.
+8. **Run the lint scripts before every push; they take 11 s.**
+   ```sh
+   for f in test/lint/lint-*.py; do python3 "$f" > /dev/null || echo "FAILED: $f"; done
+   ```
+   `lint-shell.py` fails here because `shellcheck` is not installed, and `lint-python.py` skips
+   itself because `lief` is not. Those two, `flake8` and the remaining checks only run in the
+   `lint` job of the `PQ CI` workflow (about 3 minutes); check it after every push.
 
 ## Consensus and policy changes
 
