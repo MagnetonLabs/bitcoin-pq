@@ -214,4 +214,45 @@ BOOST_AUTO_TEST_CASE(deterministic_and_hedged)
     BOOST_CHECK(slhdsa::Verify(MESSAGE, hedged2, s.pk));
 }
 
+BOOST_AUTO_TEST_CASE(sign_refuses_overlapping_buffers)
+{
+    // The signature is written while the message and the secret key are still being read, so a
+    // message or a key inside the signature buffer would give a signature that does not verify.
+    const Signed s;
+    Bytes buffer(slhdsa::SIGNATURE_SIZE + 64, 0x5a);
+    const std::span<uint8_t, slhdsa::SIGNATURE_SIZE> sig{buffer.data(), slhdsa::SIGNATURE_SIZE};
+    const std::span<const uint8_t> all{buffer};
+    const Bytes before{buffer};
+
+    const std::vector<std::pair<std::string, std::span<const uint8_t>>> overlapping{
+        {"at the start", all.first(32)},
+        {"the first byte", all.first(1)},
+        {"in the middle", all.subspan(4000, 32)},
+        {"the last byte", all.subspan(slhdsa::SIGNATURE_SIZE - 1, 1)},
+        {"across the end", all.subspan(slhdsa::SIGNATURE_SIZE - 16, 32)},
+        {"all of it and more", all},
+    };
+    for (const auto& [name, msg] : overlapping) {
+        BOOST_CHECK_MESSAGE(!slhdsa::Sign(msg, s.sk, {}, {}, sig), "Sign accepted a message " + name + " of the signature buffer");
+        BOOST_CHECK_MESSAGE(!slhdsa::SignInternal(msg, s.sk, {}, sig), "SignInternal accepted a message " + name + " of the signature buffer");
+        BOOST_CHECK_MESSAGE(buffer == before, "the signature buffer was written to for a message " + name);
+    }
+
+    // A secret key inside the signature buffer.
+    std::copy(s.sk.begin(), s.sk.end(), buffer.begin() + 100);
+    const Bytes with_key{buffer};
+    const std::span<const uint8_t, slhdsa::SECRET_KEY_SIZE> key_inside{buffer.data() + 100, slhdsa::SECRET_KEY_SIZE};
+    BOOST_CHECK(!slhdsa::Sign(MESSAGE, key_inside, {}, {}, sig));
+    BOOST_CHECK(!slhdsa::SignInternal(MESSAGE, key_inside, {}, sig));
+    BOOST_CHECK(buffer == with_key);
+
+    // Buffers that only touch are fine, and so is an empty message wherever it points.
+    const std::span<const uint8_t> adjacent{all.subspan(slhdsa::SIGNATURE_SIZE, 32)};
+    const Bytes adjacent_copy{adjacent.begin(), adjacent.end()};
+    BOOST_REQUIRE(slhdsa::Sign(adjacent, s.sk, {}, {}, sig));
+    BOOST_CHECK(slhdsa::Verify(adjacent_copy, sig, s.pk));
+    BOOST_REQUIRE(slhdsa::Sign(all.subspan(10, 0), s.sk, {}, {}, sig));
+    BOOST_CHECK(slhdsa::Verify({}, sig, s.pk));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

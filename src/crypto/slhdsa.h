@@ -51,7 +51,7 @@ void KeyGenInternal(std::span<const uint8_t, N> sk_seed, std::span<const uint8_t
  *
  * addrnd is either empty, which selects the deterministic variant, or N bytes of fresh randomness
  * (the hedged variant). Returns false, without writing to sig, if ctx is longer than
- * MAX_CONTEXT_SIZE or addrnd has any other size.
+ * MAX_CONTEXT_SIZE, if addrnd has any other size, or if msg or sk has a byte in common with sig.
  */
 [[nodiscard]] bool Sign(std::span<const uint8_t> msg, std::span<const uint8_t, SECRET_KEY_SIZE> sk, std::span<const uint8_t> ctx,
                         std::span<const uint8_t> addrnd, std::span<uint8_t, SIGNATURE_SIZE> sig);

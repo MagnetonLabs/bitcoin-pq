@@ -13,6 +13,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <functional>
 
 namespace slhdsa {
 namespace {
@@ -502,10 +503,43 @@ bool VerifyMessage(const Message& msg, std::span<const uint8_t> sig, std::span<c
     return HtVerify(ctx, pk_fors, sig_ht, digest.idx_tree, digest.idx_leaf, pk_root);
 }
 
+#if defined(_MSC_VER)
+#define SLHDSA_NOINLINE __declspec(noinline)
+#else
+#define SLHDSA_NOINLINE __attribute__((noinline))
+#endif
+
+/**
+ * Overwrite the stack below the caller, where the functions it has called kept their variables.
+ *
+ * Signing and key generation hash secret values. Context::Hash cleanses its own copies, but the
+ * SHA-256 compression functions keep the message schedule of the block in their stack frame and
+ * leave it there. Words of the schedule of a block whose input was SK.seed, or a value of a WOTS+
+ * chain below the one a signature reveals, were found on the stack after signing in x86-64 builds.
+ * The function must not be inlined: its buffer has to lie where those frames were.
+ */
+SLHDSA_NOINLINE void CleanseStackBelowCaller()
+{
+    //! Signing was measured to use up to 2,872 bytes below its caller in optimized builds
+    //! (x86-64 and arm64), and 5,356 bytes in one that is not optimized.
+    uint8_t stack[16384];
+    memory_cleanse(stack, sizeof(stack));
+}
+
+/** Whether two byte ranges have a byte in common. */
+bool Overlap(std::span<const uint8_t> a, std::span<const uint8_t> b)
+{
+    if (a.empty() || b.empty()) return false;
+    const std::less<const uint8_t*> before;
+    return before(a.data(), b.data() + b.size()) && before(b.data(), a.data() + a.size());
+}
+
 /** slh_sign_internal (FIPS 205, Algorithm 19) for a message with an optional prefix. */
-bool SignMessage(const Message& msg, std::span<const uint8_t, SECRET_KEY_SIZE> sk, std::span<const uint8_t> addrnd, std::span<uint8_t, SIGNATURE_SIZE> sig)
+SLHDSA_NOINLINE bool SignMessage(const Message& msg, std::span<const uint8_t, SECRET_KEY_SIZE> sk, std::span<const uint8_t> addrnd, std::span<uint8_t, SIGNATURE_SIZE> sig)
 {
     if (!addrnd.empty() && addrnd.size() != N) return false;
+    // The signature is written while the message and the key are still read.
+    if (Overlap(msg.body, sig) || Overlap(sk, sig)) return false;
     const uint8_t* sk_seed{sk.data()};
     const uint8_t* sk_prf{sk.data() + N};
     const uint8_t* pk_seed{sk.data() + 2 * N};
@@ -524,6 +558,15 @@ bool SignMessage(const Message& msg, std::span<const uint8_t, SECRET_KEY_SIZE> s
     const Node pk_fors{ForsPkFromSig(ctx, adrs, sig_fors, digest.md)};
     HtSign(ctx, pk_fors, digest.idx_tree, digest.idx_leaf, sig_ht);
     return true;
+}
+
+/** slh_keygen_internal (FIPS 205, Algorithm 18): PK.root, the root of the top XMSS tree. */
+SLHDSA_NOINLINE Node PublicRoot(const uint8_t* sk_seed, const uint8_t* pk_seed)
+{
+    const Context ctx{pk_seed, sk_seed};
+    Adrs adrs;
+    adrs.SetLayer(D - 1);
+    return XmssNode(ctx, adrs, 0, HP);
 }
 
 /** The domain separation prefix of the pure variant: 0 || len(ctx) || ctx (FIPS 205, Algorithm 22, line 8). */
@@ -558,10 +601,8 @@ bool Verify(std::span<const uint8_t> msg, std::span<const uint8_t> sig, std::spa
 void KeyGenInternal(std::span<const uint8_t, N> sk_seed, std::span<const uint8_t, N> sk_prf, std::span<const uint8_t, N> pk_seed,
                     std::span<uint8_t, SECRET_KEY_SIZE> sk, std::span<uint8_t, PUBLIC_KEY_SIZE> pk)
 {
-    const Context ctx{pk_seed.data(), sk_seed.data()};
-    Adrs adrs;
-    adrs.SetLayer(D - 1);
-    const Node pk_root{XmssNode(ctx, adrs, 0, HP)};
+    const Node pk_root{PublicRoot(sk_seed.data(), pk_seed.data())};
+    CleanseStackBelowCaller();
 
     std::copy(pk_seed.begin(), pk_seed.end(), pk.begin());
     std::copy(pk_root.begin(), pk_root.end(), pk.begin() + N);
@@ -573,7 +614,9 @@ void KeyGenInternal(std::span<const uint8_t, N> sk_seed, std::span<const uint8_t
 bool SignInternal(std::span<const uint8_t> msg, std::span<const uint8_t, SECRET_KEY_SIZE> sk, std::span<const uint8_t> addrnd,
                   std::span<uint8_t, SIGNATURE_SIZE> sig)
 {
-    return SignMessage({.prefix = {}, .body = msg}, sk, addrnd, sig);
+    const bool ret{SignMessage({.prefix = {}, .body = msg}, sk, addrnd, sig)};
+    CleanseStackBelowCaller();
+    return ret;
 }
 
 bool Sign(std::span<const uint8_t> msg, std::span<const uint8_t, SECRET_KEY_SIZE> sk, std::span<const uint8_t> ctx,
@@ -581,7 +624,9 @@ bool Sign(std::span<const uint8_t> msg, std::span<const uint8_t, SECRET_KEY_SIZE
 {
     if (ctx.size() > MAX_CONTEXT_SIZE) return false;
     const PurePrefix prefix{ctx};
-    return SignMessage({.prefix = prefix.Span(), .body = msg}, sk, addrnd, sig);
+    const bool ret{SignMessage({.prefix = prefix.Span(), .body = msg}, sk, addrnd, sig)};
+    CleanseStackBelowCaller();
+    return ret;
 }
 
 } // namespace slhdsa
