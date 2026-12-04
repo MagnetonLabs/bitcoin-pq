@@ -84,10 +84,17 @@ jobs:
         with:
           provider: 'gha'
 
+  previous-releases:
+    name: 'gcc, Debug, depends, extended functional tests and previous releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      DANGER_CI_ON_HOST_FOLDERS: 1
+      FILE_ENV: './ci/test/00_setup_env_native_previous_releases.sh'
+    steps: *CI_STEPS
+
   fuzz:
     name: 'fuzzer,address,undefined,integer'
-    # The corpus run is long, so it is started by hand.
-    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
