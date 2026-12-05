@@ -64,7 +64,7 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
         }
         vbparams.timeout = *timeout;
         if (vDeploymentParams.size() >= 4) {
-            const auto min_activation_height{ToIntegral<int64_t>(vDeploymentParams[3])};
+            const auto min_activation_height{ToIntegral<int>(vDeploymentParams[3])};
             if (!min_activation_height) {
                 throw std::runtime_error(strprintf("Invalid min_activation_height (%s)", vDeploymentParams[3]));
             }

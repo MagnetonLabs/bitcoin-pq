@@ -191,6 +191,15 @@ class BlockchainTest(BitcoinTestFramework):
             extra_args=['-testactivationheight='],
             expected_msg='Error: Invalid format () for -testactivationheight=name@height.',
         )
+        # A min_activation_height that does not fit a 32-bit signed integer is refused; it is not cut to its low 32 bits
+        for height in [2**31, 2**32, 2**32 + 576, 2**63 - 1]:
+            self.nodes[0].assert_start_raises_init_error(
+                extra_args=[f'-vbparams=testdummy:0:9223372036854775807:{height}'],
+                expected_msg=f'Error: Invalid min_activation_height ({height})',
+            )
+        self.start_node(0, extra_args=['-prune=550', f'-vbparams=testdummy:0:9223372036854775807:{2**31 - 1}'])
+        assert_equal(self.nodes[0].getdeploymentinfo()['deployments']['testdummy']['bip9']['min_activation_height'], 2**31 - 1)
+        self.stop_node(0)
         self.start_node(0, extra_args=[
             '-stopatheight=207',
             '-prune=550',

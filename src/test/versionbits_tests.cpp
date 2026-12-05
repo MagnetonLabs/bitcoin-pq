@@ -15,6 +15,9 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <stdexcept>
+#include <string>
+
 /* Define a virtual block time, one block per 10 minutes after Nov 14 2014, 0:55:36am */
 static int32_t TestTime(int nHeight) { return 1415926536 + 600 * nHeight; }
 
@@ -491,6 +494,25 @@ BOOST_FIXTURE_TEST_CASE(versionbits_computeblockversion, BlockVersionTest)
         args.ForceSetArg("-vbparams", "testdummy:1199145601:1230767999:403200"); // January 1, 2008 - December 31, 2008, min act height 403200
         const auto chainParams = CreateChainParams(args, ChainType::REGTEST);
         check_computeblockversion(vbcache, chainParams->GetConsensus(), Consensus::DEPLOYMENT_TESTDUMMY);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(vbparams_min_activation_height_range)
+{
+    for (const std::string name : {"testdummy", "pq"}) {
+        const auto pos{name == "pq" ? Consensus::DEPLOYMENT_PQ : Consensus::DEPLOYMENT_TESTDUMMY};
+        const auto min_activation_height{[&](const std::string& height) {
+            ArgsManager args;
+            args.ForceSetArg("-vbparams", name + ":0:9223372036854775807:" + height);
+            return CreateChainParams(args, ChainType::REGTEST)->GetConsensus().vDeployments[pos].min_activation_height;
+        }};
+        BOOST_CHECK_EQUAL(min_activation_height("576"), 576);
+        BOOST_CHECK_EQUAL(min_activation_height("2147483647"), 2147483647);
+        // A height that does not fit the type of the field is refused. It is not cut to its low 32 bits, which
+        // would turn a delay until height 4294967296 into no delay at all.
+        for (const std::string height : {"2147483648", "4294967296", "4294967872", "9223372036854775807", "-2147483649"}) {
+            BOOST_CHECK_EXCEPTION(min_activation_height(height), std::runtime_error, HasReason{"Invalid min_activation_height (" + height + ")"});
+        }
     }
 }
 
