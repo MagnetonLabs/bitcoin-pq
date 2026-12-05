@@ -764,9 +764,8 @@ error starts with "TestBlockValidity failed: bad-txns-pqsunset-output", and noth
 The block template of `getblocktemplate` has a placeholder coinbase that pays `OP_RETURN` instead
 of `OP_TRUE`, because Phase A refuses an `OP_TRUE` output; the client builds its own coinbase, and
 the answer of `getblocktemplate` does not change. The mining interface for IPC clients
-(`createNewBlock`) keeps the placeholder `OP_TRUE` when the client passes no coinbase output
-script, so in Phase A such a call fails: an IPC client must pass a coinbase output script that
-Phase A allows.
+(`createNewBlock`) keeps the placeholder `OP_TRUE`, and its options have no field for another
+coinbase output script, so in Phase A every such call fails (see Not provided).
 
 ### The wallet in Phase A
 
@@ -858,9 +857,13 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   payment that only such coins could fund fails with "Insufficient funds". Named as an input of
   `send`, `fundrawtransaction`, `walletcreatefundedpsbt` or `sendall`, or as an input of the
   transaction that `bumpfee` or `psbtbumpfee` replaces, it is refused with "Coins outside P2MR
-  addresses cannot move after Phase B of the pqsunset deployment". This holds for every named
+  addresses cannot move after Phase B of the pqsunset deployment". With `send`,
+  `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` this holds for every named
   input outside P2MR, also one that is not the wallet's and one whose script needs no signature,
-  which the script rule allows (see Known limits). `migratetop2mr` fails with the same error while
+  which the script rule allows (see Known limits). `sendall` refuses an input that is not the
+  wallet's with "Input not found. UTXO (<txid>:<n>) is not part of wallet.", and `bumpfee` a
+  transaction with such an input with "Transaction contains inputs that don't belong to this
+  wallet", in every phase. `migratetop2mr` fails with the same error while
   the wallet has such a coin, also in a dry run.
 * `listunspent` lists such a coin with `spendable: false`. Its help text still says that the
   field is always true, which holds whenever the next block is not in Phase B.
@@ -877,7 +880,7 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
 | # | Decision | Reason | Cost |
 |---|---|---|---|
 | E1 | Phase B without a rescue protocol is a freeze. | The rules are on regtest only and off by default, and Phase B shows what the BIP does to wallets only if it exists. The alternative was Phase A alone, until the BIP specifies the protocol. | A freeze is stricter than the Phase B that the BIP describes; it is not a proposal to confiscate coins. |
-| E2 | Phase A allows witness versions 2 to 16 of any valid length and provably unspendable scripts, and nothing else. | Phase A must keep new coins out of outputs that an ECDSA or Schnorr key can spend. A P2SH or P2WSH output does not show its script, so the rule goes by output type, and P2MR is the only defined type that is post-quantum. Versions 3 to 16 stay open because a later soft fork cannot allow again what Phase A refuses. An unspendable output holds no coin that a key could take. | Pay-to-anchor outputs become impossible, and zero-fee package relay that depends on them stops working. |
+| E2 | Phase A allows witness versions 2 to 16 of any valid length and provably unspendable scripts, and nothing else. | Phase A stops new coins from going to output types that have no post-quantum way to be spent: witness versions 0 and 1 and every script that is not a witness program. A P2SH or P2WSH output does not show its script, so the rule goes by output type, and P2MR is the only defined type with a post-quantum leaf. A P2MR output may still have a Schnorr leaf; Phase B stops that leaf from being used. Versions 3 to 16 stay open because a later soft fork cannot allow again what Phase A refuses. An unspendable output holds no coin that a key could take. | Pay-to-anchor outputs become impossible, and zero-fee package relay that depends on them stops working. |
 | E3 | Phase B fails the five signature opcodes when one is executed with a non-empty signature, and every Taproot key path spend; an empty signature keeps today's result; `OP_CHECKSLHDSA` is not affected. | Every ECDSA or Schnorr signature that these opcodes check is non-empty, and the key path is a Schnorr signature. An empty signature proves nothing and can only make a check fail, so keeping its result keeps every script whose spend needs no signature (hash locks, timelocks, 0-of-n) spendable. | Coins behind "empty signature means false" branches stay spendable by whoever knows the rest of the witness. |
 | E4 | Phases count from the first block for which `pqsunset` is active: Phase A 160,000 blocks after it, Phase B 105,120 blocks after that. Regtest options replace both numbers. | The BIP counts from activation; it gives Phase B in years, and 105,120 blocks are two years of 10-minute blocks. A block height is known in advance. The options make the phases reachable in tests. | None on regtest. |
 | E5 | The sunset rules apply to a block only if `pq` is active for it too. | Without `pq` a P2MR output can be spent by anyone, so forcing every output into one would hand the coins to anyone. | A node with `pq` off and `pqsunset` on enforces nothing. |
@@ -911,6 +914,9 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   spending P2PK coins, which its authors support because no rescue protocol is known for P2PK.
   Here P2PK coins freeze in Phase B like the others.
 * An RPC or RPC field that reports the phase (E7).
+* Mining through IPC in Phase A. The options of `createNewBlock` have no field for a coinbase
+  output script, so its template pays the placeholder `OP_TRUE`, which Phase A refuses, and every
+  call fails. `getblocktemplate` is not affected.
 * The graphical interface beyond the address rule. Its receive tab offers no P2MR address type:
   in Phase A it asks to unlock an encrypted wallet and then shows "Could not generate new <type>
   address", without the text of the rule. External signers and hardware wallets do not know the
@@ -926,9 +932,10 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
 
 * `getbalances` and `getbalance` still count frozen coins, a confirmed one under `mine.trusted`:
   the balance is what the wallet holds, not what it can spend.
-* The wallet freezes more than the script rule does (E8): in Phase B it refuses every input
-  outside P2MR, also an external one whose script needs no signature, such as a hash lock or a
-  timelock branch, which the script rule allows (E3).
+* The wallet freezes more than the script rule does (E8): in Phase B `send`,
+  `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` refuse every input outside
+  P2MR, also an external one whose script needs no signature, such as a hash lock or a timelock
+  branch, which the script rule allows (E3).
 * A P2MR coin whose tree has no SLH-DSA leaf the wallet can sign for cannot move in Phase B. The
   wallet treats it as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
   `listunspent` shows it as not solvable, and a payment that takes it fails with "Missing solving
