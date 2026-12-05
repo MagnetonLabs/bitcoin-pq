@@ -333,6 +333,10 @@ static bool EvalChecksigPreTapscript(const valtype& vchSig, const valtype& vchPu
 {
     assert(sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0);
 
+    // Phase B of pqsunset: a non-empty signature fails the script, before any other check of the
+    // signature or the public key. An empty signature is a failed check, as without the flag.
+    if ((flags & SCRIPT_VERIFY_PQ_SUNSET) && !vchSig.empty()) return set_error(serror, SCRIPT_ERR_SIG_SUNSET);
+
     // Subset of script starting at the most recent codeseparator
     CScript scriptCode(pbegincodehash, pend);
 
@@ -358,6 +362,10 @@ static bool EvalChecksigPreTapscript(const valtype& vchSig, const valtype& vchPu
 static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, ScriptExecutionData& execdata, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror, bool& success)
 {
     assert(sigversion == SigVersion::TAPSCRIPT);
+
+    // Phase B of pqsunset: a non-empty signature fails the script, whatever the public key (also one
+    // of an upgradable type). An empty signature is a failed check, as without the flag.
+    if ((flags & SCRIPT_VERIFY_PQ_SUNSET) && !sig.empty()) return set_error(serror, SCRIPT_ERR_SIG_SUNSET);
 
     /*
      *  The following validation sequence is consensus critical. Please note how --
@@ -1225,6 +1233,14 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                     i += nSigsCount;
                     if ((int)stack.size() < i)
                         return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+
+                    // Phase B of pqsunset: any non-empty signature argument fails the script, whether or
+                    // not the loop below would reach it. The extra argument is not a signature.
+                    if (flags & SCRIPT_VERIFY_PQ_SUNSET) {
+                        for (int k = 0; k < nSigsCount; k++) {
+                            if (!stacktop(-isig-k).empty()) return set_error(serror, SCRIPT_ERR_SIG_SUNSET);
+                        }
+                    }
 
                     // Subset of script starting at the most recent codeseparator
                     CScript scriptCode(pbegincodehash, pend);
@@ -2109,6 +2125,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         execdata.m_annex_init = true;
         if (stack.size() == 1) {
             // Key path spending (stack size is 1 after removing optional annex)
+            // Phase B of pqsunset: every key path spend fails.
+            if (flags & SCRIPT_VERIFY_PQ_SUNSET) return set_error(serror, SCRIPT_ERR_SIG_SUNSET);
             if (!checker.CheckSchnorrSignature(stack.front(), program, SigVersion::TAPROOT, execdata, serror)) {
                 return false; // serror is set
             }
@@ -2386,6 +2404,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
         FLAG_NAME(P2MR),
         FLAG_NAME(SLHDSA),
+        FLAG_NAME(PQ_SUNSET),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

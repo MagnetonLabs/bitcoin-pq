@@ -154,6 +154,12 @@ enum class script_verify_flag_name : uint8_t {
     //
     SCRIPT_VERIFY_SLHDSA,
 
+    // Phase B of the pqsunset deployment (see doc/pq/spec.md): OP_CHECKSIG, OP_CHECKSIGVERIFY,
+    // OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY and OP_CHECKSIGADD fail the script when executed
+    // with a non-empty signature, and every Taproot key path spend fails. OP_CHECKSLHDSA is not affected.
+    //
+    SCRIPT_VERIFY_PQ_SUNSET,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER

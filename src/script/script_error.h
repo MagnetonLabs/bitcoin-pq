@@ -87,6 +87,9 @@ typedef enum ScriptError_t
     SCRIPT_ERR_SLHDSA_SIG_HASHTYPE,
     SCRIPT_ERR_SLHDSA_SIG,
 
+    /* Phase B of pqsunset */
+    SCRIPT_ERR_SIG_SUNSET,
+
     /* Constant scriptCode */
     SCRIPT_ERR_OP_CODESEPARATOR,
     SCRIPT_ERR_SIG_FINDANDDELETE,

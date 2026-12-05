@@ -14,7 +14,7 @@ the supply schedule, is unchanged.
 | 1 | Pay-to-Merkle-Root outputs (P2MR, [BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) v0.12.1) | Implemented |
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
-| 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only | The deployment and its phases. The rules of Phase A and Phase B are not implemented yet. |
+| 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only | The deployment, its phases and Phase A. The script rule of Phase B (freeze only) exists, but no block applies it yet. |
 
 ## Deployment
 
@@ -740,10 +740,43 @@ template of `getblocktemplate` has a placeholder coinbase that pays `OP_RETURN` 
 `OP_TRUE`, because Phase A refuses an `OP_TRUE` output; the client builds its own coinbase, and
 the answer of `getblocktemplate` does not change.
 
+### Phase B: ECDSA and Schnorr signatures (freeze only)
+
+BIP 361 says Phase B restricts ECDSA and Schnorr signatures "by encumbering them with a
+quantum-safe rescue protocol". This is Phase B, freeze only; the rescue protocol of BIP 361 is not
+specified. Without it, Phase B is a freeze: a coin that was not moved to P2MR before Phase B cannot
+be moved at all.
+
+The script rule of Phase B fails a script, with the script error "ECDSA and Schnorr signatures are
+no longer accepted", when:
+
+* `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, `OP_CHECKMULTISIG`, `OP_CHECKMULTISIGVERIFY` or
+  `OP_CHECKSIGADD` is executed with a signature that is not empty. This holds in every script:
+  scriptPubKey and P2SH redeem scripts, witness v0 scripts, tapscript and P2MR leaves. For
+  `OP_CHECKMULTISIG(VERIFY)` it holds when any of the signatures the opcode takes is not empty,
+  also one that the opcode would not reach; the extra element that the opcode removes is not a
+  signature. The rule comes before every check of the signature or the public key, so the result
+  does not depend on the key: in tapscript a non-empty signature for a public key of an unknown
+  type, which succeeds without a check today, fails too;
+* a Taproot output is spent through its key path.
+
+An empty signature keeps the result it has without the rule: the check fails and the script goes
+on. Hash locks, timelock branches, `<empty> <key> OP_CHECKSIG OP_NOT` and 0-of-n `OP_CHECKMULTISIG`
+therefore stay spendable, by whoever knows the rest of the witness. An opcode that is not executed
+(in a branch of `OP_IF` that is not taken) is not affected. `OP_CHECKSLHDSA` is not affected, and
+neither are Taproot leaves of an unknown version or P2MR leaves at depth zero, which are not
+executed.
+
+The script verification flag `SCRIPT_VERIFY_PQ_SUNSET` (name `PQ_SUNSET`) implements this rule.
+Like every new rule it only makes spends invalid: each spend it refuses is valid without it. No
+block and no transaction is checked with it yet.
+
 ### Tests
 
 | What | Where |
 |---|---|
 | The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the values of the two options | `src/test/pqsunset_tests.cpp` |
 | The outputs that Phase A allows and refuses | `src/test/pqsunset_tests.cpp` |
+| The script rule of Phase B: spends of P2PK, P2PKH, bare and P2SH multisig, P2SH `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, P2WPKH, P2WSH multisig, `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, the P2TR key path, P2TR script paths with `OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and 1-of-2 `OP_CHECKSIGADD`, and a P2MR Schnorr leaf are valid without the rule and fail with it; a P2MR SLH-DSA leaf, a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT` (bare, P2WSH, tapscript), 0-of-1 `OP_CHECKMULTISIG` and a tapscript `OP_CHECKSIGADD` with an empty signature are valid with it; the error does not depend on an invalid or unknown public key, nor on which signature of `OP_CHECKMULTISIG` is not empty | `src/test/pqsunset_tests.cpp` |
+| No script vector of v32.1 changes without the rule, and adding the rule never makes an invalid spend valid | `src/test/transaction_tests.cpp`, `src/test/script_tests.cpp`, `src/test/txvalidationcache_tests.cpp`, the `script_flags` fuzz target |
 | `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height; in the mempool: a transaction with a P2WPKH output and its child are removed when the tip makes the next block Phase A, a transaction that pays P2MR stays, and the template does not list them; in Phase A the mempool refuses a P2WPKH and a P2TR output, which a node without `pqsunset` accepts, and accepts P2MR and `OP_RETURN`; `generatetoaddress`, `generatetodescriptor` and `generateblock` paying P2WPKH fail, and `generatetoaddress` to a P2MR address mines; after a reorg whose new tip makes the next block Phase A, a transaction with a P2WPKH output from a disconnected block does not return to the mempool, and does on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |

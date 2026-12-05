@@ -222,6 +222,10 @@ BOOST_AUTO_TEST_CASE(tx_valid)
                 BOOST_ERROR("Bad test flags: " << strTest);
             }
 
+            // The vectors hold ECDSA and Schnorr signatures, which SCRIPT_VERIFY_PQ_SUNSET refuses: run each
+            // one as if it listed that flag among those it leaves unset.
+            verify_flags |= SCRIPT_VERIFY_PQ_SUNSET;
+
             BOOST_CHECK_MESSAGE(CheckTxScripts(tx, mapprevOutScriptPubKeys, mapprevOutValues, ~verify_flags, txdata, strTest, /*expect_valid=*/true),
                                 "Tx unexpectedly failed: " << strTest);
 
@@ -241,6 +245,9 @@ BOOST_AUTO_TEST_CASE(tx_valid)
 
             // Check that flags are maximal: transaction should fail if any unset flags are set.
             for (auto flags_excluding_one : ExcludeIndividualFlags(verify_flags)) {
+                // Not for SCRIPT_VERIFY_PQ_SUNSET, which no vector lists: a vector without a signature is
+                // valid with it.
+                if (flags_excluding_one == (verify_flags & ~SCRIPT_VERIFY_PQ_SUNSET)) continue;
                 if (!CheckTxScripts(tx, mapprevOutScriptPubKeys, mapprevOutValues, ~flags_excluding_one, txdata, strTest, /*expect_valid=*/false)) {
                     BOOST_ERROR("Too many flags unset: " << strTest);
                 }

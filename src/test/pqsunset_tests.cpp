@@ -2,20 +2,36 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <chainparamsbase.h>
+#include <coins.h>
 #include <common/args.h>
+#include <consensus/amount.h>
 #include <consensus/params.h>
 #include <consensus/tx_check.h>
+#include <crypto/sha256.h>
 #include <deploymentstatus.h>
 #include <kernel/chainparams.h>
+#include <key.h>
+#include <key_io.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
+#include <pubkey.h>
+#include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <script/script.h>
+#include <script/script_error.h>
+#include <script/sign.h>
+#include <script/signingprovider.h>
 #include <sync.h>
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
+#include <uint256.h>
 #include <util/chaintype.h>
 #include <util/strencodings.h>
+#include <util/translation.h>
 #include <validation.h>
 #include <versionbits.h>
 
@@ -23,10 +39,12 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -98,6 +116,119 @@ std::vector<PQSunsetPhase> Expected(int size, int first_a, int first_b)
         phases.push_back(height >= first_b ? PQSunsetPhase::B : height >= first_a ? PQSunsetPhase::A : PQSunsetPhase::NONE);
     }
     return phases;
+}
+
+using valtype = std::vector<unsigned char>;
+
+//! The script checks of the mempool while the post-quantum rules are active.
+const script_verify_flags PQ_STANDARD_FLAGS{StandardScriptVerifyFlags(/*p2mr_active=*/true)};
+//! Only the script rules of a block in which the post-quantum rules are active.
+const script_verify_flags PQ_CONSENSUS_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA};
+
+//! The descriptor of p2mr_sign_tests: a Schnorr leaf and an SLH-DSA leaf.
+const std::string P2MR_DESCRIPTOR{"mr({pk([3442193e/360h/0h/0h]xprv9yVHuDUH3kuy54UMsBLzePydpRKkcUf7xvwWSoisxEBUmF59Ag6Zb1cMztDYtdwgsrZYoszgjuHMi7iDciEtXVVsuH6zFNudPCSQdxTXTVv/0/*),"
+                                  "slh(xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi/360h/0h/1h/0h/*h)})"};
+
+//! A transaction with one input, which spends an output with the given script.
+struct Spend {
+    CMutableTransaction tx;
+    CTxOut prevout;
+
+    explicit Spend(const CScript& script_pubkey) : prevout{CAmount{50'000}, script_pubkey}
+    {
+        tx.version = 2;
+        tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+        tx.vout.emplace_back(CAmount{49'000}, CScript() << OP_2 << valtype(32, 0x01));
+    }
+};
+
+struct SpendResult {
+    bool ok;
+    ScriptError err;
+};
+
+SpendResult Verify(const Spend& spend, script_verify_flags flags)
+{
+    PrecomputedTransactionData txdata;
+    txdata.Init(spend.tx, std::vector<CTxOut>{spend.prevout}, /*force=*/true);
+    const MutableTransactionSignatureChecker checker{&spend.tx, 0, spend.prevout.nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
+    ScriptError err;
+    const bool ok{VerifyScript(spend.tx.vin[0].scriptSig, spend.prevout.scriptPubKey, &spend.tx.vin[0].scriptWitness, flags, checker, &err)};
+    return {ok, err};
+}
+
+//! A spend of the first output of a descriptor, signed by the wallet's signing code.
+Spend SignedSpend(const std::string& descriptor, const SignOptions& options = {.p2mr_active = true})
+{
+    FlatSigningProvider keys;
+    std::string error;
+    auto parsed{Parse(descriptor, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+    BOOST_REQUIRE_MESSAGE(parsed.size() == 1, descriptor + ": " + error);
+    std::vector<CScript> scripts;
+    FlatSigningProvider provider;
+    BOOST_REQUIRE(parsed[0]->Expand(0, keys, scripts, provider));
+    parsed[0]->ExpandPrivate(0, keys, provider);
+    BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+    Spend spend{scripts[0]};
+    const std::map<COutPoint, Coin> coins{{spend.tx.vin[0].prevout, Coin{spend.prevout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
+    std::map<int, bilingual_str> errors;
+    BOOST_REQUIRE_MESSAGE(SignTransaction(spend.tx, &provider, coins, options, errors), descriptor);
+    return spend;
+}
+
+//! A P2SH spend of a base script, with a SIGHASH_ALL signature by the key after `before` in the scriptSig.
+Spend P2SHSpend(const CScript& redeem_script, const CKey& key, CScript before = CScript())
+{
+    Spend spend{GetScriptForDestination(ScriptHash{redeem_script})};
+    const uint256 sighash{SignatureHash(redeem_script, spend.tx, 0, SIGHASH_ALL, spend.prevout.nValue, SigVersion::BASE)};
+    valtype sig;
+    BOOST_REQUIRE(key.Sign(sighash, sig));
+    sig.push_back(SIGHASH_ALL);
+    spend.tx.vin[0].scriptSig = before << sig << ToByteVector(redeem_script);
+    return spend;
+}
+
+//! A P2WSH spend of a witness script with the given initial stack.
+Spend WitnessScriptSpend(const CScript& script, const std::vector<valtype>& stack)
+{
+    Spend spend{GetScriptForDestination(WitnessV0ScriptHash{script})};
+    spend.tx.vin[0].scriptWitness.stack = stack;
+    spend.tx.vin[0].scriptWitness.stack.emplace_back(script.begin(), script.end());
+    return spend;
+}
+
+//! A Taproot script path spend of a tapscript with the given initial stack.
+Spend TapscriptSpend(const CScript& script, const std::vector<valtype>& stack)
+{
+    TaprootBuilder builder;
+    builder.Add(/*depth=*/0, script, TAPROOT_LEAF_TAPSCRIPT);
+    builder.Finalize(XOnlyPubKey{GenerateRandomKey().GetPubKey()});
+    Spend spend{GetScriptForDestination(builder.GetOutput())};
+    const auto spend_data{builder.GetSpendData()};
+    const auto& controls{spend_data.scripts.at({valtype{script.begin(), script.end()}, TAPROOT_LEAF_TAPSCRIPT})};
+    spend.tx.vin[0].scriptWitness.stack = stack;
+    spend.tx.vin[0].scriptWitness.stack.emplace_back(script.begin(), script.end());
+    spend.tx.vin[0].scriptWitness.stack.push_back(*controls.begin());
+    return spend;
+}
+
+//! Check that a spend is valid without SCRIPT_VERIFY_PQ_SUNSET and fails with SCRIPT_ERR_SIG_SUNSET with it.
+void CheckSunsetFails(const std::string& name, const Spend& spend, script_verify_flags flags = PQ_STANDARD_FLAGS)
+{
+    const auto without{Verify(spend, flags)};
+    BOOST_CHECK_MESSAGE(without.ok, name + ": " + ScriptErrorString(without.err));
+    const auto with{Verify(spend, flags | SCRIPT_VERIFY_PQ_SUNSET)};
+    BOOST_CHECK_MESSAGE(!with.ok, name);
+    BOOST_CHECK_MESSAGE(with.err == SCRIPT_ERR_SIG_SUNSET, name + ": " + ScriptErrorString(with.err));
+}
+
+//! Check that a spend is valid with and without SCRIPT_VERIFY_PQ_SUNSET.
+void CheckSunsetValid(const std::string& name, const Spend& spend, script_verify_flags flags = PQ_STANDARD_FLAGS)
+{
+    for (const script_verify_flags f : {flags, flags | SCRIPT_VERIFY_PQ_SUNSET}) {
+        const auto result{Verify(spend, f)};
+        BOOST_CHECK_MESSAGE(result.ok, name + ": " + ScriptErrorString(result.err));
+    }
 }
 
 } // namespace
@@ -332,6 +463,127 @@ BOOST_FIXTURE_TEST_CASE(pqsunset_phase_of_chainman, PQSunsetNodeSetup)
     BOOST_REQUIRE(genesis);
     BOOST_CHECK_EQUAL(GetPQSunsetPhase(nullptr, chainman), PQSunsetPhase::NONE);
     BOOST_CHECK_EQUAL(GetPQSunsetPhase(genesis, chainman), PQSunsetPhase::A);
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_flag_fails_signatures)
+{
+    BOOST_CHECK_EQUAL(ScriptErrorString(SCRIPT_ERR_SIG_SUNSET), "ECDSA and Schnorr signatures are no longer accepted");
+    BOOST_CHECK(ScriptFlagNamesToEnum().at("PQ_SUNSET") == SCRIPT_VERIFY_PQ_SUNSET);
+
+    const CKey a{GenerateRandomKey()}, b{GenerateRandomKey()}, c{GenerateRandomKey()};
+    const std::string A{EncodeSecret(a)}, B{EncodeSecret(b)}, C{EncodeSecret(c)};
+    //! Public keys only, so that the signer cannot sign with them.
+    const std::string PB{HexStr(b.GetPubKey())}, PC{HexStr(c.GetPubKey())};
+    const std::string XA{HexStr(XOnlyPubKey{a.GetPubKey()})};
+    //! A Taproot internal key without its private key, so that only the script path can be signed.
+    const std::string NUMS{HexStr(XOnlyPubKey{GenerateRandomKey().GetPubKey()})};
+
+    // Base scripts (bare and P2SH).
+    CheckSunsetFails("P2PK", SignedSpend("pk(" + A + ")"));
+    CheckSunsetFails("P2PKH", SignedSpend("pkh(" + A + ")"));
+    CheckSunsetFails("bare 1-of-2 OP_CHECKMULTISIG", SignedSpend("multi(1," + A + "," + PB + ")"));
+    CheckSunsetFails("P2SH 2-of-3 OP_CHECKMULTISIG", SignedSpend("sh(multi(2," + A + "," + B + "," + PC + "))"));
+    CheckSunsetFails("P2SH OP_CHECKSIGVERIFY", P2SHSpend(CScript() << ToByteVector(a.GetPubKey()) << OP_CHECKSIGVERIFY << OP_1, a));
+    CheckSunsetFails("P2SH 1-of-2 OP_CHECKMULTISIGVERIFY",
+                     P2SHSpend(CScript() << OP_1 << ToByteVector(a.GetPubKey()) << ToByteVector(b.GetPubKey()) << OP_2 << OP_CHECKMULTISIGVERIFY << OP_1, a, CScript() << OP_0));
+
+    // Witness v0 scripts.
+    CheckSunsetFails("P2WPKH", SignedSpend("wpkh(" + A + ")"));
+    CheckSunsetFails("P2WSH 1-of-2 OP_CHECKMULTISIG", SignedSpend("wsh(multi(1," + A + "," + PB + "))"));
+    CheckSunsetFails("P2WSH OP_CHECKSIGVERIFY", SignedSpend("wsh(and_v(v:pk(" + A + "),pk(" + B + ")))"));
+    CheckSunsetFails("P2WSH OP_CHECKMULTISIGVERIFY", SignedSpend("wsh(and_v(v:multi(1," + A + "," + PB + "),pk(" + C + ")))"));
+
+    // Taproot: the key path, and tapscript.
+    CheckSunsetFails("P2TR key path", SignedSpend("tr(" + A + ")"));
+    CheckSunsetFails("P2TR script path OP_CHECKSIG", SignedSpend("tr(" + NUMS + ",pk(" + A + "))"));
+    CheckSunsetFails("P2TR script path OP_CHECKSIGVERIFY", SignedSpend("tr(" + NUMS + ",and_v(v:pk(" + A + "),pk(" + B + ")))"));
+    // `<XA> OP_CHECKSIG <B> OP_CHECKSIGADD 1 OP_NUMEQUAL` with an empty signature for XA, which is
+    // allowed, and a signature for B, which OP_CHECKSIGADD checks.
+    const Spend checksigadd{SignedSpend("tr(" + NUMS + ",multi_a(1," + XA + "," + B + "))")};
+    BOOST_REQUIRE_EQUAL(checksigadd.tx.vin[0].scriptWitness.stack.size(), 4U);
+    BOOST_CHECK(checksigadd.tx.vin[0].scriptWitness.stack[1].empty());
+    CheckSunsetFails("P2TR script path 1-of-2 OP_CHECKSIGADD", checksigadd);
+
+    // Tapscript in a P2MR leaf.
+    const Spend p2mr_schnorr{SignedSpend(P2MR_DESCRIPTOR, {.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SCHNORR})};
+    BOOST_CHECK_EQUAL(p2mr_schnorr.tx.vin[0].scriptWitness.stack.at(0).size(), 64U);
+    CheckSunsetFails("P2MR Schnorr leaf", p2mr_schnorr);
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_flag_keeps_other_spends)
+{
+    const CPubKey key{GenerateRandomKey().GetPubKey()};
+    const valtype xkey{ToByteVector(XOnlyPubKey{key})};
+
+    // OP_CHECKSLHDSA is not affected.
+    const Spend p2mr_slhdsa{SignedSpend(P2MR_DESCRIPTOR, {.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SLHDSA})};
+    BOOST_CHECK_EQUAL(p2mr_slhdsa.tx.vin[0].scriptWitness.stack.at(0).size(), SLHDSA_SIGNATURE_SIZE);
+    CheckSunsetValid("P2MR SLH-DSA leaf", p2mr_slhdsa);
+
+    // No signature opcode.
+    const valtype preimage{0x01, 0x02, 0x03};
+    uint256 hash;
+    CSHA256().Write(preimage.data(), preimage.size()).Finalize(hash.begin());
+    CheckSunsetValid("P2WSH OP_SHA256 <h> OP_EQUAL", WitnessScriptSpend(CScript() << OP_SHA256 << ToByteVector(hash) << OP_EQUAL, {preimage}));
+
+    // An empty signature is a failed check, as without the flag.
+    Spend bare_empty{CScript() << ToByteVector(key) << OP_CHECKSIG << OP_NOT};
+    bare_empty.tx.vin[0].scriptSig = CScript() << OP_0;
+    CheckSunsetValid("bare <empty> <key> OP_CHECKSIG OP_NOT", bare_empty);
+    CheckSunsetValid("P2WSH <empty> <key> OP_CHECKSIG OP_NOT", WitnessScriptSpend(CScript() << ToByteVector(key) << OP_CHECKSIG << OP_NOT, {{}}));
+    CheckSunsetValid("Tapscript <empty> <key> OP_CHECKSIG OP_NOT", TapscriptSpend(CScript() << xkey << OP_CHECKSIG << OP_NOT, {{}}));
+    CheckSunsetValid("Tapscript <empty> <key> OP_CHECKSIGADD OP_0 OP_NUMEQUAL", TapscriptSpend(CScript() << OP_0 << xkey << OP_CHECKSIGADD << OP_0 << OP_NUMEQUAL, {{}}));
+    // 0-of-n consumes no signature argument; the extra element it consumes is not a signature.
+    CheckSunsetValid("P2WSH 0-of-1 OP_CHECKMULTISIG", WitnessScriptSpend(CScript() << OP_0 << ToByteVector(key) << OP_1 << OP_CHECKMULTISIG, {{}}));
+    Spend bare_zero_of_one{CScript() << OP_0 << ToByteVector(key) << OP_1 << OP_CHECKMULTISIG};
+    bare_zero_of_one.tx.vin[0].scriptSig = CScript() << OP_0;
+    CheckSunsetValid("bare 0-of-1 OP_CHECKMULTISIG", bare_zero_of_one);
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_flag_comes_before_key_and_signature_checks)
+{
+    const valtype not_a_key(33, 0x05);
+    const valtype not_a_sig{0x01};
+
+    // A non-empty signature fails the script even where the check would fail and the script continue,
+    // whatever the public key. Without NULLFAIL, DERSIG and STRICTENC each of these is valid.
+    const script_verify_flags lax{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS};
+    CheckSunsetFails("P2WSH OP_CHECKSIG with an invalid key", WitnessScriptSpend(CScript() << not_a_key << OP_CHECKSIG << OP_NOT, {not_a_sig}), lax);
+    CheckSunsetFails("P2WSH OP_CHECKMULTISIG with an invalid key",
+                     WitnessScriptSpend(CScript() << OP_1 << not_a_key << OP_1 << OP_CHECKMULTISIG << OP_NOT, {{}, not_a_sig}), lax);
+    // Any signature argument of OP_CHECKMULTISIG counts, also one that the opcode would not reach:
+    // the first, empty, signature fails and leaves fewer keys than signatures.
+    CheckSunsetFails("P2WSH 2-of-2 OP_CHECKMULTISIG with a second non-empty signature",
+                     WitnessScriptSpend(CScript() << OP_2 << not_a_key << not_a_key << OP_2 << OP_CHECKMULTISIG << OP_NOT, {{}, not_a_sig, {}}), lax);
+
+    // An unknown public key type in tapscript succeeds without a check, and is only discouraged.
+    const Spend unknown_key{TapscriptSpend(CScript() << not_a_key << OP_CHECKSIG, {not_a_sig})};
+    CheckSunsetFails("Tapscript OP_CHECKSIG with an unknown public key type", unknown_key, PQ_CONSENSUS_FLAGS);
+    const Spend unknown_key_add{TapscriptSpend(CScript() << OP_0 << not_a_key << OP_CHECKSIGADD, {not_a_sig})};
+    CheckSunsetFails("Tapscript OP_CHECKSIGADD with an unknown public key type", unknown_key_add, PQ_CONSENSUS_FLAGS);
+
+    // With the encoding rules of the mempool these spends fail without the flag, for the key or the
+    // signature, and with the flag for the signature being there.
+    const std::vector<std::pair<Spend, ScriptError>> spends{
+        {WitnessScriptSpend(CScript() << not_a_key << OP_CHECKSIG << OP_NOT, {not_a_sig}), SCRIPT_ERR_SIG_DER},
+        {WitnessScriptSpend(CScript() << OP_1 << not_a_key << OP_1 << OP_CHECKMULTISIG << OP_NOT, {{}, not_a_sig}), SCRIPT_ERR_SIG_DER},
+        {unknown_key, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE},
+    };
+    for (const auto& [spend, error] : spends) {
+        const auto without{Verify(spend, PQ_STANDARD_FLAGS)};
+        BOOST_CHECK(!without.ok);
+        BOOST_CHECK_EQUAL(ScriptErrorString(without.err), ScriptErrorString(error));
+        const auto with{Verify(spend, PQ_STANDARD_FLAGS | SCRIPT_VERIFY_PQ_SUNSET)};
+        BOOST_CHECK(!with.ok);
+        BOOST_CHECK_EQUAL(ScriptErrorString(with.err), ScriptErrorString(SCRIPT_ERR_SIG_SUNSET));
+    }
+
+    // Every Taproot key path spend fails, also one with an invalid signature.
+    Spend key_path{GetScriptForDestination(WitnessV1Taproot{XOnlyPubKey{GenerateRandomKey().GetPubKey()}})};
+    key_path.tx.vin[0].scriptWitness.stack = {valtype(64, 0x01)};
+    const auto with{Verify(key_path, PQ_CONSENSUS_FLAGS | SCRIPT_VERIFY_PQ_SUNSET)};
+    BOOST_CHECK(!with.ok);
+    BOOST_CHECK_EQUAL(ScriptErrorString(with.err), ScriptErrorString(SCRIPT_ERR_SIG_SUNSET));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

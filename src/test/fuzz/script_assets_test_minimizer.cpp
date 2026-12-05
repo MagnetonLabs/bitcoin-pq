@@ -100,13 +100,14 @@ const std::map<std::string, script_verify_flag_name> FLAG_NAMES = {
     {std::string("TAPROOT"), SCRIPT_VERIFY_TAPROOT},
     {std::string("P2MR"), SCRIPT_VERIFY_P2MR},
     {std::string("SLHDSA"), SCRIPT_VERIFY_SLHDSA},
+    {std::string("PQ_SUNSET"), SCRIPT_VERIFY_PQ_SUNSET},
 };
 
 std::vector<script_verify_flags> AllFlags()
 {
     std::vector<script_verify_flags> ret;
 
-    for (unsigned int i = 0; i < 512; ++i) {
+    for (unsigned int i = 0; i < 1024; ++i) {
         script_verify_flags flag = 0;
         if (i & 1) flag |= SCRIPT_VERIFY_P2SH;
         if (i & 2) flag |= SCRIPT_VERIFY_DERSIG;
@@ -117,6 +118,7 @@ std::vector<script_verify_flags> AllFlags()
         if (i & 64) flag |= SCRIPT_VERIFY_TAPROOT;
         if (i & 128) flag |= SCRIPT_VERIFY_P2MR;
         if (i & 256) flag |= SCRIPT_VERIFY_SLHDSA;
+        if (i & 512) flag |= SCRIPT_VERIFY_PQ_SUNSET;
 
         // SCRIPT_VERIFY_WITNESS requires SCRIPT_VERIFY_P2SH
         if (flag & SCRIPT_VERIFY_WITNESS && !(flag & SCRIPT_VERIFY_P2SH)) continue;
@@ -172,8 +174,9 @@ void Test(const std::string& str)
         MutableTransactionSignatureChecker txcheck(&tx, idx, prevouts[idx].nValue, txdata, MissingDataBehavior::ASSERT_FAIL);
         for (const auto flags : ALL_FLAGS) {
             // "final": true tests are valid for all flags. Others are only valid with flags that are
-            // a subset of test_flags.
-            if (final || ((flags & test_flags) == flags)) {
+            // a subset of test_flags. Except SCRIPT_VERIFY_PQ_SUNSET, which refuses every ECDSA and
+            // Schnorr signature: no test is valid with it unless test_flags has it.
+            if ((final && !(flags & SCRIPT_VERIFY_PQ_SUNSET & ~test_flags)) || ((flags & test_flags) == flags)) {
                 (void)VerifyScript(tx.vin[idx].scriptSig, prevouts[idx].scriptPubKey, &tx.vin[idx].scriptWitness, flags, txcheck, nullptr);
             }
         }
