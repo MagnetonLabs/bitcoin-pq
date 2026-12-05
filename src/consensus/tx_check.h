@@ -12,9 +12,14 @@
  * belongs in tx_verify.h/cpp instead.
  */
 
+class CScript;
 class CTransaction;
 class TxValidationState;
 
 bool CheckTransaction(const CTransaction& tx, TxValidationState& state);
+
+/** Whether Phase A of the sunset rules (BIP 361, doc/pq/spec.md Part 4) allows an output with this
+ *  script: a witness program of version 2 or higher, or a script that is provably unspendable. */
+bool IsPQSunsetOutput(const CScript& script_pub_key);
 
 #endif // BITCOIN_CONSENSUS_TX_CHECK_H

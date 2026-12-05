@@ -66,3 +66,11 @@ bool CheckTransaction(const CTransaction& tx, TxValidationState& state)
 
     return true;
 }
+
+bool IsPQSunsetOutput(const CScript& script_pub_key)
+{
+    int version;
+    std::vector<unsigned char> program;
+    if (script_pub_key.IsWitnessProgram(version, program)) return version >= 2;
+    return script_pub_key.IsUnspendable();
+}

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test the sunset rules of BIP 361 (doc/pq/spec.md, Part 4).
+
+Node 0 has the pqsunset deployment active from the genesis block. Node 1 has the post-quantum
+deployment ("pq", always active on regtest) but not pqsunset: each block that node 0 rejects is
+accepted by node 1, which shows that the rule is a soft fork. The nodes are not connected; the
+test builds every block by hand and submits it to both.
+"""
+
+from test_framework.blocktools import (
+    COINBASE_MATURITY,
+    add_witness_commitment,
+    create_block,
+    create_coinbase,
+)
+from test_framework.messages import (
+    COIN,
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxInWitness,
+    CTxOut,
+)
+from test_framework.script import (
+    CScript,
+    OP_3,
+    OP_RETURN,
+    OP_TRUE,
+    hash160,
+    p2mr_construct,
+    p2mr_control_block,
+)
+from test_framework.script_util import (
+    PAY_TO_ANCHOR,
+    key_to_p2wpkh_script,
+    keyhash_to_p2pkh_script,
+    output_key_to_p2tr_script,
+)
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal
+from test_framework.wallet_util import generate_keypair
+
+PQSUNSET_ON = "-vbparams=pqsunset:-1:9223372036854775807"
+# The first block of Phase A. The coinbase outputs of blocks 1 to 10 are mature from it on, so
+# the blocks of Phase A can hold transactions that spend them.
+PHASE_A = COINBASE_MATURITY + 10
+# Phase B starts 1,000 blocks after Phase A, a height this test never reaches: every block it
+# builds is judged by the rules of Phase A alone.
+PHASE_B_DELAY = 1000
+REJECT_REASON = "bad-txns-pqsunset-output"
+AMOUNT = 10 * COIN
+FEE = 10_000
+
+
+class PQSunsetTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 2
+        self.setup_clean_chain = True
+        self.extra_args = [
+            [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}"],
+            [],
+        ]
+
+    def setup_network(self):
+        # The nodes disagree on the validity of blocks, so they stay unconnected.
+        self.setup_nodes()
+
+    def run_test(self):
+        # Coinbase outputs pay a P2MR tree with a single leaf, which anyone who knows the leaf can
+        # spend without a signature (doc/pq/spec.md, Part 1). Never do this outside a test.
+        self.tree = p2mr_construct([("true", CScript([OP_TRUE]))])
+        self.coinbases = {}
+        self.privkey, self.pubkey = generate_keypair(wif=True)
+
+        self.test_deployment()
+        self.test_phase_a()
+        self.test_reorg()
+
+    def build_block(self, node, txs=(), *, coinbase_script=None):
+        """A block on top of the tip of node, with a witness commitment. Its coinbase pays the P2MR
+        tree unless another script is given."""
+        tip = node.getbestblockhash()
+        height = node.getblockcount() + 1
+        coinbase = create_coinbase(height, script_pubkey=coinbase_script or self.tree.scriptPubKey)
+        block = create_block(int(tip, 16), coinbase, ntime=node.getblockheader(tip)["time"] + 1, txlist=list(txs))
+        add_witness_commitment(block)
+        block.solve()
+        return block
+
+    def spend_coinbase(self, height, outputs):
+        """A transaction that spends the coinbase output of the block at this height."""
+        tx = CTransaction()
+        tx.vin = [CTxIn(COutPoint(self.coinbases[height].txid_int, 0))]
+        tx.vout = outputs
+        leaf = self.tree.leaves["true"]
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [leaf.script, p2mr_control_block(leaf)]
+        return tx
+
+    def p2mr_output(self):
+        return CTxOut(AMOUNT, self.tree.scriptPubKey)
+
+    def accept(self, block):
+        """Both nodes accept the block and make it their tip."""
+        for node in self.nodes:
+            assert_equal(node.submitblock(block.serialize().hex()), None)
+            assert_equal(node.getbestblockhash(), block.hash_hex)
+        self.coinbases[self.nodes[0].getblockcount()] = block.vtx[0]
+
+    def reject(self, block):
+        """Node 0 rejects the block. Node 1 accepts it, then leaves it so both have the same tip."""
+        node, node_off = self.nodes
+        tip = node.getbestblockhash()
+        assert_equal(node.submitblock(block.serialize().hex()), REJECT_REASON)
+        assert_equal(node.getbestblockhash(), tip)
+        assert_equal(node_off.getbestblockhash(), tip)
+        assert_equal(node_off.submitblock(block.serialize().hex()), None)
+        assert_equal(node_off.getbestblockhash(), block.hash_hex)
+        node_off.invalidateblock(block.hash_hex)
+        assert_equal(node_off.getbestblockhash(), tip)
+
+    def test_deployment(self):
+        self.log.info("A node started with -vbparams=pqsunset lists the deployment as it lists pq")
+        node, node_off = self.nodes
+        deployments = node.getdeploymentinfo()["deployments"]
+        assert_equal(deployments["pqsunset"]["active"], True)
+        assert_equal(deployments["pqsunset"]["bip9"]["status"], "active")
+        # Both are always active, so their entries are the same (an active deployment shows no bit).
+        assert_equal(deployments["pqsunset"], deployments["pq"])
+        template = node.getblocktemplate({"rules": ["segwit"]})
+        assert "pq" in template["rules"]
+        assert "pqsunset" in template["rules"]
+        assert "pq" not in template["vbavailable"]
+        assert "pqsunset" not in template["vbavailable"]
+
+        self.log.info("A node started without it lists it nowhere")
+        assert "pq" in node_off.getdeploymentinfo()["deployments"]
+        assert "pqsunset" not in node_off.getdeploymentinfo()["deployments"]
+        template = node_off.getblocktemplate({"rules": ["segwit"]})
+        assert "pq" in template["rules"]
+        assert "pqsunset" not in template["rules"]
+        assert "pqsunset" not in template["vbavailable"]
+
+    def test_phase_a(self):
+        node = self.nodes[0]
+        p2wpkh = key_to_p2wpkh_script(self.pubkey)
+
+        self.log.info("Before Phase A, any output is allowed")
+        while node.getblockcount() < PHASE_A - 2:
+            self.accept(self.build_block(node))
+        legacy_tx = self.spend_coinbase(1, [CTxOut(AMOUNT, p2wpkh)])
+        self.accept(self.build_block(node, [legacy_tx]))
+        assert_equal(node.getblockcount(), PHASE_A - 1)
+
+        self.log.info("In Phase A, a block with an output that is not post-quantum is invalid")
+        self.log.info("- a coinbase that pays P2PKH")
+        self.reject(self.build_block(node, coinbase_script=keyhash_to_p2pkh_script(hash160(self.pubkey))))
+        self.log.info("- one P2TR output among P2MR outputs")
+        p2tr = CTxOut(AMOUNT, output_key_to_p2tr_script(bytes([1] * 32)))
+        self.reject(self.build_block(node, [self.spend_coinbase(2, [self.p2mr_output(), p2tr, self.p2mr_output()])]))
+        self.log.info("- a pay-to-anchor output")
+        self.reject(self.build_block(node, [self.spend_coinbase(3, [self.p2mr_output(), CTxOut(0, PAY_TO_ANCHOR)])]))
+
+        self.log.info("In Phase A, P2MR, witness version 3 and OP_RETURN outputs are allowed")
+        allowed_tx = self.spend_coinbase(4, [
+            self.p2mr_output(),
+            CTxOut(AMOUNT, CScript([OP_3, bytes([1] * 32)])),
+            CTxOut(0, CScript([OP_RETURN, b"pqsunset"])),
+        ])
+        block = self.build_block(node, [allowed_tx])
+        # The witness commitment is an OP_RETURN output of the coinbase.
+        assert_equal(block.vtx[0].vout[-1].scriptPubKey[0], OP_RETURN)
+        self.accept(block)
+        assert_equal(node.getblockcount(), PHASE_A)
+
+        self.log.info("In Phase A, a coin of an output created before it can be spent into P2MR")
+        spend = CTransaction()
+        spend.vin = [CTxIn(COutPoint(legacy_tx.txid_int, 0))]
+        spend.vout = [CTxOut(AMOUNT - FEE, self.tree.scriptPubKey)]
+        prevtxs = [{"txid": legacy_tx.txid_hex, "vout": 0, "scriptPubKey": p2wpkh.hex(), "amount": AMOUNT / COIN}]
+        signed = node.signrawtransactionwithkey(spend.serialize().hex(), [self.privkey], prevtxs)
+        assert_equal(signed["complete"], True)
+        self.accept(self.build_block(node, [signed["hex"]]))
+        assert_equal(node.getblockcount(), PHASE_A + 1)
+        assert_equal(node.gettxout(legacy_tx.txid_hex, 0), None)
+
+    def test_reorg(self):
+        self.log.info("After a reorg below Phase A, a block is judged by the rules of its own height")
+        node = self.nodes[0]
+        p2wpkh = key_to_p2wpkh_script(self.pubkey)
+        last_before = node.getblockhash(PHASE_A - 1)
+        for n in self.nodes:
+            n.invalidateblock(last_before)
+            assert_equal(n.getblockcount(), PHASE_A - 2)
+        self.log.info("- the last block before Phase A may have a P2WPKH output")
+        self.accept(self.build_block(node, coinbase_script=p2wpkh))
+        assert_equal(node.getblockcount(), PHASE_A - 1)
+        self.log.info("- the first block of Phase A on top of it may not")
+        self.reject(self.build_block(node, coinbase_script=p2wpkh))
+
+
+if __name__ == '__main__':
+    PQSunsetTest(__file__).main()

@@ -7,12 +7,15 @@
 #include <chainparamsbase.h>
 #include <common/args.h>
 #include <consensus/params.h>
+#include <consensus/tx_check.h>
 #include <deploymentstatus.h>
 #include <kernel/chainparams.h>
+#include <script/script.h>
 #include <sync.h>
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <util/chaintype.h>
+#include <util/strencodings.h>
 #include <validation.h>
 #include <versionbits.h>
 
@@ -271,6 +274,48 @@ BOOST_AUTO_TEST_CASE(pqsunset_phase_options)
     const MockChain mock{2};
     VersionBitsCache cache;
     BOOST_CHECK_EQUAL(GetPQSunsetPhase(mock.Prev(1), both_max->GetConsensus(), cache), PQSunsetPhase::NONE);
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_output)
+{
+    const auto bytes{[](size_t size, uint8_t value) { return std::vector<uint8_t>(size, value); }};
+    const auto program{[&](opcodetype version, size_t size) { return CScript() << version << bytes(size, 0x01); }};
+    const auto pubkey{bytes(33, 0x02)};
+    //! A script of this many OP_TRUE.
+    const auto ops{[&](size_t size) { const auto script_bytes{bytes(size, OP_TRUE)}; return CScript(script_bytes.begin(), script_bytes.end()); }};
+
+    // Phase A allows witness programs of version 2 or higher, of any valid length, and scripts that
+    // are provably unspendable (E2).
+    for (const CScript& script : {
+             program(OP_2, 32),
+             program(OP_2, 20),
+             program(OP_2, 2),
+             program(OP_2, 40),
+             program(OP_3, 32),
+             program(OP_16, 32),
+             CScript() << OP_RETURN,
+             CScript() << OP_RETURN << bytes(80, 0x01),
+             ops(10'001),
+         }) {
+        BOOST_CHECK_MESSAGE(IsPQSunsetOutput(script), HexStr(script));
+    }
+
+    for (const CScript& script : {
+             CScript() << pubkey << OP_CHECKSIG,                                                  // P2PK
+             CScript() << OP_DUP << OP_HASH160 << bytes(20, 0x01) << OP_EQUALVERIFY << OP_CHECKSIG, // P2PKH
+             CScript() << OP_HASH160 << bytes(20, 0x01) << OP_EQUAL,                              // P2SH
+             CScript() << OP_1 << pubkey << pubkey << OP_2 << OP_CHECKMULTISIG,                   // bare multisig
+             program(OP_0, 20),                                                                   // P2WPKH
+             program(OP_0, 32),                                                                   // P2WSH
+             program(OP_1, 32),                                                                   // P2TR
+             CScript() << OP_1 << std::vector<uint8_t>{0x4e, 0x73},                               // pay-to-anchor
+             program(OP_2, 41),                                                                   // too long for a witness program
+             CScript(),
+             CScript() << OP_TRUE,
+             ops(10'000),                                                                         // the largest size that is not unspendable
+         }) {
+        BOOST_CHECK_MESSAGE(!IsPQSunsetOutput(script), HexStr(script));
+    }
 }
 
 //! The node's own chainstate manager answers with its parameters.

@@ -697,8 +697,32 @@ make no sense. A node with `pq` off and `pqsunset` on enforces no sunset rule. W
 active after the first block of a phase, that phase applies from the first block for which `pq`
 is active.
 
+### Phase A: new outputs must be post-quantum
+
+In a block of Phase A or Phase B, every output of every transaction, the coinbase included, must
+be one of:
+
+* a witness program of version 2 to 16, of any length that makes it a witness program (2 to 40
+  bytes): P2MR and the undefined versions 3 to 16;
+* a provably unspendable script: one that starts with `OP_RETURN`, or one longer than 10,000
+  bytes.
+
+Any other output makes the block invalid with `bad-txns-pqsunset-output`. Witness versions 0 and
+1 (P2WPKH, P2WSH, P2TR and pay-to-anchor) are refused, and so is every script that is not a
+witness program (P2PK, P2PKH, P2SH, bare multisig). The witness commitment of the coinbase is an
+`OP_RETURN` output and stays allowed.
+
+Versions 3 to 16 stay allowed because a later soft fork cannot allow again what Phase A refuses:
+refusing them would end every future output type. Pay-to-anchor outputs (version 1, two bytes)
+cannot be created in Phase A, so zero-fee package relay that depends on them stops working.
+
+The rule restricts outputs only: a coin created before Phase A, of any type, can still be spent
+in Phase A into an allowed output.
+
 ### Tests
 
 | What | Where |
 |---|---|
 | The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the values of the two options | `src/test/pqsunset_tests.cpp` |
+| The outputs that Phase A allows and refuses | `src/test/pqsunset_tests.cpp` |
+| `getdeploymentinfo` and `getblocktemplate` list `pqsunset` like `pq` when it is turned on, and not otherwise; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height | `test/functional/feature_pqsunset.py` |

@@ -4194,6 +4194,19 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", strprintf("%s : weight limit failed", __func__));
     }
 
+    // Phase A of the sunset rules (BIP 361): every output of every transaction, the coinbase
+    // included, must be post-quantum or provably unspendable. Phase B includes this rule.
+    if (GetPQSunsetPhase(pindexPrev, chainman) != PQSunsetPhase::NONE) {
+        for (const auto& tx : block.vtx) {
+            for (const CTxOut& txout : tx->vout) {
+                if (!IsPQSunsetOutput(txout.scriptPubKey)) {
+                    return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-pqsunset-output",
+                                         strprintf("transaction %s has an output that is not post-quantum", tx->GetHash().ToString()));
+                }
+            }
+        }
+    }
+
     return true;
 }
 
