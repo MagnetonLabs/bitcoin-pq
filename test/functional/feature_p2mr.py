@@ -103,8 +103,9 @@ class P2MRTest(BitcoinTestFramework):
         # The wallet is only used by one part of the test, which is skipped without it.
         self.uses_wallet = None
         self.extra_args = [
-            ["-acceptnonstdtxn=0"],
-            ["-acceptnonstdtxn=0", PQ_OFF],
+            # The block filter index is for scanblocks.
+            ["-acceptnonstdtxn=0", "-blockfilterindex=1"],
+            ["-acceptnonstdtxn=0", "-blockfilterindex=1", PQ_OFF],
             ["-acceptnonstdtxn=0", PQ_SIGNALLED],
         ]
 
@@ -648,6 +649,21 @@ class P2MRTest(BitcoinTestFramework):
             assert_equal(node.deriveaddresses(desc), [addresses[1]])
         assert_equal(node.scantxoutset("start", [descsum_create(fixed[0])])["unspents"], [])
 
+        self.log.info("generateblock pays to an mr() descriptor, and scanblocks and getdescriptoractivity find the block through it")
+        desc = descsum_create(fixed[2])
+        blockhash = self.generateblock(node, desc, [], sync_fun=self.no_op)["hash"]
+        block = node.getblock(blockhash, 2)
+        coinbase = block["tx"][0]
+        assert_equal(coinbase["vout"][0]["scriptPubKey"]["hex"], scripts[2].hex())
+        self.wait_until(lambda: node.getindexinfo()["basic block filter index"]["best_block_height"] == block["height"])
+        for scan_object in (desc, {"desc": descsum_create(private), "range": [2, 2]}):
+            assert_equal(node.scanblocks("start", [scan_object], 0, None, "basic", {"filter_false_positives": True})["relevant_blocks"], [blockhash])
+        assert_equal(node.scanblocks("start", [descsum_create(fixed[0])], block["height"], None, "basic", {"filter_false_positives": True})["relevant_blocks"], [])
+        (receive,) = node.getdescriptoractivity([blockhash], [desc], True)["activity"]
+        assert_equal((receive["type"], receive["txid"], receive["vout"], receive["blockhash"], receive["output_spk"]["hex"]),
+                     ("receive", coinbase["txid"], 0, blockhash, scripts[2].hex()))
+        assert_equal(node.getdescriptoractivity([blockhash], [descsum_create(fixed[0])], True)["activity"], [])
+
         self.log.info("With the deployment off, mr() is an unknown function as it is in Bitcoin Core")
         for desc in (fixed[1], private, public):
             unknown = "zz" + desc[2:]
@@ -658,6 +674,10 @@ class P2MRTest(BitcoinTestFramework):
                 assert_raises_rpc_error(-5, error, node_off.deriveaddresses, text_sum)
                 assert_raises_rpc_error(-5, error, node_off.generatetodescriptor, 1, text_sum, called_by_framework=True)
                 assert_raises_rpc_error(-5, error, node_off.scantxoutset, "start", [text_sum])
+                assert_raises_rpc_error(-5, error, node_off.scanblocks, "start", [text_sum])
+                assert_raises_rpc_error(-5, error, node_off.getdescriptoractivity, [node_off.getbestblockhash()], [text_sum])
+                # generateblock reads an address where it does not read a descriptor.
+                assert_raises_rpc_error(-5, "Error: Invalid address or descriptor", node_off.generateblock, text_sum, [], called_by_framework=True)
         # An address of the type is still an address there.
         assert_equal(node_off.deriveaddresses(descsum_create(f"addr({addresses[1]})")), [addresses[1]])
 
