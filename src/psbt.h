@@ -134,7 +134,8 @@ PSBTProprietary MakePQField(uint64_t subtype, std::span<const unsigned char> key
  *  well-formed is not in here, and stays in the PSBT as it is. */
 struct PSBTP2MRInputFields {
     //! Leaf scripts with their control blocks, and the Merkle root if the input names it.
-    //! Nothing here is checked against the output that the input spends.
+    //! Nothing here is checked against the output that the input spends, except the leaf
+    //! scripts when PSBTInput::GetP2MRFields is given its Merkle root.
     P2MRSpendData spenddata;
     //! (SLH-DSA public key, leaf hash) -> signature, with the hash type byte if there is one
     std::map<std::pair<SLHDSAPubKey, uint256>, std::vector<unsigned char>> slhdsa_sigs;
@@ -359,7 +360,9 @@ public:
     std::set<PSBTProprietary> m_proprietary;
     std::optional<int> sighash_type;
 
-    PSBTP2MRInputFields GetP2MRFields() const;
+    //! With the Merkle root of the output that the input spends, leaf scripts whose control block
+    //! does not show that they are in that tree are left out.
+    PSBTP2MRInputFields GetP2MRFields(const uint256* merkle_root = nullptr) const;
     void FillSignatureData(SignatureData& sigdata) const;
     void FromSignatureData(const SignatureData& sigdata);
     void Merge(const PSBTInput& input);

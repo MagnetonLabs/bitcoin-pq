@@ -400,15 +400,21 @@ bool IsP2MRControlSize(size_t size)
 }
 } // namespace
 
-PSBTP2MRInputFields PSBTInput::GetP2MRFields() const
+PSBTP2MRInputFields PSBTInput::GetP2MRFields(const uint256* merkle_root) const
 {
     PSBTP2MRInputFields fields;
     for (const auto& field : m_proprietary) {
         if (const auto control{PQKeyData(field, PSBT_IN_PQ_P2MR_LEAF_SCRIPT)}) {
             // Key: the control block. Value: the script, then one byte of leaf version.
             if (!IsP2MRControlSize(control->size()) || field.value.empty()) continue;
+            const std::span script{std::span{field.value}.first(field.value.size() - 1)};
+            const uint8_t leaf_version{field.value.back()};
+            // With the Merkle root of the output: only a control block that the signer takes
+            // for a leaf of that tree (SignP2MR), so that one of another tree is not the
+            // shorter one below.
+            if (merkle_root && ((*control)[0] != (leaf_version | 1) || ComputeP2MRMerkleRoot(*control, ComputeTapleafHash(leaf_version, script)) != *merkle_root)) continue;
             P2MRSpendData leaf;
-            leaf.scripts[{std::vector<unsigned char>{field.value.begin(), field.value.end() - 1}, int{field.value.back()}}].assign(control->begin(), control->end());
+            leaf.scripts[{std::vector<unsigned char>{script.begin(), script.end()}, int{leaf_version}}].assign(control->begin(), control->end());
             // Of two control blocks for one leaf, the shorter one is kept.
             fields.spenddata.Merge(std::move(leaf));
         } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_SLHDSA_SIG)}) {
@@ -897,6 +903,12 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     // If neither are provided, use SIGHASH_DEFAULT if it is taproot, and SIGHASH_ALL for everything else.
     // A P2MR output is signed as a Taproot output is, while the rules for it are active.
     const bool p2mr{options.p2mr_active && utxo.scriptPubKey.IsPayToMerkleRoot()};
+    if (p2mr) {
+        // The leaf scripts again, now that the output is known: read without it, a control
+        // block of another tree takes the place of a longer one of this tree.
+        const uint256 merkle_root{std::span{utxo.scriptPubKey}.subspan(2)};
+        sigdata.p2mr_spenddata = input.GetP2MRFields(&merkle_root).spenddata;
+    }
     const bool default_hash_type{utxo.scriptPubKey.IsPayToTaproot() || p2mr};
     int sighash{options.sighash_type.value_or(default_hash_type ? SIGHASH_DEFAULT : SIGHASH_ALL)};
 

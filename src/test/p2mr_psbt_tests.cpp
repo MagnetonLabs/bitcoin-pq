@@ -617,6 +617,91 @@ BOOST_AUTO_TEST_CASE(tree_that_the_signer_does_not_know)
     }
 }
 
+BOOST_AUTO_TEST_CASE(control_block_of_another_tree_beside_the_right_one)
+{
+    // Two leaf script fields for one leaf: one with the control block of the tree that is spent,
+    // and one with a shorter control block that is not of that tree. The shorter one does not
+    // take the place of the right one.
+    Test test;
+    const Leaf& leaf{test.outputs[0].schnorr_leaf};
+    const XOnlyPubKey& xonly{test.outputs[0].xonly};
+    std::vector<unsigned char> leaf_value{leaf.first};
+    leaf_value.push_back(0xc0);
+    std::vector<unsigned char> foreign_a(34, 0x42), foreign_b(34, 0x43);
+    for (auto* foreign : {&foreign_a, &foreign_b}) {
+        (*foreign)[0] = 32;
+        (*foreign)[33] = OP_CHECKSLHDSA;
+    }
+    //! A PSBT with the signature of a signer that knows the tree, and one more leaf script field.
+    const auto signed_with_field{[&](const P2MRSpendData& tree, const std::vector<unsigned char>& control) {
+        FlatSigningProvider keys{test.keys};
+        keys.mr_trees.emplace(tree.merkle_root, tree);
+        auto psbt{Test::MakePSBT(GetScriptForDestination(WitnessV2P2MR{tree.merkle_root}), test.outputs[1].script)};
+        BOOST_CHECK(Sign(keys, psbt, Options(P2MRLeaf::SCHNORR, /*finalize=*/false)).has_value());
+        BOOST_REQUIRE(psbt.inputs[0].m_tap_script_sigs.contains({xonly, ComputeTapleafHash(0xc0, leaf.first)}));
+        psbt.inputs[0].m_proprietary.insert(MakePQField(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, control, leaf_value));
+        return psbt;
+    }};
+    //! The control block of the final witness, if there is one.
+    const auto final_control{[](const PartiallySignedTransaction& psbt) {
+        const auto& stack{psbt.inputs[0].final_script_witness.stack};
+        return stack.size() == 3 ? stack[2] : std::vector<unsigned char>{};
+    }};
+    const auto has_field{[](const PartiallySignedTransaction& psbt, const std::vector<unsigned char>& control) {
+        return psbt.inputs[0].m_proprietary.contains(MakePQField(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, control, {}));
+    }};
+
+    {
+        // The leaf at depth 2, and its control block in the tree of the descriptor, at depth 1.
+        const auto tree{*Assert(BuildP2MRTree({{2, leaf.first, 0xc0}, {2, foreign_a, 0xc0}, {1, foreign_b, 0xc0}}))};
+        const auto& right{tree.scripts.at(leaf)};
+        const auto& shorter{test.outputs[0].tree.scripts.at(leaf)};
+        BOOST_REQUIRE_EQUAL(right.size(), 65U);
+        BOOST_REQUIRE_EQUAL(shorter.size(), 33U);
+        auto psbt{signed_with_field(tree, shorter)};
+        BOOST_REQUIRE(has_field(psbt, right) && has_field(psbt, shorter));
+        // Read without the output, the fields say the shorter one.
+        BOOST_CHECK(psbt.inputs[0].GetP2MRFields().spenddata.scripts.at(leaf) == shorter);
+        BOOST_CHECK(psbt.inputs[0].GetP2MRFields(&tree.merkle_root).spenddata.scripts == tree.scripts);
+        const auto before{Bytes(psbt)};
+
+        // A signer without keys and without the tree has nothing to add, and both fields stay.
+        auto not_final{psbt};
+        BOOST_CHECK(Sign(DUMMY_SIGNING_PROVIDER, not_final, Options(P2MRLeaf::SCHNORR, /*finalize=*/false)).has_value());
+        BOOST_CHECK(Bytes(not_final) == before);
+
+        BOOST_CHECK(FinalizePSBT(psbt, /*p2mr_active=*/true));
+        BOOST_CHECK(IsFinalAndValid(psbt));
+        BOOST_CHECK(final_control(psbt) == right);
+        BOOST_CHECK(has_field(psbt, right) && has_field(psbt, shorter));
+    }
+    {
+        // The leaf twice, at depth 1 and at depth 2. The shorter control block has the right
+        // path and a control byte that the leaf version does not go with: the signer does not
+        // use it, and the block of depth 2 is the one that is left.
+        const auto tree{*Assert(BuildP2MRTree({{1, leaf.first, 0xc0}, {2, leaf.first, 0xc0}, {2, foreign_a, 0xc0}}))};
+        const uint256 leaf_hash{ComputeTapleafHash(0xc0, leaf.first)}, foreign_hash{ComputeTapleafHash(0xc0, foreign_a)};
+        std::vector<unsigned char> right{0xc1};
+        right.insert(right.end(), foreign_hash.begin(), foreign_hash.end());
+        right.insert(right.end(), leaf_hash.begin(), leaf_hash.end());
+        BOOST_REQUIRE(ComputeP2MRMerkleRoot(right, leaf_hash) == tree.merkle_root);
+        std::vector<unsigned char> shorter{tree.scripts.at(leaf)};
+        BOOST_REQUIRE_EQUAL(shorter.size(), 33U);
+        auto psbt{signed_with_field(tree, right)};
+        BOOST_REQUIRE(has_field(psbt, shorter));
+        psbt.inputs[0].m_proprietary.erase(MakePQField(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, shorter, {}));
+        shorter[0] = 0xc3;
+        psbt.inputs[0].m_proprietary.insert(MakePQField(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, shorter, leaf_value));
+        BOOST_CHECK(psbt.inputs[0].GetP2MRFields().spenddata.scripts.at(leaf) == shorter);
+        BOOST_CHECK(psbt.inputs[0].GetP2MRFields(&tree.merkle_root).spenddata.scripts.at(leaf) == right);
+
+        BOOST_CHECK(FinalizePSBT(psbt, /*p2mr_active=*/true));
+        BOOST_CHECK(IsFinalAndValid(psbt));
+        BOOST_CHECK(final_control(psbt) == right);
+        BOOST_CHECK(has_field(psbt, right) && has_field(psbt, shorter));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(wrong_signature_in_the_psbt)
 {
     // A signature that is not one, for a leaf of the wallet: the input is not complete.
