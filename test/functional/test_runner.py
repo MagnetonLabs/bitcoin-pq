@@ -145,6 +145,7 @@ BASE_SCRIPTS = [
     'wallet_taproot.py',
     'wallet_p2mr.py',
     'wallet_p2mr_migrate.py',
+    'wallet_pqsunset.py',
     'feature_bip68_sequence.py',
     'rpc_packages.py',
     'rpc_bind.py --ipv4',

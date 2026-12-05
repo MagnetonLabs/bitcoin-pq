@@ -7,6 +7,7 @@
 #include <common/messages.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/tx_check.h>
 #include <consensus/validation.h>
 #include <interfaces/chain.h>
 #include <node/types.h>
@@ -1100,8 +1101,15 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     CAmount recipients_sum = 0;
     const OutputType change_type = wallet.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : wallet.m_default_change_type, vecSend);
     ReserveDestination reservedest(&wallet, change_type);
+    // While the next block is in Phase A or Phase B of pqsunset, the mempool and blocks refuse a
+    // transaction with an output that is not post-quantum. Such an output is refused here, before
+    // anything is selected or signed, and change goes to a P2MR address (TransactionChangeType).
+    const bool pq_sunset{wallet.SunsetPhase() != PQSunsetPhase::NONE};
     unsigned int outputs_to_subtract_fee_from = 0; // The number of outputs which we are subtracting the fee from
     for (const auto& recipient : vecSend) {
+        if (pq_sunset && !IsPQSunsetOutput(GetScriptForDestination(recipient.dest))) {
+            return util::Error{Untranslated(std::string{PQSUNSET_OUTPUT_ERROR})};
+        }
         if (!MoneyRange(recipient.nAmount) || !MoneyRange(recipients_sum + recipient.nAmount)) {
             return util::Error{_("Transaction output amount must be valid")};
         }
@@ -1126,6 +1134,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // coin control: send change to custom address
     if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
         scriptChange = GetScriptForDestination(coin_control.destChange);
+        if (pq_sunset && !IsPQSunsetOutput(scriptChange)) {
+            return util::Error{Untranslated(std::string{PQSUNSET_OUTPUT_ERROR})};
+        }
     } else { // no coin control: send change to newly generated address
         // Note: We use a new key here to keep it from being obvious which side is the change.
         //  The drawback is that by not reusing a previous key, the change may be lost if a
@@ -1139,7 +1150,12 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         CTxDestination dest;
         auto op_dest = reservedest.GetReservedDestination(true);
         if (!op_dest) {
-            error = _("Transaction needs a change address, but we can't generate it.") + Untranslated(" ") + util::ErrorString(op_dest);
+            // A wallet without P2MR descriptors has no change address after Phase A.
+            if (pq_sunset && !wallet.GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) {
+                error = Untranslated(std::string{PQSUNSET_CHANGE_ERROR});
+            } else {
+                error = _("Transaction needs a change address, but we can't generate it.") + Untranslated(" ") + util::ErrorString(op_dest);
+            }
         } else {
             dest = *op_dest;
             scriptChange = GetScriptForDestination(dest);

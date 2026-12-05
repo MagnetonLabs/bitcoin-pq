@@ -577,7 +577,8 @@ option decides the signature and the size that the fee is set for:
 * A transaction of standard size has room for 49 inputs with an SLH-DSA signature. With 50 the
   wallet answers "Transaction too large".
 * The change of a transaction that a wallet with P2MR descriptors makes goes to a P2MR address
-  while the deployment is active, unless `-changetype` or `change_type` say otherwise.
+  while the deployment is active, unless `-changetype` or `change_type` say otherwise (in Phase A
+  of `pqsunset` whatever they say, Part 4).
   `change_type` takes `p2mr`. `getrawchangeaddress` without a type gives an address of the type
   it gave before the wallet had P2MR descriptors.
 * **Limit:** a transaction that is funded under one value of `-p2mrspend` and signed under the
@@ -741,6 +742,27 @@ template of `getblocktemplate` has a placeholder coinbase that pays `OP_RETURN` 
 `OP_TRUE`, because Phase A refuses an `OP_TRUE` output; the client builds its own coinbase, and
 the answer of `getblocktemplate` does not change.
 
+### The wallet in Phase A
+
+While the next block is in Phase A or Phase B, the wallet makes no output that the rule refuses:
+
+* A payment to such an output fails before anything is signed or sent, with "This output type is
+  not allowed after Phase A of the pqsunset deployment". This holds for `sendtoaddress`,
+  `sendmany`, `send`, `sendall`, `fundrawtransaction`, `walletcreatefundedpsbt`, `bumpfee` and
+  `psbtbumpfee` (their `outputs`), and for a change address given with `changeAddress` or
+  `change_address`. `OP_RETURN` data outputs stay allowed.
+* Change goes to a P2MR address, whatever `-changetype` or `change_type` say. A wallet without
+  P2MR descriptors has no such address: a transaction that needs change fails with "Change must
+  be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"".
+* `getnewaddress` and `getrawchangeaddress` without a type give a P2MR address, whatever
+  `-addresstype` and `-changetype` say. With another type they fail with the error for outputs
+  above. In a wallet without P2MR descriptors `getnewaddress` fails with "Addresses must be P2MR
+  after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"" and
+  `getrawchangeaddress` with the error for change.
+* `migratetop2mr` works as before Phase A: it pays only P2MR addresses.
+
+The wallet still spends coins of every type in Phase A, as the rule allows.
+
 ### Phase B: ECDSA and Schnorr signatures (freeze only)
 
 BIP 361 says Phase B restricts ECDSA and Schnorr signatures "by encumbering them with a
@@ -805,3 +827,4 @@ transaction that the rule refuses, and the generate RPCs do not fail because of 
 | No script vector of v32.1 changes without the rule, and adding the rule never makes an invalid spend valid | `src/test/transaction_tests.cpp`, `src/test/script_tests.cpp`, `src/test/txvalidationcache_tests.cpp`, the `script_flags` fuzz target |
 | `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height; in the mempool: a transaction with a P2WPKH output and its child are removed when the tip makes the next block Phase A, a transaction that pays P2MR stays, and the template does not list them; in Phase A the mempool refuses a P2WPKH and a P2TR output, which a node without `pqsunset` accepts, and accepts P2MR and `OP_RETURN`; `generatetoaddress`, `generatetodescriptor` and `generateblock` paying P2WPKH fail, and `generatetoaddress` to a P2MR address mines; after a reorg whose new tip makes the next block Phase A, a transaction with a P2WPKH output from a disconnected block does not return to the mempool, and does on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |
 | Phase B, on a chain of its own: when the tip makes the next block the first one of Phase B, the mempool, holding a P2WPKH spend and a P2MR SLH-DSA spend, is emptied and the template is empty; then spends of P2PK, P2PKH, P2SH 2-of-3 multisig, P2WPKH (one that the mempool had accepted before), P2WSH 1-of-2 multisig with one signature, the P2TR key path, a P2TR `OP_CHECKSIG` script path, a P2TR 1-of-2 `OP_CHECKSIGADD` with one signature and a P2MR Schnorr leaf are refused by the mempool and in a block, accepted by the mempool and in a block by a node without `pqsunset`, and accepted in a block by a node with `pqsunset` but not `pq`; a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT`, 0-of-1 `OP_CHECKMULTISIG`, a timelock branch beside an untaken `OP_CHECKSIG` branch, a tapscript `OP_CHECKSIGADD` with an empty signature and a P2MR SLH-DSA leaf are mined in the first block of Phase B; the `script_flags` of `getdeploymentinfo`; a reorg below Phase B returns the spends of the disconnected blocks to the mempool and a P2WPKH spend is mined before Phase B; a reorg into Phase B empties the mempool, a spend without a signature from a disconnected block returns and the P2WPKH spend does not, except on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |
+| The wallet in Phase A: before it, a payment to P2WPKH and change of the type of `-changetype`; in it, payments to P2WPKH and P2TR refused by `sendtoaddress`, `sendmany`, `sendall`, `send`, `walletcreatefundedpsbt`, `fundrawtransaction` and `psbtbumpfee`, and a P2WPKH change address; P2MR change with `-changetype=bech32` and `change_type` `bech32`, after `bumpfee` too; an `OP_RETURN` output; addresses of each type; a wallet without P2MR descriptors before and after `createwalletdescriptor "p2mr"`; `migratetop2mr`; a node without `pqsunset` pays P2WPKH at the same height | `test/functional/wallet_pqsunset.py` |

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <common/messages.h>
+#include <consensus/tx_check.h>
 #include <consensus/validation.h>
 #include <core_io.h>
 #include <key_io.h>
@@ -1468,6 +1469,16 @@ RPCMethod sendall()
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf, coin_control.m_version)};
             LOCK(pwallet->cs_wallet);
+
+            // sendall does not go through CreateTransaction, which refuses such an output for the
+            // other commands.
+            if (pwallet->SunsetPhase() != PQSunsetPhase::NONE) {
+                for (const CTxOut& out : rawTx.vout) {
+                    if (!IsPQSunsetOutput(out.scriptPubKey)) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
+                    }
+                }
+            }
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};

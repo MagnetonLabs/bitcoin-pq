@@ -50,13 +50,22 @@ RPCMethod getnewaddress()
     // Parse the label first so we don't generate a key if there's an error
     const std::string label{LabelFromValue(request.params[0])};
 
-    OutputType output_type = pwallet->m_default_address_type;
+    // While the next block is in Phase A or Phase B of pqsunset, P2MR is the only address type of
+    // the wallet whose outputs the rule allows.
+    const bool pq_sunset{pwallet->SunsetPhase() != PQSunsetPhase::NONE};
+    OutputType output_type = pq_sunset ? OutputType::P2MR : pwallet->m_default_address_type;
     if (!request.params[1].isNull()) {
         std::optional<OutputType> parsed = ParseWalletOutputType(*pwallet, request.params[1].get_str());
         if (!parsed) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[1].get_str()));
         }
         output_type = parsed.value();
+    }
+    if (pq_sunset && output_type != OutputType::P2MR) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
+    }
+    if (pq_sunset && !pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/false)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_ADDRESS_ERROR});
     }
 
     auto op_dest = pwallet->GetNewDestination(output_type, label);
@@ -96,13 +105,22 @@ RPCMethod getrawchangeaddress()
         throw JSONRPCError(RPC_WALLET_ERROR, "Error: This wallet has no available keys");
     }
 
-    OutputType output_type = pwallet->m_default_change_type.value_or(pwallet->m_default_address_type);
+    // While the next block is in Phase A or Phase B of pqsunset, P2MR is the only address type of
+    // the wallet whose outputs the rule allows.
+    const bool pq_sunset{pwallet->SunsetPhase() != PQSunsetPhase::NONE};
+    OutputType output_type = pq_sunset ? OutputType::P2MR : pwallet->m_default_change_type.value_or(pwallet->m_default_address_type);
     if (!request.params[0].isNull()) {
         std::optional<OutputType> parsed = ParseWalletOutputType(*pwallet, request.params[0].get_str());
         if (!parsed) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf("Unknown address type '%s'", request.params[0].get_str()));
         }
         output_type = parsed.value();
+    }
+    if (pq_sunset && output_type != OutputType::P2MR) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
+    }
+    if (pq_sunset && !pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) {
+        throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_CHANGE_ERROR});
     }
 
     auto op_dest = pwallet->GetNewChangeDestination(output_type);

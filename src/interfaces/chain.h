@@ -288,6 +288,10 @@ public:
     //! Check if the P2MR rules (the "pq" deployment) apply to the next block.
     virtual bool isP2MRActive() = 0;
 
+    //! The phase of the sunset rules (the "pqsunset" deployment) for the next block, as the value
+    //! of PQSunsetPhase: 0 for none, 1 for Phase A, 2 for Phase B.
+    virtual int pqSunsetPhase() = 0;
+
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;
 

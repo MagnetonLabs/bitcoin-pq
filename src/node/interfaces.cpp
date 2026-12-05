@@ -789,6 +789,11 @@ public:
         LOCK(::cs_main);
         return DeploymentActiveAfter(chainman().ActiveChain().Tip(), chainman(), Consensus::DEPLOYMENT_PQ);
     }
+    int pqSunsetPhase() override
+    {
+        LOCK(::cs_main);
+        return static_cast<int>(GetPQSunsetPhase(chainman().ActiveChain().Tip(), chainman()));
+    }
     bool shutdownRequested() override { return ShutdownRequested(m_node); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }
     void initWarning(const bilingual_str& message) override { InitWarning(message); }

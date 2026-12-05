@@ -8,6 +8,7 @@
 
 #include <addresstype.h>
 #include <consensus/amount.h>
+#include <consensus/params.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <kernel/cs_main.h>
@@ -49,6 +50,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -146,6 +148,12 @@ class CCoinControl;
 
 //! Default for -addresstype
 inline constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
+
+//! The errors of a wallet that is asked, while the next block is in Phase A or Phase B of the
+//! pqsunset deployment, for an output that the rule refuses, for change, or for an address.
+inline constexpr std::string_view PQSUNSET_OUTPUT_ERROR{"This output type is not allowed after Phase A of the pqsunset deployment"};
+inline constexpr std::string_view PQSUNSET_CHANGE_ERROR{"Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
+inline constexpr std::string_view PQSUNSET_ADDRESS_ERROR{"Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
 
 inline constexpr uint64_t KNOWN_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE
@@ -669,6 +677,9 @@ public:
     /** Fetch the inputs and sign with SIGHASH_ALL. */
     //! Whether the P2MR rules apply to the next block. False for a wallet that has no chain.
     bool IsP2MRActive() const { return HaveChain() && chain().isP2MRActive(); }
+
+    //! The phase of the sunset rules for the next block. NONE for a wallet that has no chain.
+    PQSunsetPhase SunsetPhase() const { return HaveChain() ? static_cast<PQSunsetPhase>(chain().pqSunsetPhase()) : PQSunsetPhase::NONE; }
 
     /** The kind of leaf that this wallet spends its P2MR outputs through: it signs through no
      *  other, and it sets the fee of a transaction for the witness of this one. From -p2mrspend. */

@@ -2331,6 +2331,12 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
 
 OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const
 {
+    // While the next block is in Phase A or Phase B of pqsunset, only a P2MR output may hold the
+    // change, whatever -changetype or change_type say.
+    if (SunsetPhase() != PQSunsetPhase::NONE) {
+        return OutputType::P2MR;
+    }
+
     // If -changetype is specified, always use that change type.
     if (change_type) {
         return *change_type;
