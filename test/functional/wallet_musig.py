@@ -14,6 +14,7 @@ from test_framework.util import (
     assert_greater_than,
     assert_not_equal,
 )
+from test_framework.wallet_util import generate_keypair
 
 PRIVKEY_RE = re.compile(r"^tr\((.+?)/.+\)#.{8}$")
 PUBKEY_RE = re.compile(r"^tr\((\[.+?\].+?)/.+\)#.{8}$")
@@ -338,6 +339,62 @@ class WalletMuSigTest(BitcoinTestFramework):
         assert "hex" in finalized
         self.nodes[0].sendrawtransaction(finalized["hex"])
 
+    def test_descriptorprocesspsbt_without_secnonce_store(self):
+        self.log.info("Testing that descriptorprocesspsbt adds no nonce whose secret part it cannot keep")
+        node = self.nodes[0]
+        keys = [generate_keypair(wif=True) for _ in range(2)]
+
+        # Each wallet has one of the two private keys. descriptorprocesspsbt is given both.
+        wallets = []
+        for i in range(len(keys)):
+            wallet_name = f"musig_{self.wallet_num}"
+            self.wallet_num += 1
+            node.createwallet(wallet_name)
+            wallet = node.get_wallet_rpc(wallet_name)
+            participants = [wif if i == j else pub.hex() for j, (wif, pub) in enumerate(keys)]
+            res = wallet.importdescriptors([{"desc": descsum_create(f"tr(musig({','.join(participants)}))"), "timestamp": "now"}])
+            assert_equal(res[0]["success"], True)
+            wallets.append(wallet)
+        desc_priv = descsum_create(f"tr(musig({','.join(wif for wif, _ in keys)}))")
+        addr = node.deriveaddresses(node.getdescriptorinfo(desc_priv)["descriptor"])[0]
+
+        self.def_wallet.sendtoaddress(addr, 10)
+        self.generate(node, 1)
+        utxo = wallets[0].listunspent()[0]
+        assert_equal(utxo["address"], addr)
+        psbt = node.createpsbt(inputs=[{"txid": utxo["txid"], "vout": utxo["vout"]}], outputs=[{self.def_wallet.getnewaddress(): 9.999}])
+
+        # The secret nonce has to be kept from the call that makes the public nonce to the call
+        # that makes the partial signature. descriptorprocesspsbt keeps nothing between calls,
+        # so it must not add a public nonce: nobody could ever sign for it, and its presence
+        # would stop a signer that can keep the secret nonce from adding its own.
+        proc = node.descriptorprocesspsbt(psbt, [desc_priv])
+        assert_equal(proc["complete"], False)
+        dec_input = node.decodepsbt(proc["psbt"])["inputs"][0]
+        assert_equal(len(dec_input["musig2_participant_pubkeys"]), 1)
+        assert_equal(len(dec_input.get("musig2_pubnonces", [])), 0)
+        assert_equal(len(dec_input.get("musig2_partial_sigs", [])), 0)
+
+        # The wallets continue from the PSBT that descriptorprocesspsbt returned
+        comb_nonce_psbt = node.combinepsbt([w.walletprocesspsbt(psbt=proc["psbt"])["psbt"] for w in wallets])
+        pubnonces = node.decodepsbt(comb_nonce_psbt)["inputs"][0]["musig2_pubnonces"]
+        assert_equal(len(pubnonces), len(keys))
+
+        # With every public nonce present, descriptorprocesspsbt has the private keys but not
+        # the secret nonces: it adds no partial signature and leaves the nonces alone
+        proc = node.descriptorprocesspsbt(comb_nonce_psbt, [desc_priv])
+        assert_equal(proc["complete"], False)
+        dec_input = node.decodepsbt(proc["psbt"])["inputs"][0]
+        assert_equal(dec_input["musig2_pubnonces"], pubnonces)
+        assert_equal(len(dec_input.get("musig2_partial_sigs", [])), 0)
+
+        comb_psig_psbt = node.combinepsbt([w.walletprocesspsbt(psbt=proc["psbt"])["psbt"] for w in wallets])
+        assert_equal(len(node.decodepsbt(comb_psig_psbt)["inputs"][0]["musig2_partial_sigs"]), len(keys))
+        # Aggregating the partial signatures needs no secret, so descriptorprocesspsbt can finish
+        finalized = node.descriptorprocesspsbt(comb_psig_psbt, [desc_priv])
+        assert_equal(finalized["complete"], True)
+        node.sendrawtransaction(finalized["hex"])
+
     def run_test(self):
         self.def_wallet = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
 
@@ -366,6 +423,7 @@ class WalletMuSigTest(BitcoinTestFramework):
         self.test_failure_case_1("missing participant nonce", "tr(musig($0/<0;1>/*,$1/<1;2>/*,$2/<2;3>/*))")
         self.test_failure_case_2("insufficient partial signatures", "rawtr(musig($0/<0;1>/*,$1/<1;2>/*,$2/<2;3>/*))")
         self.test_failure_case_3("finalize without partial sigs", "rawtr(musig($0/<0;1>/*,$1/<1;2>/*))")
+        self.test_descriptorprocesspsbt_without_secnonce_store()
 
 if __name__ == '__main__':
     WalletMuSigTest(__file__).main()

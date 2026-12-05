@@ -205,7 +205,9 @@ public:
     virtual bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const { return false; }
     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
-    virtual void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const {}
+    /** Keep a MuSig2 secret nonce until the partial signature is made. Returns false if this
+     *  provider has nowhere to keep it; the matching public nonce must then not be given out. */
+    virtual bool SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const { return false; }
     virtual std::optional<std::reference_wrapper<MuSig2SecNonce>> GetMuSig2SecNonce(const uint256& session_id) const { return std::nullopt; }
     virtual void DeleteMuSig2Session(const uint256& session_id) const {}
 
@@ -256,7 +258,7 @@ public:
     bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
-    void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
+    bool SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
     std::optional<std::reference_wrapper<MuSig2SecNonce>> GetMuSig2SecNonce(const uint256& session_id) const override;
     void DeleteMuSig2Session(const uint256& session_id) const override;
 };
@@ -286,7 +288,7 @@ struct FlatSigningProvider final : public SigningProvider
     bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
-    void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
+    bool SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
     std::optional<std::reference_wrapper<MuSig2SecNonce>> GetMuSig2SecNonce(const uint256& session_id) const override;
     void DeleteMuSig2Session(const uint256& session_id) const override;
 

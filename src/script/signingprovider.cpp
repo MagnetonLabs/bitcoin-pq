@@ -83,9 +83,9 @@ std::map<CPubKey, std::vector<CPubKey>> HidingSigningProvider::GetAllMuSig2Parti
     return m_provider->GetAllMuSig2ParticipantPubkeys();
 }
 
-void HidingSigningProvider::SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const
+bool HidingSigningProvider::SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const
 {
-    m_provider->SetMuSig2SecNonce(id, std::move(nonce));
+    return m_provider->SetMuSig2SecNonce(id, std::move(nonce));
 }
 
 std::optional<std::reference_wrapper<MuSig2SecNonce>> HidingSigningProvider::GetMuSig2SecNonce(const uint256& session_id) const
@@ -139,17 +139,19 @@ std::map<CPubKey, std::vector<CPubKey>> FlatSigningProvider::GetAllMuSig2Partici
     return aggregate_pubkeys;
 }
 
-void FlatSigningProvider::SetMuSig2SecNonce(const uint256& session_id, MuSig2SecNonce&& nonce) const
+bool FlatSigningProvider::SetMuSig2SecNonce(const uint256& session_id, MuSig2SecNonce&& nonce) const
 {
-    if (!Assume(musig2_secnonces)) return;
+    // Only a provider made by a wallet has a place to keep secnonces.
+    if (!musig2_secnonces) return false;
     auto [it, inserted] = musig2_secnonces->try_emplace(session_id, std::move(nonce));
     // No secnonce should exist for this session yet.
     Assert(inserted);
+    return true;
 }
 
 std::optional<std::reference_wrapper<MuSig2SecNonce>> FlatSigningProvider::GetMuSig2SecNonce(const uint256& session_id) const
 {
-    if (!Assume(musig2_secnonces)) return std::nullopt;
+    if (!musig2_secnonces) return std::nullopt;
     const auto& it = musig2_secnonces->find(session_id);
     if (it == musig2_secnonces->end()) return std::nullopt;
     return it->second;
