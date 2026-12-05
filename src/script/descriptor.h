@@ -197,6 +197,12 @@ struct Descriptor {
      */
     virtual void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const = 0;
 
+    /** ExpandPrivate() without the SLH-DSA private keys of the slh() leaves of mr(), for a signer
+     *  that signs through the Schnorr leaves: making an SLH-DSA private key takes about 9 ms, and
+     *  the key is then in memory. For a descriptor that is not mr() this is ExpandPrivate().
+     */
+    virtual void ExpandPrivateWithoutSLHDSA(int pos, const SigningProvider& provider, FlatSigningProvider& out) const { ExpandPrivate(pos, provider, out); }
+
     /** @return The OutputType of the scriptPubKey(s) produced by this descriptor. Or nullopt if indeterminate (multiple or none) */
     virtual std::optional<OutputType> GetOutputType() const = 0;
 

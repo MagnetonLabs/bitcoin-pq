@@ -1273,7 +1273,7 @@ int64_t DescriptorScriptPubKeyMan::GetTimeFirstKey() const
     return m_wallet_descriptor.creation_time;
 }
 
-std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(const CScript& script, bool include_private) const
+std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(const CScript& script, bool include_private, bool slh_keys) const
 {
     LOCK(cs_desc_man);
 
@@ -1284,7 +1284,7 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     }
     int32_t index = it->second;
 
-    return GetSigningProvider(index, include_private);
+    return GetSigningProvider(index, include_private, slh_keys);
 }
 
 std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(const CPubKey& pubkey) const
@@ -1306,7 +1306,7 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     return out;
 }
 
-std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(int32_t index, bool include_private) const
+std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvider(int32_t index, bool include_private, bool slh_keys) const
 {
     AssertLockHeld(cs_desc_man);
 
@@ -1328,7 +1328,11 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     if (HavePrivateKeys() && include_private) {
         FlatSigningProvider master_provider;
         master_provider.keys = GetKeys();
-        m_wallet_descriptor.descriptor->ExpandPrivate(index, master_provider, *out_keys);
+        if (slh_keys) {
+            m_wallet_descriptor.descriptor->ExpandPrivate(index, master_provider, *out_keys);
+        } else {
+            m_wallet_descriptor.descriptor->ExpandPrivateWithoutSLHDSA(index, master_provider, *out_keys);
+        }
 
         // Always include musig_secnonces as this descriptor may have a participant private key
         // but not a musig() descriptor
@@ -1352,7 +1356,7 @@ bool DescriptorScriptPubKeyMan::SignTransaction(CMutableTransaction& tx, const s
 {
     std::unique_ptr<FlatSigningProvider> keys = std::make_unique<FlatSigningProvider>();
     for (const auto& coin_pair : coins) {
-        std::unique_ptr<FlatSigningProvider> coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true);
+        std::unique_ptr<FlatSigningProvider> coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true, /*slh_keys=*/options.p2mr_leaf == common::P2MRLeaf::SLHDSA);
         if (!coin_keys) {
             continue;
         }
@@ -1407,7 +1411,7 @@ std::optional<PSBTError> DescriptorScriptPubKeyMan::FillPSBT(PartiallySignedTran
         }
 
         std::unique_ptr<FlatSigningProvider> keys = std::make_unique<FlatSigningProvider>();
-        std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/options.sign);
+        std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/options.sign, /*slh_keys=*/options.p2mr_leaf == common::P2MRLeaf::SLHDSA);
         if (script_keys) {
             keys->Merge(std::move(*script_keys));
         } else {

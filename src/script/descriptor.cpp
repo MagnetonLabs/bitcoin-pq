@@ -1910,6 +1910,13 @@ public:
         return MaxWitnessSize(/*use_max_sig=*/true, leaf);
     }
 
+    void ExpandPrivateWithoutSLHDSA(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        for (const auto& leaf : m_subdescriptor_args) {
+            if (dynamic_cast<const SLHDescriptor*>(leaf.get()) == nullptr) leaf->ExpandPrivate(pos, provider, out);
+        }
+    }
+
     std::optional<int64_t> MaxSatisfactionElems() const override
     {
         int64_t max_elems{0};

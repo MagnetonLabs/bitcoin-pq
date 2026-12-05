@@ -362,6 +362,12 @@ BOOST_AUTO_TEST_CASE(derived_keys)
         BOOST_REQUIRE(out.GetSLHDSAKey(SLHPubKey(DERIVED[i].slh), key));
         BOOST_CHECK(key.GetPubKey() == SLHPubKey(DERIVED[i].slh));
         BOOST_CHECK_EQUAL(out.slh_keys.size(), 1U);
+        // For a signer that signs through the Schnorr leaf: the private key of pk() alone.
+        FlatSigningProvider schnorr_only;
+        desc->ExpandPrivateWithoutSLHDSA(i, keys, schnorr_only);
+        BOOST_CHECK(schnorr_only.slh_keys.empty());
+        BOOST_CHECK_EQUAL(schnorr_only.keys.size(), 1U);
+        BOOST_CHECK(schnorr_only.keys == out.keys);
     }
 
     {

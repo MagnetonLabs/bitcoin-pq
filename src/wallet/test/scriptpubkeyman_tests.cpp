@@ -3,10 +3,17 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <coins.h>
+#include <common/types.h>
 #include <key.h>
 #include <key_io.h>
 #include <outputtype.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
+#include <psbt.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
+#include <script/sign.h>
 #include <script/signingprovider.h>
 #include <tinyformat.h>
 #include <util/chaintype.h>
@@ -22,6 +29,53 @@
 #include <boost/test/unit_test.hpp>
 
 namespace wallet {
+namespace {
+/** A descriptor that passes every call on to another one, and notes how many SLH-DSA private keys
+ *  each expansion of private keys gave: what a script pubkey manager hands to the signer. */
+class RecordingDescriptor final : public Descriptor
+{
+    const std::unique_ptr<Descriptor> m_desc;
+
+public:
+    //! For each expansion of private keys, the number of SLH-DSA private keys in its result.
+    mutable std::vector<size_t> m_slh_keys;
+
+    explicit RecordingDescriptor(std::unique_ptr<Descriptor> desc) : m_desc(std::move(desc)) {}
+
+    bool IsRange() const override { return m_desc->IsRange(); }
+    bool IsSolvable() const override { return m_desc->IsSolvable(); }
+    std::string ToString(bool compat_format) const override { return m_desc->ToString(compat_format); }
+    std::string ToCanonicalString() const override { return m_desc->ToCanonicalString(); }
+    bool IsSingleType() const override { return m_desc->IsSingleType(); }
+    bool HavePrivateKeys(const SigningProvider& provider) const override { return m_desc->HavePrivateKeys(provider); }
+    bool ToPrivateString(const SigningProvider& provider, std::string& out) const override { return m_desc->ToPrivateString(provider, out); }
+    bool ToNormalizedString(const SigningProvider& provider, std::string& out, const DescriptorCache* cache = nullptr) const override { return m_desc->ToNormalizedString(provider, out, cache); }
+    bool CanSelfExpand() const override { return m_desc->CanSelfExpand(); }
+    bool Expand(int pos, const SigningProvider& provider, std::vector<CScript>& output_scripts, FlatSigningProvider& out, DescriptorCache* write_cache = nullptr) const override { return m_desc->Expand(pos, provider, output_scripts, out, write_cache); }
+    bool ExpandFromCache(int pos, const DescriptorCache& read_cache, std::vector<CScript>& output_scripts, FlatSigningProvider& out) const override { return m_desc->ExpandFromCache(pos, read_cache, output_scripts, out); }
+    void ExpandPrivate(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        m_desc->ExpandPrivate(pos, provider, out);
+        m_slh_keys.push_back(out.slh_keys.size());
+    }
+    void ExpandPrivateWithoutSLHDSA(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        m_desc->ExpandPrivateWithoutSLHDSA(pos, provider, out);
+        m_slh_keys.push_back(out.slh_keys.size());
+    }
+    std::optional<OutputType> GetOutputType() const override { return m_desc->GetOutputType(); }
+    std::optional<int64_t> ScriptSize() const override { return m_desc->ScriptSize(); }
+    std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override { return m_desc->MaxSatisfactionWeight(use_max_sig); }
+    std::optional<int64_t> MaxSatisfactionElems() const override { return m_desc->MaxSatisfactionElems(); }
+    std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const override { return m_desc->MaxP2MRSatisfactionWeight(leaf); }
+    void GetPubKeys(std::set<CPubKey>& pubkeys, std::set<CExtPubKey>& ext_pubs) const override { m_desc->GetPubKeys(pubkeys, ext_pubs); }
+    bool HasScripts() const override { return m_desc->HasScripts(); }
+    std::vector<std::string> Warnings() const override { return m_desc->Warnings(); }
+    uint32_t GetMaxKeyExpr() const override { return m_desc->GetMaxKeyExpr(); }
+    size_t GetKeyCount() const override { return m_desc->GetKeyCount(); }
+};
+} // namespace
+
 BOOST_FIXTURE_TEST_SUITE(scriptpubkeyman_tests, BasicTestingSetup)
 
 BOOST_AUTO_TEST_CASE(DescriptorScriptPubKeyManTests)
@@ -223,6 +277,77 @@ BOOST_AUTO_TEST_CASE(verify_p2mr_spendable)
     // With both keys it is.
     const CTxDestination both{address_of("mr({pk(" + EncodeSecret(GenerateRandomKey()) + "),slh(" + EncodeExtKey(other_master) + "/7h/*h)})")};
     BOOST_CHECK_EQUAL(error_for(both), "");
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_signing_makes_slhdsa_key_for_its_leaf_only)
+{
+    // Making an SLH-DSA private key takes 9 ms and puts the key in memory. Who signs through the
+    // Schnorr leaf has no use for it.
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    wallet.m_keypool_size = 1;
+    LOCK(wallet.cs_wallet);
+
+    FlatSigningProvider keys;
+    std::string error;
+    auto parsed{Parse("mr({pk(" + EncodeSecret(GenerateRandomKey()) + "),slh(" + EncodeExtKey(master) + "/7h/*h)})", keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+    BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
+    auto recording{std::make_shared<RecordingDescriptor>(std::move(parsed.at(0)))};
+    WalletDescriptor w_desc{recording, /*creation_time=*/0, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0};
+    auto added{wallet.AddWalletDescriptor(w_desc, keys, /*label=*/"", /*internal=*/false)};
+    BOOST_REQUIRE(added);
+    const DescriptorScriptPubKeyMan& spkm{added->get()};
+    const auto scripts{spkm.GetScriptPubKeys()};
+    BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+    const CScript script{*scripts.begin()};
+    BOOST_REQUIRE(script.IsPayToMerkleRoot());
+    // Making the addresses asks for no private key of a leaf.
+    BOOST_CHECK(recording->m_slh_keys.empty());
+
+    // The spend of an output that does not exist, to an output that cannot be spent.
+    const CTxOut utxo{COIN, script};
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    spend.vout.emplace_back(CAmount{0}, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{spend.vin[0].prevout, Coin{utxo, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
+
+    //! Whether the witness spends the output through a leaf with this opcode, by the rules.
+    const auto valid_through{[&](const CMutableTransaction& tx, opcodetype opcode) {
+        const auto& witness{tx.vin[0].scriptWitness.stack};
+        if (witness.size() != 3 || witness[1].empty() || witness[1].back() != opcode) return false;
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, {utxo}, /*force=*/true);
+        return VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), MutableTransactionSignatureChecker(&tx, 0, utxo.nValue, txdata, MissingDataBehavior::FAIL));
+    }};
+
+    struct Kind { common::P2MRLeaf leaf; opcodetype opcode; size_t slh_keys; };
+    for (const Kind& kind : {Kind{common::P2MRLeaf::SCHNORR, OP_CHECKSIG, 0}, Kind{common::P2MRLeaf::SLHDSA, OP_CHECKSLHDSA, 1}}) {
+        const std::vector<size_t> expected{kind.slh_keys};
+
+        // A transaction.
+        recording->m_slh_keys.clear();
+        CMutableTransaction tx{spend};
+        std::map<int, bilingual_str> input_errors;
+        BOOST_CHECK(spkm.SignTransaction(tx, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = kind.leaf}, input_errors));
+        BOOST_CHECK(valid_through(tx, kind.opcode));
+        BOOST_CHECK_EQUAL_COLLECTIONS(recording->m_slh_keys.begin(), recording->m_slh_keys.end(), expected.begin(), expected.end());
+
+        // A PSBT.
+        recording->m_slh_keys.clear();
+        PartiallySignedTransaction psbt{spend};
+        psbt.inputs.at(0).witness_utxo = utxo;
+        const auto txdata{PrecomputePSBTData(psbt)};
+        BOOST_REQUIRE(txdata);
+        int n_signed{0};
+        BOOST_CHECK(!spkm.FillPSBT(psbt, *txdata, common::PSBTFillOptions{.p2mr_active = true, .p2mr_leaf = kind.leaf}, &n_signed));
+        BOOST_CHECK_EQUAL(n_signed, 1);
+        CMutableTransaction psbt_tx{spend};
+        psbt_tx.vin[0].scriptWitness = psbt.inputs.at(0).final_script_witness;
+        BOOST_CHECK(valid_through(psbt_tx, kind.opcode));
+        BOOST_CHECK_EQUAL_COLLECTIONS(recording->m_slh_keys.begin(), recording->m_slh_keys.end(), expected.begin(), expected.end());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
