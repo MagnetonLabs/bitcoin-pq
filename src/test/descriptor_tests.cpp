@@ -1450,6 +1450,45 @@ BOOST_AUTO_TEST_CASE(unused_descriptor_test)
     CheckUnused("unused(xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/0h/0h/1)", "unused(xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/0h/0h/1)");
 }
 
+// Only a derivation may follow musig(...).
+BOOST_AUTO_TEST_CASE(descriptor_musig_trailing_text)
+{
+    const std::string keys{"03dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659,023590a94e768f8e1815c2f24b4d80a8e3149316c3518ce7b7ad338368d038ca66"};
+    const std::string xpub{"xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL"};
+    const std::string xpubs{xpub + "/0," + xpub + "/1"};
+    const std::string xonly{"a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
+
+    // The correct forms are parsed and printed as they were, and make the same script.
+    const auto parses = [](const std::string& desc, const std::string& checksum, bool ranged, const std::string& first_script) {
+        FlatSigningProvider keys, out;
+        std::string error;
+        const auto parsed{Parse(desc, keys, error)};
+        BOOST_REQUIRE_MESSAGE(parsed.size() == 1, desc + ": " + error);
+        BOOST_CHECK_EQUAL(parsed[0]->ToString(), desc + "#" + checksum);
+        BOOST_CHECK_EQUAL(parsed[0]->IsRange(), ranged);
+        std::vector<CScript> scripts;
+        BOOST_REQUIRE(parsed[0]->Expand(0, keys, scripts, out));
+        BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+        BOOST_CHECK_EQUAL(HexStr(scripts[0]), first_script);
+    };
+    parses("tr(musig(" + keys + "))", "s5dq9tqy", /*ranged=*/false, "5120febd7216aa2284f92df432935ec6316a3105b3c78d17203a9c4719f15ad48122");
+    parses("tr(musig(" + xpubs + ")/0/*)", "kz7weezs", /*ranged=*/true, "5120742d8059fbef08e6732939c35a2cb76c3f363cd03a5d13c0da0a6968fea28180");
+    parses("tr(musig(" + xpubs + "))", "7gmfmrjf", /*ranged=*/false, "512002c1b5c46a95c17a77e941cbe434fa1ff20a6b0f3810524244dfef39788494e8");
+    parses("rawtr(musig(" + xpubs + ")/0/*)", "de2un6x6", /*ranged=*/true, "5120fe223240bcf0c5d1068f18e2f2b73d9b4e7990d50dc0cff20e1528fd7e92a7bf");
+    parses("tr(" + xonly + ",pk(musig(" + xpubs + ")/0/*))", "hxec0cju", /*ranged=*/true, "5120c7b6bcff6e1dc524b9a9f48f730e707a47b1c2ed026cb02dc8efc0cbbe944523");
+
+    // Anything else after the closing parenthesis is an error. In the second, the slash before
+    // the derivation is missing: without the error it would be the descriptor of one address.
+    CheckSingleUnparsable("tr(musig(" + keys + ")garbage)", "tr(): musig(): expected '/', got 'g'");
+    CheckSingleUnparsable("tr(musig(" + xpubs + ")0/*)", "tr(): musig(): expected '/', got '0'");
+    CheckSingleUnparsable("tr(musig(" + xpubs + ")*)", "tr(): musig(): expected '/', got '*'");
+    CheckSingleUnparsable("tr(musig(" + xpubs + ")<0;1>/*)", "tr(): musig(): expected '/', got '<'");
+    CheckSingleUnparsable("rawtr(musig(" + xpubs + ")0/*)", "rawtr(): musig(): expected '/', got '0'");
+    CheckSingleUnparsable("tr(" + xonly + ",pk(musig(" + xpubs + ")0/*))", "pk(): musig(): expected '/', got '0'");
+    CheckSingleUnparsable("tr(" + xonly + ",and_v(v:pk(musig(" + xpubs + ")0/*),older(10)))", "musig(): expected '/', got '0'");
+    CheckSingleUnparsable("tr(musig(" + xpubs + ")0/*,pk(" + xonly + "))", "tr(): musig(): expected '/', got '0'");
+}
+
 // A key path has at most 255 derivation steps and a multipath specifier at most 255 items.
 BOOST_AUTO_TEST_CASE(descriptor_key_path_limits)
 {

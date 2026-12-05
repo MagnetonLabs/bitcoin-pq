@@ -2468,6 +2468,9 @@ std::vector<std::unique_ptr<PubkeyProvider>> ParsePubkey(uint32_t& key_exp_index
                 error = "musig(): cannot have hardened derivation steps";
                 return {};
             }
+        } else if (split.size() == 2 && !split.at(1).empty()) {
+            error = strprintf("musig(): expected '/', got '%c'", split.at(1).front());
+            return {};
         } else {
             derivation_multipaths.emplace_back();
         }
