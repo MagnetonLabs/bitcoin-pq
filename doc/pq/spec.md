@@ -14,7 +14,7 @@ the supply schedule, is unchanged.
 | 1 | Pay-to-Merkle-Root outputs (P2MR, [BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) v0.12.1) | Implemented |
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
-| 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only | The deployment, its phases and Phase A. The script rule of Phase B (freeze only) exists, but no block applies it yet. |
+| 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only | The deployment, its phases, Phase A, and Phase B (freeze only) in blocks and in the mempool. |
 
 ## Deployment
 
@@ -678,7 +678,8 @@ it in `vbavailable` while it is `started` or `locked_in` and in `rules` while it
 which the mining client builds itself: while the deployment is active, a call whose `rules` do not
 include `pqsunset` fails with "Support for 'pqsunset' rule requires explicit client support", and
 while it is `started` or `locked_in` such a call gets a `version` without bit 4. No RPC and no RPC
-field reports the phase: it follows from the heights below.
+field reports the phase: it follows from the heights below. Only the `script_flags` that
+`getdeploymentinfo` lists for a block of Phase B include `PQ_SUNSET` (see Phase B below).
 
 ### Phases
 
@@ -768,8 +769,31 @@ neither are Taproot leaves of an unknown version or P2MR leaves at depth zero, w
 executed.
 
 The script verification flag `SCRIPT_VERIFY_PQ_SUNSET` (name `PQ_SUNSET`) implements this rule.
-Like every new rule it only makes spends invalid: each spend it refuses is valid without it. No
-block and no transaction is checked with it yet.
+Like every new rule it only makes spends invalid: each spend it refuses is valid without it.
+
+### Phase B in blocks, the mempool and mining
+
+Every block of Phase B is checked with `SCRIPT_VERIFY_PQ_SUNSET`: a block with a spend that the
+rule refuses is invalid with `block-script-verify-flag-failed (ECDSA and Schnorr signatures are no
+longer accepted)`. `getdeploymentinfo` lists `PQ_SUNSET` in the `script_flags` of such a block,
+and of no other. With `pq` off no block is in Phase B, so no block is checked with the flag.
+
+While the next block is in Phase B, the mempool checks every transaction with the flag, also with
+`-acceptnonstdtxn`, and refuses a spend that the rule refuses with `mempool-script-verify-flag-failed
+(ECDSA and Schnorr signatures are no longer accepted)`, as it refuses every other spend that is
+invalid for the next block. The second check of the mempool, against the rules of the tip, adds the
+flag too, so a transaction accepted when the tip is the last block before Phase B is stored in the
+script cache with the flags of the first block of Phase B. Results stored with other flags are not
+used for a block of Phase B.
+
+When a block makes the next block the first one of Phase B, whether it is connected normally or in
+a reorg, the mempool is emptied, valid transactions included, with the removal reason `reorg`.
+Wallets broadcast again what is still valid. Transactions of disconnected blocks return to the
+mempool only if the next block allows them: a spend without an ECDSA or Schnorr signature returns,
+one with such a signature does not. After a reorg below the first block of Phase B, the
+transactions of the disconnected blocks return to the mempool as for any reorg, and spends with a
+signature are accepted again. A block template for a block of Phase B therefore never holds a
+transaction that the rule refuses, and the generate RPCs do not fail because of one.
 
 ### Tests
 
@@ -780,3 +804,4 @@ block and no transaction is checked with it yet.
 | The script rule of Phase B: spends of P2PK, P2PKH, bare and P2SH multisig, P2SH `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, P2WPKH, P2WSH multisig, `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, the P2TR key path, P2TR script paths with `OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and 1-of-2 `OP_CHECKSIGADD`, and a P2MR Schnorr leaf are valid without the rule and fail with it; a P2MR SLH-DSA leaf, a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT` (bare, P2WSH, tapscript), 0-of-1 `OP_CHECKMULTISIG` and a tapscript `OP_CHECKSIGADD` with an empty signature are valid with it; the error does not depend on an invalid or unknown public key, nor on which signature of `OP_CHECKMULTISIG` is not empty | `src/test/pqsunset_tests.cpp` |
 | No script vector of v32.1 changes without the rule, and adding the rule never makes an invalid spend valid | `src/test/transaction_tests.cpp`, `src/test/script_tests.cpp`, `src/test/txvalidationcache_tests.cpp`, the `script_flags` fuzz target |
 | `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height; in the mempool: a transaction with a P2WPKH output and its child are removed when the tip makes the next block Phase A, a transaction that pays P2MR stays, and the template does not list them; in Phase A the mempool refuses a P2WPKH and a P2TR output, which a node without `pqsunset` accepts, and accepts P2MR and `OP_RETURN`; `generatetoaddress`, `generatetodescriptor` and `generateblock` paying P2WPKH fail, and `generatetoaddress` to a P2MR address mines; after a reorg whose new tip makes the next block Phase A, a transaction with a P2WPKH output from a disconnected block does not return to the mempool, and does on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |
+| Phase B, on a chain of its own: when the tip makes the next block the first one of Phase B, the mempool, holding a P2WPKH spend and a P2MR SLH-DSA spend, is emptied and the template is empty; then spends of P2PK, P2PKH, P2SH 2-of-3 multisig, P2WPKH (one that the mempool had accepted before), P2WSH 1-of-2 multisig with one signature, the P2TR key path, a P2TR `OP_CHECKSIG` script path, a P2TR 1-of-2 `OP_CHECKSIGADD` with one signature and a P2MR Schnorr leaf are refused by the mempool and in a block, accepted by the mempool and in a block by a node without `pqsunset`, and accepted in a block by a node with `pqsunset` but not `pq`; a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT`, 0-of-1 `OP_CHECKMULTISIG`, a timelock branch beside an untaken `OP_CHECKSIG` branch, a tapscript `OP_CHECKSIGADD` with an empty signature and a P2MR SLH-DSA leaf are mined in the first block of Phase B; the `script_flags` of `getdeploymentinfo`; a reorg below Phase B returns the spends of the disconnected blocks to the mempool and a P2WPKH spend is mined before Phase B; a reorg into Phase B empties the mempool, a spend without a signature from a disconnected block returns and the P2WPKH spend does not, except on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |

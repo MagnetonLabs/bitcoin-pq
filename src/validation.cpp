@@ -762,6 +762,16 @@ private:
      * or a package: the tip does not change while cs_main is held. */
     std::optional<PQSunsetPhase> m_pqsunset_phase;
 
+    /** m_pqsunset_phase, computed if it is not yet. */
+    PQSunsetPhase NextBlockPQSunsetPhase() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        AssertLockHeld(cs_main);
+        if (!m_pqsunset_phase) {
+            m_pqsunset_phase = PQSunsetPhaseIfDeployed(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
+        }
+        return *m_pqsunset_phase;
+    }
+
     // Fields below are per *sub*package state and must be reset prior to subsequent
     // AcceptSingleTransaction and AcceptMultipleTransactions invocations
     struct SubPackageState {
@@ -823,10 +833,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Phase A of pqsunset, which Phase B includes: the next block may only create outputs that are
     // post-quantum or provably unspendable.
-    if (!m_pqsunset_phase) {
-        m_pqsunset_phase = PQSunsetPhaseIfDeployed(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
-    }
-    if (*m_pqsunset_phase != PQSunsetPhase::NONE && HasPQSunsetRefusedOutput(tx)) {
+    if (NextBlockPQSunsetPhase() != PQSunsetPhase::NONE && HasPQSunsetRefusedOutput(tx)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-pqsunset-output",
                              "an output is not post-quantum");
     }
@@ -1164,8 +1171,10 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    // The post-quantum rules are only applied once they are active for the next block.
-    const script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ))};
+    // The post-quantum rules, and Phase B of pqsunset, are only applied once they are active for
+    // the next block.
+    const script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ),
+                                                                          /*pq_sunset=*/NextBlockPQSunsetPhase() == PQSunsetPhase::B)};
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -1205,6 +1214,12 @@ bool MemPoolAccept::ConsensusScriptChecks(Workspace& ws)
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
     script_verify_flags currentBlockScriptVerifyFlags{GetBlockScriptFlags(*m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    // Phase B of pqsunset is checked against the next block: a transaction accepted when the tip is
+    // the last block before Phase B is cached with the flags that the first block of Phase B uses.
+    // Later tips are in Phase B themselves, so this adds nothing there.
+    if (NextBlockPQSunsetPhase() == PQSunsetPhase::B) {
+        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_PQ_SUNSET;
+    }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip(), GetValidationCache())) {
         LogError("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s", hash.ToString(), state.ToString());
@@ -2321,6 +2336,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
     }
 
+    // Phase B of the sunset rules (BIP 361, freeze only): ECDSA and Schnorr signatures fail
+    if (PQSunsetPhaseIfDeployed(block_index.pprev, chainman) == PQSunsetPhase::B) {
+        flags |= SCRIPT_VERIFY_PQ_SUNSET;
+    }
+
     return flags;
 }
 
@@ -3126,14 +3146,22 @@ bool Chainstate::ConnectTip(
     if (m_mempool && m_chainman.m_options.signals && !m_chainman.IsInitialBlockDownload()) {
         m_chainman.m_options.signals->MempoolTransactionsRemovedForBlock(block_to_connect, std::move(txs_removed_for_block), pindexNew->nHeight);
     }
-    // If this block makes the next block the first one of Phase A of pqsunset, remove the
-    // transactions with an output that the rule refuses, with their descendants. Transactions of
-    // blocks disconnected in a reorg are not in the mempool yet: MaybeUpdateMempoolForReorg
-    // checks them against the next block when it adds them back.
-    if (m_mempool && PQSunsetPhaseIfDeployed(pindexNew, m_chainman) != PQSunsetPhase::NONE &&
-        GetPQSunsetPhase(pindexNew->pprev, m_chainman) == PQSunsetPhase::NONE) {
-        m_mempool->removeWithDescendants([](CTxMemPool::txiter it) { return HasPQSunsetRefusedOutput(it->GetTx()); },
-                                         MemPoolRemovalReason::REORG);
+    // If this block makes the next block the first one of Phase B of pqsunset, empty the mempool;
+    // if it makes it the first one of Phase A, remove the transactions with an output that the
+    // rule refuses, with their descendants. Transactions of blocks disconnected in a reorg are not
+    // in the mempool yet: MaybeUpdateMempoolForReorg checks them against the next block when it
+    // adds them back.
+    if (m_mempool) {
+        const PQSunsetPhase next_phase{PQSunsetPhaseIfDeployed(pindexNew, m_chainman)};
+        if (next_phase != PQSunsetPhase::NONE) {
+            const PQSunsetPhase phase{GetPQSunsetPhase(pindexNew->pprev, m_chainman)};
+            if (next_phase == PQSunsetPhase::B && phase != PQSunsetPhase::B) {
+                m_mempool->removeWithDescendants([](CTxMemPool::txiter) { return true; }, MemPoolRemovalReason::REORG);
+            } else if (phase == PQSunsetPhase::NONE) {
+                m_mempool->removeWithDescendants([](CTxMemPool::txiter it) { return HasPQSunsetRefusedOutput(it->GetTx()); },
+                                                 MemPoolRemovalReason::REORG);
+            }
+        }
     }
     UpdateTip(pindexNew);
 

@@ -133,14 +133,17 @@ inline constexpr script_verify_flags STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRI
 /**
  * The script verification flags of the mempool. p2mr_active says whether the post-quantum rules
  * apply to the next block. Before that, spends of the output types they define are rejected
- * through SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.
+ * through SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM. pq_sunset says whether the next
+ * block is in Phase B of the pqsunset deployment, which adds SCRIPT_VERIFY_PQ_SUNSET.
  *
  * Code that tells a user whether an input is finished uses this function too, so that its answer
  * is the answer of the mempool.
  */
-inline constexpr script_verify_flags StandardScriptVerifyFlags(bool p2mr_active)
+inline constexpr script_verify_flags StandardScriptVerifyFlags(bool p2mr_active, bool pq_sunset = false)
 {
-    return p2mr_active ? STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA : STANDARD_SCRIPT_VERIFY_FLAGS;
+    script_verify_flags flags{p2mr_active ? STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA : STANDARD_SCRIPT_VERIFY_FLAGS};
+    if (pq_sunset) flags |= SCRIPT_VERIFY_PQ_SUNSET;
+    return flags;
 }
 
 /** For convenience, standard but not mandatory verify flags. */
