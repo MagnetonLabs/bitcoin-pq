@@ -2175,6 +2175,13 @@ enum class ParseScriptContext {
     MUSIG,   //!< Inside musig() (implies P2TR, cannot have nested musig())
 };
 
+/** The most derivation steps in one key path. An extended key stores its depth in one byte, so
+ *  no key is derived over more steps than this. */
+constexpr size_t MAX_KEY_PATH_STEPS{255};
+/** The most items in one multipath key path specifier. Each of them becomes a key path, and a
+ *  descriptor, of its own. */
+constexpr size_t MAX_MULTIPATH_ITEMS{255};
+
 /**
  * Parse a key path, being passed a split list of elements (the first element is ignored because it is always the key).
  *
@@ -2209,6 +2216,11 @@ enum class ParseScriptContext {
     std::optional<MultipathSubstitutes> substitutes;
     has_hardened = false;
 
+    if (split.size() > MAX_KEY_PATH_STEPS + 1) {
+        error = strprintf("Key path must have at most %u derivation steps", MAX_KEY_PATH_STEPS);
+        return false;
+    }
+
     for (size_t i = 1; i < split.size(); ++i) {
         const std::span<const char>& elem = split[i];
 
@@ -2227,6 +2239,10 @@ enum class ParseScriptContext {
             std::vector<std::span<const char>> nums = Split(std::span(elem.begin()+1, elem.end()-1), ";");
             if (nums.size() < 2) {
                 error = "Multipath key path specifiers must have at least two items";
+                return false;
+            }
+            if (nums.size() > MAX_MULTIPATH_ITEMS) {
+                error = strprintf("Multipath key path specifiers must have at most %u items", MAX_MULTIPATH_ITEMS);
                 return false;
             }
 

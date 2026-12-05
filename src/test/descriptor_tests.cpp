@@ -1450,4 +1450,79 @@ BOOST_AUTO_TEST_CASE(unused_descriptor_test)
     CheckUnused("unused(xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/0h/0h/1)", "unused(xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/0h/0h/1)");
 }
 
+// A key path has at most 255 derivation steps and a multipath specifier at most 255 items.
+BOOST_AUTO_TEST_CASE(descriptor_key_path_limits)
+{
+    // The master key of BIP 32 test vector 1, an x-only key and an SLH-DSA public key.
+    const std::string xprv{"xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"};
+    const std::string xpub{"xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"};
+    const std::string xonly{"a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
+    const std::string slh_key{"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"};
+    const std::string too_many_steps{"Key path must have at most 255 derivation steps"};
+    const std::string too_many_items{"Multipath key path specifiers must have at most 255 items"};
+
+    // "/0" or "/0h", n times.
+    const auto steps = [](size_t n, const std::string& step = "/0") {
+        std::string path;
+        for (size_t i{0}; i < n; ++i) path += step;
+        return path;
+    };
+    // "/<0;1;...;n-1>"
+    const auto items = [](size_t n) {
+        std::string specifier{"/<0"};
+        for (size_t i{1}; i < n; ++i) specifier += ";" + util::ToString(i);
+        return specifier + ">";
+    };
+    // The string is parsed into this many descriptors.
+    const auto parses = [](const std::string& desc, size_t expected) {
+        FlatSigningProvider keys;
+        std::string error;
+        BOOST_CHECK_MESSAGE(Parse(desc, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true).size() == expected, desc.substr(0, 40) + "...: " + error);
+    };
+    // The string is not parsed, with this error.
+    const auto fails = [](const std::string& desc, const std::string& expected_error) {
+        FlatSigningProvider keys;
+        std::string error;
+        BOOST_CHECK_MESSAGE(Parse(desc, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true).empty(), desc.substr(0, 40) + "... was parsed");
+        BOOST_CHECK_EQUAL(error, expected_error);
+    };
+
+    // The steps after a key. A final /* is not one of them.
+    parses("pkh(" + xpub + steps(255) + ")", 1);
+    parses("pkh(" + xpub + steps(255) + "/*)", 1);
+    fails("pkh(" + xpub + steps(256) + ")", "pkh(): " + too_many_steps);
+    fails("pkh(" + xpub + steps(256) + "/*)", "pkh(): " + too_many_steps);
+    // The steps of a key origin.
+    parses("pkh([deadbeef" + steps(255) + "]" + xpub + ")", 1);
+    fails("pkh([deadbeef" + steps(256) + "]" + xpub + ")", "pkh(): " + too_many_steps);
+    // The steps after musig().
+    parses("tr(musig(" + xpub + "/0," + xpub + "/1)" + steps(255) + ")", 1);
+    fails("tr(musig(" + xpub + "/0," + xpub + "/1)" + steps(256) + ")", "tr(): musig(): " + too_many_steps);
+
+    // The items of a multipath specifier, each of which becomes a descriptor.
+    parses("pkh(" + xpub + items(255) + "/*)", 255);
+    fails("pkh(" + xpub + items(256) + "/*)", "pkh(): " + too_many_items);
+    // Both limits at once.
+    parses("pkh(" + xpub + items(255) + steps(254) + ")", 255);
+    fails("pkh(" + xpub + items(255) + steps(255) + ")", "pkh(): " + too_many_steps);
+    // After musig().
+    parses("tr(musig(" + xpub + "/0," + xpub + "/1)" + items(255) + "/*)", 255);
+    fails("tr(musig(" + xpub + "/0," + xpub + "/1)" + items(256) + "/*)", "tr(): musig(): " + too_many_items);
+    // In a miniscript, where every item is checked for duplicate keys.
+    parses("wsh(and_v(v:pk(" + xpub + items(255) + "/*),older(10)))", 255);
+    fails("wsh(and_v(v:pk(" + xpub + items(256) + "/*),older(10)))", too_many_items);
+
+    // The keys of mr(): pk() as above, and slh() with a path that ends with a hardened step.
+    parses("mr({pk(" + xpub + steps(255) + "),slh(" + slh_key + ")})", 1);
+    fails("mr({pk(" + xpub + steps(256) + "),slh(" + slh_key + ")})", "pk(): " + too_many_steps);
+    fails("mr({pk(" + xpub + items(256) + "/*),slh(" + slh_key + ")})", "pk(): " + too_many_items);
+    parses("mr({pk(" + xonly + "),slh(" + xprv + steps(255, "/0h") + ")})", 1);
+    parses("mr({pk(" + xonly + "),slh(" + xprv + steps(255, "/0h") + "/*h)})", 1);
+    fails("mr({pk(" + xonly + "),slh(" + xprv + steps(256, "/0h") + ")})", "slh(): " + too_many_steps);
+    fails("mr({pk(" + xonly + "),slh(" + xprv + steps(256, "/0h") + "/*h)})", "slh(): " + too_many_steps);
+    fails("mr({pk(" + xonly + "),slh(" + xprv + items(256) + "/*h)})", "slh(): " + too_many_items);
+    parses("mr({pk(" + xonly + "),slh([deadbeef" + steps(255, "/0h") + "]" + slh_key + ")})", 1);
+    fails("mr({pk(" + xonly + "),slh([deadbeef" + steps(256, "/0h") + "]" + slh_key + ")})", "slh(): " + too_many_steps);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
