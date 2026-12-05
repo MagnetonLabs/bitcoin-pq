@@ -313,4 +313,50 @@ BOOST_AUTO_TEST_CASE(PrevectorTestInt)
     }
 }
 
+//! Fill a prevector and a std::vector with the same `size` elements, apply `op` to both and compare them.
+//! The prevector has room for exactly `capacity` elements when `op` runs.
+template <typename Op>
+static void CheckSameAsVector(uint32_t size, uint32_t capacity, Op op)
+{
+    prevector<8, int> pre;
+    std::vector<int> vec;
+    for (uint32_t i{0}; i < size; ++i) {
+        pre.push_back(1000 + i);
+        vec.push_back(1000 + i);
+    }
+    pre.shrink_to_fit();
+    pre.reserve(capacity);
+    BOOST_REQUIRE_EQUAL(pre.capacity(), capacity);
+    op(pre);
+    op(vec);
+    BOOST_CHECK_EQUAL_COLLECTIONS(pre.begin(), pre.end(), vec.begin(), vec.end());
+}
+
+BOOST_AUTO_TEST_CASE(argument_is_own_element)
+{
+    // As with std::vector, the value given to push_back(), emplace_back() and insert() may be an element of the
+    // container itself. Its value has to be taken before the storage is replaced and before elements are moved.
+    struct Case {
+        uint32_t size;
+        uint32_t capacity;
+    };
+    for (const auto& [size, capacity] : {
+             Case{4, 8},      // in-object storage with room
+             Case{8, 8},      // in-object storage that is full: the next element moves the contents to the heap
+             Case{100, 100},  // heap storage that is full: the next element moves the contents to a larger allocation
+             Case{100, 200}}) // heap storage with room
+    {
+        for (uint32_t i{0}; i < size; ++i) {
+            BOOST_TEST_CONTEXT("size " << size << ", capacity " << capacity << ", argument is element " << i) {
+                CheckSameAsVector(size, capacity, [&](auto& c) { c.push_back(c[i]); });
+                CheckSameAsVector(size, capacity, [&](auto& c) { c.emplace_back(c[i]); });
+                for (const uint32_t pos : {uint32_t{0}, size / 2, size}) {
+                    CheckSameAsVector(size, capacity, [&](auto& c) { c.insert(c.begin() + pos, c[i]); });
+                    CheckSameAsVector(size, capacity, [&](auto& c) { c.insert(c.begin() + pos, 3, c[i]); });
+                }
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

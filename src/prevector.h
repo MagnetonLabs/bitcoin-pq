@@ -305,6 +305,8 @@ public:
     }
 
     iterator insert(iterator pos, const T& value) {
+        // value may refer to an element of this prevector, which is moved below: copy it first.
+        const T copy(value);
         size_type p = pos - begin();
         size_type new_size = size() + 1;
         if (capacity() < new_size) {
@@ -314,11 +316,13 @@ public:
         T* dst = ptr + 1;
         memmove(dst, ptr, (size() - p) * sizeof(T));
         _size++;
-        new(static_cast<void*>(ptr)) T(value);
+        new(static_cast<void*>(ptr)) T(copy);
         return iterator(ptr);
     }
 
     void insert(iterator pos, size_type count, const T& value) {
+        // value may refer to an element of this prevector, which is moved below: copy it first.
+        const T copy(value);
         size_type p = pos - begin();
         size_type new_size = size() + count;
         if (capacity() < new_size) {
@@ -328,7 +332,7 @@ public:
         T* dst = ptr + count;
         memmove(dst, ptr, (size() - p) * sizeof(T));
         _size += count;
-        fill(item_ptr(p), count, value);
+        fill(item_ptr(p), count, copy);
     }
 
     template <std::input_iterator InputIterator>
@@ -381,11 +385,14 @@ public:
 
     template<typename... Args>
     void emplace_back(Args&&... args) {
+        // An argument may refer to an element of this prevector, which change_capacity() moves:
+        // construct the new element first.
+        const T value = T(std::forward<Args>(args)...);
         size_type new_size = size() + 1;
         if (capacity() < new_size) {
             change_capacity(new_size + (new_size >> 1));
         }
-        new(item_ptr(size())) T(std::forward<Args>(args)...);
+        new(item_ptr(size())) T(value);
         _size++;
     }
 
