@@ -19,7 +19,9 @@ const std::array<VBDeploymentInfo,Consensus::MAX_VERSION_BITS_DEPLOYMENTS> Versi
     },
     VBDeploymentInfo{
         .name = "pqsunset",
-        .gbt_optional_rule = true,
+        // Phase A restricts the outputs of the coinbase, which a getblocktemplate client builds
+        // itself, so a client must know the rule (BIP 9 "!" prefix).
+        .gbt_optional_rule = false,
     },
 };
 

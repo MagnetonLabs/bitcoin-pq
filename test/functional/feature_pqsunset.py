@@ -16,6 +16,7 @@ from test_framework.blocktools import (
     create_block,
     create_coinbase,
 )
+from test_framework.descriptors import descsum_create
 from test_framework.messages import (
     COIN,
     COutPoint,
@@ -40,7 +41,10 @@ from test_framework.script_util import (
     output_key_to_p2tr_script,
 )
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import (
+    assert_equal,
+    assert_raises_rpc_error,
+)
 from test_framework.wallet_util import generate_keypair
 
 PQSUNSET_ON = "-vbparams=pqsunset:-1:9223372036854775807"
@@ -78,6 +82,7 @@ class PQSunsetTest(BitcoinTestFramework):
         self.test_deployment()
         self.test_phase_a()
         self.test_reorg()
+        self.test_template_while_signalled()
 
     def build_block(self, node, txs=(), *, coinbase_script=None):
         """A block on top of the tip of node, with a witness commitment. Its coinbase pays the P2MR
@@ -130,19 +135,25 @@ class PQSunsetTest(BitcoinTestFramework):
         assert_equal(deployments["pqsunset"]["bip9"]["status"], "active")
         # Both are always active, so their entries are the same (an active deployment shows no bit).
         assert_equal(deployments["pqsunset"], deployments["pq"])
-        template = node.getblocktemplate({"rules": ["segwit"]})
+
+        self.log.info("getblocktemplate names the rule !pqsunset: a client that does not know it fails")
+        # The Phase A rule restricts the coinbase, which the mining client builds itself.
+        assert_raises_rpc_error(-8, "Support for 'pqsunset' rule requires explicit client support", node.getblocktemplate, {"rules": ["segwit"]})
+        template = node.getblocktemplate({"rules": ["segwit", "pqsunset"]})
         assert "pq" in template["rules"]
-        assert "pqsunset" in template["rules"]
-        assert "pq" not in template["vbavailable"]
-        assert "pqsunset" not in template["vbavailable"]
+        assert "!pqsunset" in template["rules"]
+        assert "pqsunset" not in template["rules"]
+        assert_equal(template["vbavailable"], {})
 
         self.log.info("A node started without it lists it nowhere")
         assert "pq" in node_off.getdeploymentinfo()["deployments"]
         assert "pqsunset" not in node_off.getdeploymentinfo()["deployments"]
-        template = node_off.getblocktemplate({"rules": ["segwit"]})
-        assert "pq" in template["rules"]
-        assert "pqsunset" not in template["rules"]
-        assert "pqsunset" not in template["vbavailable"]
+        for rules in (["segwit"], ["segwit", "pqsunset"]):
+            template = node_off.getblocktemplate({"rules": rules})
+            assert "pq" in template["rules"]
+            assert "pqsunset" not in template["rules"]
+            assert "!pqsunset" not in template["rules"]
+            assert_equal(template["vbavailable"], {})
 
     def test_phase_a(self):
         node = self.nodes[0]
@@ -200,6 +211,28 @@ class PQSunsetTest(BitcoinTestFramework):
         assert_equal(node.getblockcount(), PHASE_A - 1)
         self.log.info("- the first block of Phase A on top of it may not")
         self.reject(self.build_block(node, coinbase_script=p2wpkh))
+
+    def test_template_while_signalled(self):
+        self.log.info("While pqsunset is started or locked in, getblocktemplate lists !pqsunset in vbavailable")
+        node = self.nodes[1]
+        # Signalling starts at once: the deployment is started from block 144 and locked in from
+        # block 288. Phase A is far away, so these blocks may pay any output.
+        self.restart_node(1, extra_args=["-vbparams=pqsunset:0:9223372036854775807"])
+        descriptor = descsum_create(f"raw({self.tree.scriptPubKey.hex()})")
+        for status, last_height in (("started", 143), ("locked_in", 287)):
+            self.generatetodescriptor(node, last_height - node.getblockcount(), descriptor, sync_fun=self.no_op)
+            assert_equal(node.getdeploymentinfo()["deployments"]["pqsunset"]["bip9"]["status_next"], status)
+            # A client that does not know the rule gets a template that does not signal for it;
+            # one that knows it gets bit 4 set.
+            template = node.getblocktemplate({"rules": ["segwit"]})
+            # testdummy is signalled on regtest too, with its own bit.
+            assert_equal({name: bit for name, bit in template["vbavailable"].items() if "pqsunset" in name}, {"!pqsunset": 4})
+            assert_equal(template["version"] & (1 << 4), 0)
+            assert "!pqsunset" not in template["rules"]
+            template = node.getblocktemplate({"rules": ["segwit", "pqsunset"]})
+            assert_equal({name: bit for name, bit in template["vbavailable"].items() if "pqsunset" in name}, {"!pqsunset": 4})
+            assert_equal(template["version"] & (1 << 4), 1 << 4)
+            assert "!pqsunset" not in template["rules"]
 
 
 if __name__ == '__main__':

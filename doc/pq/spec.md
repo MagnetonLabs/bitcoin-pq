@@ -673,9 +673,12 @@ can only be changed on regtest.").
 
 While the deployment is never active, which is the default everywhere, no RPC output differs.
 Where `-vbparams` has scheduled it, `getdeploymentinfo` lists it, and `getblocktemplate` lists
-`pqsunset` in `vbavailable` while it is `started` or `locked_in` and in `rules` while it is
-active, in the way of `pq`. No RPC and no RPC field reports the phase: it follows from the heights
-below.
+it in `vbavailable` while it is `started` or `locked_in` and in `rules` while it is active. Unlike
+`pq`, `getblocktemplate` names it `!pqsunset` (BIP 9), because Phase A restricts the coinbase,
+which the mining client builds itself: while the deployment is active, a call whose `rules` do not
+include `pqsunset` fails with "Support for 'pqsunset' rule requires explicit client support", and
+while it is `started` or `locked_in` such a call gets a `version` without bit 4. No RPC and no RPC
+field reports the phase: it follows from the heights below.
 
 ### Phases
 
@@ -725,4 +728,4 @@ in Phase A into an allowed output.
 |---|---|
 | The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the values of the two options | `src/test/pqsunset_tests.cpp` |
 | The outputs that Phase A allows and refuses | `src/test/pqsunset_tests.cpp` |
-| `getdeploymentinfo` and `getblocktemplate` list `pqsunset` like `pq` when it is turned on, and not otherwise; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height | `test/functional/feature_pqsunset.py` |
+| `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height | `test/functional/feature_pqsunset.py` |
