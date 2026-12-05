@@ -6,14 +6,19 @@
 #include <key_io.h>
 #include <pubkey.h>
 #include <script/descriptor.h>
+#include <script/script.h>
+#include <script/signingprovider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util/descriptor.h>
+#include <uint256.h>
 #include <util/chaintype.h>
 #include <util/strencodings.h>
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 //! The converter of mocked descriptors, needs to be initialized when the target is.
 MockedDescriptorConverter MOCKED_DESC_CONVERTER;
@@ -63,7 +68,27 @@ static void TestDescriptor(const Descriptor& desc, FlatSigningProvider& sig_prov
 
     // If we could serialize to script we must be able to infer using the same provider.
     if (!out_scripts.empty()) {
-        assert(InferDescriptor(out_scripts.back(), sig_provider));
+        const auto inferred{InferDescriptor(out_scripts.back(), sig_provider)};
+        assert(inferred);
+        // The output of mr() is described as mr() again (and not as its address), which gives the
+        // same script. Not if a leaf is in the tree twice: the signing provider has one control
+        // block for such a leaf, which is not enough to find the tree again. Each leaf of mr() has
+        // one key, so then the tree has fewer leaves that are known than the descriptor has keys.
+        if (desc.ToString().starts_with("mr(")) {
+            const CScript& script{out_scripts.back()};
+            assert(script.IsPayToMerkleRoot());
+            P2MRSpendData spenddata;
+            assert(sig_provider.GetP2MRSpendData(uint256{std::span<const unsigned char>{script}.subspan(2)}, spenddata));
+            if (spenddata.scripts.size() == desc.GetKeyCount()) {
+                assert(inferred->ToString().starts_with("mr("));
+                FlatSigningProvider inferred_provider;
+                std::vector<CScript> inferred_scripts;
+                assert(inferred->Expand(0, DUMMY_SIGNING_PROVIDER, inferred_scripts, inferred_provider));
+                assert(inferred_scripts.size() == 1 && inferred_scripts[0] == script);
+            } else {
+                assert(spenddata.scripts.size() < desc.GetKeyCount());
+            }
+        }
 
         // The ScriptSize() must match the size of the serialized Script. (ScriptSize() is set for all descs but 'combo()'.)
         const bool is_combo{!desc.IsSingleType()};
