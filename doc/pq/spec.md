@@ -693,10 +693,12 @@ startup with "Invalid value (<value>) for -pqsunsetphasea=<blocks>." (or `-pqsun
 
 The sunset rules apply to a block only if the `pq` deployment is active for that block too. While
 `pq` is not active a P2MR output can be spent by anyone, so requiring new outputs to be P2MR would
-make no sense. A node with `pq` off and `pqsunset` on enforces no sunset rule.
+make no sense. A node with `pq` off and `pqsunset` on enforces no sunset rule. When `pq` becomes
+active after the first block of a phase, that phase applies from the first block for which `pq`
+is active.
 
 ### Tests
 
 | What | Where |
 |---|---|
-| The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, and with `pq` off; the values of the two options | `src/test/pqsunset_tests.cpp` |
+| The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the values of the two options | `src/test/pqsunset_tests.cpp` |

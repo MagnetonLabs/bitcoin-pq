@@ -4,6 +4,7 @@
 
 #include <chain.h>
 #include <chainparams.h>
+#include <chainparamsbase.h>
 #include <common/args.h>
 #include <consensus/params.h>
 #include <deploymentstatus.h>
@@ -17,8 +18,10 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -56,14 +59,19 @@ public:
     }
 };
 
+//! Regtest parameters for the given command line arguments. An argument may be given more than
+//! once, as on the command line (-vbparams).
 std::unique_ptr<const CChainParams> RegTest(const std::vector<std::string>& args_in)
 {
     ArgsManager args;
+    SetupChainParamsBaseOptions(args);
+    std::vector<const char*> argv{"bitcoind"};
     for (const auto& arg : args_in) {
-        const auto eq{arg.find('=')};
-        BOOST_REQUIRE(eq != std::string::npos);
-        args.ForceSetArg(arg.substr(0, eq), arg.substr(eq + 1));
+        BOOST_REQUIRE(arg.find('=') != std::string::npos);
+        argv.push_back(arg.c_str());
     }
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(argv.size(), argv.data(), error), error);
     return CreateChainParams(args, ChainType::REGTEST);
 }
 
@@ -91,7 +99,7 @@ std::vector<PQSunsetPhase> Expected(int size, int first_a, int first_b)
 
 } // namespace
 
-std::ostream& operator<<(std::ostream& os, PQSunsetPhase phase)
+static std::ostream& operator<<(std::ostream& os, PQSunsetPhase phase)
 {
     switch (phase) {
     case PQSunsetPhase::NONE: return os << "NONE";
@@ -122,7 +130,8 @@ BOOST_AUTO_TEST_CASE(pqsunset_only_changeable_on_regtest)
             case ChainType::SIGNET: return CChainParams::SigNet(CChainParams::SigNetOptions{.dep_opts = sunset_on});
             case ChainType::REGTEST: break;
             }
-            assert(false);
+            BOOST_FAIL("unexpected chain type");
+            return nullptr;
         }};
         BOOST_CHECK_EXCEPTION(create(), std::runtime_error, HasReason{"The pqsunset deployment can only be changed on regtest."});
         // The pq deployment keeps its own message.
@@ -181,6 +190,24 @@ BOOST_AUTO_TEST_CASE(pqsunset_needs_pq)
     BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
     const auto phases{Phases(*params, 40)};
     const auto expected{Expected(40, 40, 40)};
+    BOOST_CHECK_EQUAL_COLLECTIONS(phases.begin(), phases.end(), expected.begin(), expected.end());
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_waits_for_pq)
+{
+    // pqsunset is always active, so Phase A would start at block 10 and Phase B at block 15. pq is
+    // signalled and active from block 432 (E5): before that no phase applies, and from block 432
+    // on the phase follows from the heights of pqsunset alone (E4), which is Phase B.
+    const auto params{RegTest({"-vbparams=pqsunset:-1:9223372036854775807", "-vbparams=pq:0:9223372036854775807", "-pqsunsetphasea=10", "-pqsunsetphaseb=5"})};
+    const auto& consensus{params->GetConsensus()};
+    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime, 0);
+    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
+    const MockChain mock{1001};
+    VersionBitsCache cache;
+    BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(431), consensus, Consensus::DEPLOYMENT_PQ, cache));
+    BOOST_CHECK(DeploymentActiveAfter(mock.Prev(432), consensus, Consensus::DEPLOYMENT_PQ, cache));
+    const auto phases{Phases(*params, 1001)};
+    const auto expected{Expected(1001, 432, 432)};
     BOOST_CHECK_EQUAL_COLLECTIONS(phases.begin(), phases.end(), expected.begin(), expected.end());
 }
 
