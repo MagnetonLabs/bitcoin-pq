@@ -46,6 +46,13 @@ class AES256CBCEncrypt
 public:
     AES256CBCEncrypt(const unsigned char key[AES256_KEYSIZE], const unsigned char ivIn[AES_BLOCKSIZE], bool padIn);
     ~AES256CBCEncrypt();
+    /**
+     * @return the number of bytes written to out, or 0 on failure.
+     *
+     * An empty input (size 0) is not supported: nothing is written and 0 is returned, which is also the
+     * failure value. With padding enabled, PKCS#7 gives one block of padding for an empty input; this
+     * function does not write it.
+     */
     int Encrypt(const unsigned char* data, int size, unsigned char* out) const;
 
 private:
@@ -60,6 +67,13 @@ class AES256CBCDecrypt
 public:
     AES256CBCDecrypt(const unsigned char key[AES256_KEYSIZE], const unsigned char ivIn[AES_BLOCKSIZE], bool padIn);
     ~AES256CBCDecrypt();
+    /**
+     * @return the number of plaintext bytes written to out, or 0 on failure.
+     *
+     * An empty plaintext is not supported, because 0 is also the failure value: it is returned for an empty
+     * input (size 0) and, with padding enabled, for a ciphertext that is one block of PKCS#7 padding and
+     * nothing else, which is what other implementations give for an empty plaintext.
+     */
     int Decrypt(const unsigned char* data, int size, unsigned char* out) const;
 
 private:

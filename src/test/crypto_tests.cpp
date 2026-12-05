@@ -629,6 +629,39 @@ BOOST_AUTO_TEST_CASE(aes_cbc_testvectors) {
                   "b2eb05e2c39be9fcda6c19078c6a9d1b3f461796d6b0d6b2e0c2a72b4d80e644");
 }
 
+BOOST_AUTO_TEST_CASE(aes_cbc_empty_input)
+{
+    // AES256CBCEncrypt and AES256CBCDecrypt do not support an empty input: they write nothing and return 0,
+    // which is also their failure value.
+    const std::vector<unsigned char> key{ParseHex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")};
+    const std::vector<unsigned char> iv{ParseHex("000102030405060708090A0B0C0D0E0F")};
+    const unsigned char no_data{0}; // a valid pointer, of which no byte is used
+    for (const bool pad : {false, true}) {
+        const std::vector<unsigned char> untouched(2 * AES_BLOCKSIZE, 0xa5);
+        std::vector<unsigned char> out{untouched};
+        const AES256CBCEncrypt enc{key.data(), iv.data(), pad};
+        BOOST_CHECK_EQUAL(enc.Encrypt(&no_data, 0, out.data()), 0);
+        BOOST_CHECK(out == untouched);
+        const AES256CBCDecrypt dec{key.data(), iv.data(), pad};
+        BOOST_CHECK_EQUAL(dec.Decrypt(&no_data, 0, out.data()), 0);
+        BOOST_CHECK(out == untouched);
+    }
+
+    // PKCS#7 encrypts an empty plaintext to one block of padding: 16 bytes of value 16. Decrypt() takes the
+    // padding off and returns 0 for it as well, so the caller cannot tell it from a failure.
+    const std::vector<unsigned char> padding(AES_BLOCKSIZE, static_cast<unsigned char>(AES_BLOCKSIZE));
+    std::vector<unsigned char> block(AES_BLOCKSIZE);
+    const AES256CBCEncrypt enc_nopad{key.data(), iv.data(), /*padIn=*/false};
+    BOOST_CHECK_EQUAL(enc_nopad.Encrypt(padding.data(), padding.size(), block.data()), AES_BLOCKSIZE);
+    std::vector<unsigned char> out(AES_BLOCKSIZE);
+    const AES256CBCDecrypt dec_pad{key.data(), iv.data(), /*padIn=*/true};
+    BOOST_CHECK_EQUAL(dec_pad.Decrypt(block.data(), block.size(), out.data()), 0);
+    // The same block is not a failure when the padding is not interpreted.
+    const AES256CBCDecrypt dec_nopad{key.data(), iv.data(), /*padIn=*/false};
+    BOOST_CHECK_EQUAL(dec_nopad.Decrypt(block.data(), block.size(), out.data()), AES_BLOCKSIZE);
+    BOOST_CHECK(out == padding);
+}
+
 
 BOOST_AUTO_TEST_CASE(chacha20_testvector)
 {
