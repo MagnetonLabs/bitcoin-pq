@@ -428,6 +428,27 @@ std::vector<RemovedMempoolTransactionInfo> CTxMemPool::removeForBlock(const std:
     return txs_removed_for_block;
 }
 
+void CTxMemPool::removeWithDescendants(const std::function<bool(txiter)>& filter, MemPoolRemovalReason reason)
+{
+    AssertLockHeld(cs);
+    Assume(!m_have_changeset);
+
+    std::vector<const TxGraph::Ref*> to_remove;
+    for (txiter it = mapTx.begin(); it != mapTx.end(); it++) {
+        if (filter(it)) {
+            to_remove.emplace_back(&*it);
+        }
+    }
+    if (to_remove.empty()) return;
+
+    for (auto ref : m_txgraph->GetDescendantsUnion(to_remove, TxGraph::Level::MAIN)) {
+        removeUnchecked(mapTx.iterator_to(static_cast<const CTxMemPoolEntry&>(*ref)), reason);
+    }
+    if (!m_txgraph->DoWork(/*max_cost=*/POST_CHANGE_COST)) {
+        LogDebug(BCLog::MEMPOOL, "Mempool in non-optimal ordering after removal.");
+    }
+}
+
 void CTxMemPool::check(const CCoinsViewCache& active_coins_tip, int64_t spendheight) const
 {
     if (m_opts.check_ratio == 0) return;

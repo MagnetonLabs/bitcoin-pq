@@ -330,6 +330,10 @@ public:
      * */
     void removeForReorg(CChain& chain, std::function<bool(txiter)> filter_final_and_mature) EXCLUSIVE_LOCKS_REQUIRED(cs, cs_main);
     std::vector<RemovedMempoolTransactionInfo> removeForBlock(const std::vector<CTransactionRef>& vtx) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Remove the entries for which filter returns true, with all their descendants. Unlike
+     * removeForReorg, it neither updates nor checks the entries' LockPoints, so it can run while
+     * the chain is being reorganized. */
+    void removeWithDescendants(const std::function<bool(txiter)>& filter, MemPoolRemovalReason reason) EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** Look up wtxids in the mempool and (partially) sort by mining score.
      *

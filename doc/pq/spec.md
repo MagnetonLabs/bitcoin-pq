@@ -722,10 +722,28 @@ cannot be created in Phase A, so zero-fee package relay that depends on them sto
 The rule restricts outputs only: a coin created before Phase A, of any type, can still be spent
 in Phase A into an allowed output.
 
+### Phase A in the mempool and in mining
+
+While the next block is in Phase A or Phase B, the mempool refuses a transaction with an output
+that the rule refuses, with the reject reason `bad-txns-pqsunset-output`, also with
+`-acceptnonstdtxn`. When a block makes the next block the first one of Phase A, whether it is
+connected normally or in a reorg, the transactions in the mempool with such an output are removed,
+with their descendants; other transactions stay. The removal reason is `reorg`, the reason for
+the other transactions that a new tip makes invalid. Transactions of disconnected blocks return to
+the mempool only if the next block allows them. A block template for a block of Phase A therefore
+never holds a transaction with such an output.
+
+`generatetoaddress`, `generatetodescriptor` and `generateblock` with an output that the rule
+refuses fail with an error that starts with "TestBlockValidity failed: bad-txns-pqsunset-output"
+and mine nothing. The block
+template of `getblocktemplate` has a placeholder coinbase that pays `OP_RETURN` instead of
+`OP_TRUE`, because Phase A refuses an `OP_TRUE` output; the client builds its own coinbase, and
+the answer of `getblocktemplate` does not change.
+
 ### Tests
 
 | What | Where |
 |---|---|
 | The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the values of the two options | `src/test/pqsunset_tests.cpp` |
 | The outputs that Phase A allows and refuses | `src/test/pqsunset_tests.cpp` |
-| `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height | `test/functional/feature_pqsunset.py` |
+| `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: outputs of every type before Phase A; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height; in the mempool: a transaction with a P2WPKH output and its child are removed when the tip makes the next block Phase A, a transaction that pays P2MR stays, and the template does not list them; in Phase A the mempool refuses a P2WPKH and a P2TR output, which a node without `pqsunset` accepts, and accepts P2MR and `OP_RETURN`; `generatetoaddress`, `generatetodescriptor` and `generateblock` paying P2WPKH fail, and `generatetoaddress` to a P2MR address mines; after a reorg whose new tip makes the next block Phase A, a transaction with a P2WPKH output from a disconnected block does not return to the mempool, and does on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |

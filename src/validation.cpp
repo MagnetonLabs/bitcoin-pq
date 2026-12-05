@@ -439,6 +439,23 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, TxValidationS
     return CheckInputScripts(tx, state, view, flags, /* cacheSigStore= */ true, /* cacheFullScriptStore= */ true, txdata, validation_cache);
 }
 
+/** The phase of pqsunset for the block after pindexPrev. Where the deployment can never be
+ * active, which is the default on every network, it answers NONE after one comparison, without
+ * the version bits cache. */
+static PQSunsetPhase PQSunsetPhaseIfDeployed(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    if (chainman.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) {
+        return PQSunsetPhase::NONE;
+    }
+    return GetPQSunsetPhase(pindexPrev, chainman);
+}
+
+/** Whether a transaction has an output that Phase A of pqsunset refuses. */
+static bool HasPQSunsetRefusedOutput(const CTransaction& tx)
+{
+    return std::ranges::any_of(tx.vout, [](const CTxOut& txout) { return !IsPQSunsetOutput(txout.scriptPubKey); });
+}
+
 namespace {
 
 class MemPoolAccept
@@ -741,6 +758,10 @@ private:
 
     Chainstate& m_active_chainstate;
 
+    /** The phase of pqsunset for the next block. Computed on first use, so once for a transaction
+     * or a package: the tip does not change while cs_main is held. */
+    std::optional<PQSunsetPhase> m_pqsunset_phase;
+
     // Fields below are per *sub*package state and must be reset prior to subsequent
     // AcceptSingleTransaction and AcceptMultipleTransactions invocations
     struct SubPackageState {
@@ -799,6 +820,16 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Coinbase is only valid in a block, not as a loose transaction
     if (tx.IsCoinBase())
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
+
+    // Phase A of pqsunset, which Phase B includes: the next block may only create outputs that are
+    // post-quantum or provably unspendable.
+    if (!m_pqsunset_phase) {
+        m_pqsunset_phase = PQSunsetPhaseIfDeployed(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
+    }
+    if (*m_pqsunset_phase != PQSunsetPhase::NONE && HasPQSunsetRefusedOutput(tx)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-pqsunset-output",
+                             "an output is not post-quantum");
+    }
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
@@ -3094,6 +3125,15 @@ bool Chainstate::ConnectTip(
     // Not fired while IBD is active. removeForBlock() above still runs.
     if (m_mempool && m_chainman.m_options.signals && !m_chainman.IsInitialBlockDownload()) {
         m_chainman.m_options.signals->MempoolTransactionsRemovedForBlock(block_to_connect, std::move(txs_removed_for_block), pindexNew->nHeight);
+    }
+    // If this block makes the next block the first one of Phase A of pqsunset, remove the
+    // transactions with an output that the rule refuses, with their descendants. Transactions of
+    // blocks disconnected in a reorg are not in the mempool yet: MaybeUpdateMempoolForReorg
+    // checks them against the next block when it adds them back.
+    if (m_mempool && PQSunsetPhaseIfDeployed(pindexNew, m_chainman) != PQSunsetPhase::NONE &&
+        GetPQSunsetPhase(pindexNew->pprev, m_chainman) == PQSunsetPhase::NONE) {
+        m_mempool->removeWithDescendants([](CTxMemPool::txiter it) { return HasPQSunsetRefusedOutput(it->GetTx()); },
+                                         MemPoolRemovalReason::REORG);
     }
     UpdateTip(pindexNew);
 

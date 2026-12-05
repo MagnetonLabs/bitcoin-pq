@@ -906,7 +906,10 @@ static RPCMethod getblocktemplate()
         // a delay to each getblocktemplate call. This differs from typical
         // long-lived IPC usage, where the overhead is paid only when creating
         // the initial template.
-        block_template = miner.createNewBlock({}, /*cooldown=*/false);
+        // The client builds its own coinbase. The template's placeholder pays OP_RETURN instead of
+        // the default OP_TRUE so that the template also passes Phase A of pqsunset, which refuses
+        // an OP_TRUE output. Both scripts are one byte without sigops, so the answer is the same.
+        block_template = miner.createNewBlock({.coinbase_output_script = CScript() << OP_RETURN}, /*cooldown=*/false);
         CHECK_NONFATAL(block_template);
 
 

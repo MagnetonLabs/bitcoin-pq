@@ -7,9 +7,13 @@
 Node 0 has the pqsunset deployment active from the genesis block. Node 1 has the post-quantum
 deployment ("pq", always active on regtest) but not pqsunset: each block that node 0 rejects is
 accepted by node 1, which shows that the rule is a soft fork. The nodes are not connected; the
-test builds every block by hand and submits it to both.
+test builds blocks by hand, or mines them on node 0, and submits each to both.
 """
 
+from test_framework.address import (
+    key_to_p2wpkh,
+    program_to_witness,
+)
 from test_framework.blocktools import (
     COINBASE_MATURITY,
     add_witness_commitment,
@@ -63,9 +67,11 @@ class PQSunsetTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
+        # The coins of the test are P2MR outputs spent through an OP_TRUE leaf, which the mempool
+        # accepts only with -acceptnonstdtxn. The sunset rules apply with it as without it.
         self.extra_args = [
-            [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}"],
-            [],
+            [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}", "-acceptnonstdtxn=1"],
+            ["-acceptnonstdtxn=1"],
         ]
 
     def setup_network(self):
@@ -82,13 +88,14 @@ class PQSunsetTest(BitcoinTestFramework):
         self.test_deployment()
         self.test_phase_a()
         self.test_reorg()
+        self.test_mempool_and_mining()
         self.test_template_while_signalled()
 
-    def build_block(self, node, txs=(), *, coinbase_script=None):
-        """A block on top of the tip of node, with a witness commitment. Its coinbase pays the P2MR
-        tree unless another script is given."""
-        tip = node.getbestblockhash()
-        height = node.getblockcount() + 1
+    def build_block(self, node, txs=(), *, coinbase_script=None, parent=None):
+        """A block on top of the tip of node, or of parent, with a witness commitment. Its coinbase
+        pays the P2MR tree unless another script is given."""
+        tip = parent or node.getbestblockhash()
+        height = node.getblockheader(tip)["height"] + 1
         coinbase = create_coinbase(height, script_pubkey=coinbase_script or self.tree.scriptPubKey)
         block = create_block(int(tip, 16), coinbase, ntime=node.getblockheader(tip)["time"] + 1, txlist=list(txs))
         add_witness_commitment(block)
@@ -211,6 +218,119 @@ class PQSunsetTest(BitcoinTestFramework):
         assert_equal(node.getblockcount(), PHASE_A - 1)
         self.log.info("- the first block of Phase A on top of it may not")
         self.reject(self.build_block(node, coinbase_script=p2wpkh))
+
+    def spend_coinbase_to(self, height, outputs):
+        """spend_coinbase with a fee: the last output gets what the others leave of the coinbase
+        output, less FEE. Each output is a script, or a CTxOut that keeps its amount."""
+        outputs = [o if isinstance(o, CTxOut) else CTxOut(0, o) for o in outputs]
+        outputs[-1].nValue = self.coinbases[height].vout[0].nValue - FEE - sum(o.nValue for o in outputs[:-1])
+        return self.spend_coinbase(height, outputs)
+
+    def spend_p2wpkh(self, node, parent):
+        """A transaction that spends the P2WPKH output 0 of parent into the P2MR tree."""
+        spend = CTransaction()
+        spend.vin = [CTxIn(COutPoint(parent.txid_int, 0))]
+        spend.vout = [CTxOut(parent.vout[0].nValue - FEE, self.tree.scriptPubKey)]
+        prevtxs = [{"txid": parent.txid_hex, "vout": 0, "scriptPubKey": parent.vout[0].scriptPubKey.hex(), "amount": parent.vout[0].nValue / COIN}]
+        signed = node.signrawtransactionwithkey(spend.serialize().hex(), [self.privkey], prevtxs)
+        assert_equal(signed["complete"], True)
+        return signed["hex"]
+
+    def submit_to_both(self, block_hash):
+        """Give a block that node 0 mined to node 1, so that both have the same tip."""
+        assert_equal(self.nodes[1].submitblock(self.nodes[0].getblock(block_hash, 0)), None)
+        assert_equal(self.nodes[1].getbestblockhash(), block_hash)
+
+    def test_mempool_and_mining(self):
+        node, node_off = self.nodes
+        p2wpkh = key_to_p2wpkh_script(self.pubkey)
+        p2mr_descriptor = descsum_create(f"raw({self.tree.scriptPubKey.hex()})")
+        for n in self.nodes:
+            n.invalidateblock(n.getblockhash(PHASE_A - 1))
+            assert_equal(n.getblockcount(), PHASE_A - 2)
+
+        self.log.info("Before Phase A, the mempool accepts a transaction with a P2WPKH output")
+        legacy_tx = self.spend_coinbase_to(5, [p2wpkh])
+        node.sendrawtransaction(legacy_tx.serialize().hex())
+        child_hex = self.spend_p2wpkh(node, legacy_tx)
+        child = node.sendrawtransaction(child_hex)
+        kept_tx = self.spend_coinbase_to(6, [self.tree.scriptPubKey])
+        node.sendrawtransaction(kept_tx.serialize().hex())
+        mempool = node.getrawmempool()
+        for txid in (legacy_tx.txid_hex, child, kept_tx.txid_hex):
+            assert txid in mempool
+
+        self.log.info("A block that makes the next block Phase A removes it and its descendants from the mempool")
+        block_hash = self.generateblock(node, p2mr_descriptor, [], sync_fun=self.no_op)["hash"]
+        self.submit_to_both(block_hash)
+        assert_equal(node.getblockcount(), PHASE_A - 1)
+        mempool = node.getrawmempool()
+        assert legacy_tx.txid_hex not in mempool
+        assert child not in mempool
+        assert kept_tx.txid_hex in mempool
+        self.log.info("- and the block template for the first block of Phase A does not list it")
+        template_txids = [tx["txid"] for tx in node.getblocktemplate({"rules": ["segwit", "pqsunset"]})["transactions"]]
+        assert legacy_tx.txid_hex not in template_txids
+        assert child not in template_txids
+        assert kept_tx.txid_hex in template_txids
+
+        self.log.info("When the next block is in Phase A, the mempool refuses a transaction with an output that is not post-quantum")
+        assert_raises_rpc_error(-26, REJECT_REASON, node.sendrawtransaction, legacy_tx.serialize().hex())
+        p2tr_tx = self.spend_coinbase_to(7, [CTxOut(AMOUNT, output_key_to_p2tr_script(bytes([1] * 32))), self.tree.scriptPubKey])
+        result = node.testmempoolaccept([p2tr_tx.serialize().hex()])[0]
+        assert_equal(result["allowed"], False)
+        assert_equal(result["reject-reason"], REJECT_REASON)
+        assert_raises_rpc_error(-26, REJECT_REASON, node.sendrawtransaction, p2tr_tx.serialize().hex())
+        self.log.info("- a node without the deployment accepts it")
+        assert_equal(node_off.testmempoolaccept([p2tr_tx.serialize().hex()])[0]["allowed"], True)
+
+        self.log.info("A transaction that pays only P2MR and OP_RETURN is accepted")
+        allowed_tx = self.spend_coinbase_to(8, [CTxOut(0, CScript([OP_RETURN, b"pqsunset"])), self.tree.scriptPubKey])
+        node.sendrawtransaction(allowed_tx.serialize().hex())
+
+        self.log.info("generatetoaddress to a P2WPKH address fails with the reason of the rule and mines nothing")
+        tip = node.getbestblockhash()
+        assert_raises_rpc_error(-1, REJECT_REASON, self.generatetoaddress, node, 1, key_to_p2wpkh(self.pubkey), sync_fun=self.no_op)
+        self.log.info("- and so do generatetodescriptor and generateblock")
+        p2wpkh_descriptor = descsum_create(f"raw({p2wpkh.hex()})")
+        assert_raises_rpc_error(-1, REJECT_REASON, self.generatetodescriptor, node, 1, p2wpkh_descriptor, sync_fun=self.no_op)
+        assert_raises_rpc_error(-1, REJECT_REASON, self.generateblock, node, p2wpkh_descriptor, [], sync_fun=self.no_op)
+        assert_equal(node.getbestblockhash(), tip)
+
+        self.log.info("generatetoaddress to a P2MR address mines the first block of Phase A with the transaction")
+        p2mr_address = program_to_witness(2, self.tree.scriptPubKey[2:])
+        assert p2mr_address.startswith("bcrt1z")
+        block_hash = self.generatetoaddress(node, 1, p2mr_address, sync_fun=self.no_op)[0]
+        self.submit_to_both(block_hash)
+        assert_equal(node.getblockcount(), PHASE_A)
+        block_txids = node.getblock(block_hash)["tx"]
+        assert allowed_tx.txid_hex in block_txids
+        assert kept_tx.txid_hex in block_txids
+
+        self.log.info("After a reorg, a transaction of a disconnected block returns to the mempool only if the next block allows it")
+        for n in self.nodes:
+            n.invalidateblock(n.getblockhash(PHASE_A - 1))
+            assert_equal(n.getblockcount(), PHASE_A - 2)
+        fork = node.getbestblockhash()
+        # The last block before Phase A may hold the transaction with the P2WPKH output.
+        self.accept(self.build_block(node, [legacy_tx, child_hex]))
+        assert_equal(node.getblockcount(), PHASE_A - 1)
+        # A competing chain one block longer: its tip is the first block of Phase A.
+        first = self.build_block(node, parent=fork, coinbase_script=CScript([OP_RETURN, b"competing"]))
+        for n in self.nodes:
+            assert_equal(n.submitblock(first.serialize().hex()), "inconclusive")
+        second = self.build_block(node, parent=first.hash_hex)
+        for n in self.nodes:
+            assert_equal(n.submitblock(second.serialize().hex()), None)
+            assert_equal(n.getbestblockhash(), second.hash_hex)
+        assert_equal(node.getblockcount(), PHASE_A)
+        mempool = node.getrawmempool()
+        assert legacy_tx.txid_hex not in mempool
+        assert child not in mempool
+        self.log.info("- a node without the deployment takes both back")
+        mempool = node_off.getrawmempool()
+        assert legacy_tx.txid_hex in mempool
+        assert child in mempool
 
     def test_template_while_signalled(self):
         self.log.info("While pqsunset is started or locked in, getblocktemplate lists !pqsunset in vbavailable")
