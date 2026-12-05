@@ -137,7 +137,10 @@ inline constexpr script_verify_flags STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRI
  * block is in Phase B of the pqsunset deployment, which adds SCRIPT_VERIFY_PQ_SUNSET.
  *
  * Code that tells a user whether an input is finished uses this function too, so that its answer
- * is the answer of the mempool.
+ * is the answer of the mempool. In Phase B that holds only where pq_sunset is passed: in the wallet.
+ * The node's commands that sign, finalize or judge inputs without a wallet (signrawtransactionwithkey,
+ * finalizepsbt, analyzepsbt, combinerawtransaction, descriptorprocesspsbt) leave it false and answer
+ * as before Phase B (doc/pq/spec.md, Part 4).
  */
 inline constexpr script_verify_flags StandardScriptVerifyFlags(bool p2mr_active, bool pq_sunset = false)
 {
