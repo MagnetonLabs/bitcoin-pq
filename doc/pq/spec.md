@@ -50,7 +50,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are five differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are six differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -77,6 +77,11 @@ There are five differences from Bitcoin Core v32.1 that do not depend on the dep
    * `sendall` refuses a list of inputs that names one output twice, with "Invalid parameter,
      duplicated input" (bitcoin/bitcoin#36344). v32.1 answers with the txid of a transaction
      that no block can hold and counts the coin as spent until `abandontransaction`.
+6. A descriptor with multipath keys (`<0;1>`) is refused when any of its alternatives has a
+   public key twice in one miniscript, with "... is not sane: contains duplicate public keys".
+   v32.1 checks the first alternative only. It accepts the descriptor, a wallet stores each
+   alternative as a descriptor of its own, and that wallet does not load again ("Unrecognized
+   descriptor found"). A wallet that already holds such a descriptor still does not load.
 
 ## Part 1: P2MR
 

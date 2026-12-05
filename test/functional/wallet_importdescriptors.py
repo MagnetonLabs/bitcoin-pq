@@ -1068,6 +1068,19 @@ class ImportDescriptorsTest(BitcoinTestFramework):
                               error_message="Cannot have multipath descriptor while also specifying \'internal\'",
                               wallet=w_multipath)
 
+        self.log.info("A multipath descriptor whose second branch has a key twice is refused")
+        # The wallet would store that branch as a descriptor of its own, and not load again.
+        result = w_multipath.importdescriptors([{"desc": descsum_create(f"wsh(or_d(pk({xpriv}/<0;1>/*),and_v(v:pk({xpriv}/<2;1>/*),older(10))))"),
+                                                 "active": True,
+                                                 "range": 10,
+                                                 "timestamp": timestamp}])
+        assert_equal(result[0]["success"], False)
+        assert_equal(result[0]["error"]["code"], -5)
+        assert "is not sane: contains duplicate public keys" in result[0]["error"]["message"]
+        assert_equal(w_multipath.listdescriptors()["descriptors"], [])
+        self.nodes[1].unloadwallet("multipath")
+        self.nodes[1].loadwallet("multipath")
+
         self.test_importdesc({"desc": descsum_create(f"wpkh({xpriv}/<10;20>/0/*)"),
                               "active": True,
                               "range": 10,
