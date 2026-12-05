@@ -747,17 +747,24 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     }
 
     // The witnesses of the candidates differ in the size of the control block only. Take the
-    // first one in that order that there is a signature for.
+    // first one in that order that there is a signature for. A signature that came with sigdata
+    // may be one for another transaction: if it does not verify, the candidates after it are
+    // tried, and its witness is the result only if none of them has a signature that does. (It
+    // is not replaced: the caller then finds that the input is not complete.)
+    const CScript output_script{CScript{} << OP_2 << ToByteVector(merkle_root)};
+    std::optional<std::vector<valtype>> not_verified;
     std::ranges::stable_sort(candidates, {}, [](const auto& candidate) { return std::get<0>(candidate); });
     for (const auto& [control_size, leaf_hash, leaf] : candidates) {
         const auto& script{leaf->first};
         const bool may_sign{own.scripts.contains(*leaf)};
         const std::span key_bytes{std::span{script}.subspan(1, 32)};
         std::vector<unsigned char> sig;
+        bool from_sigdata{false};
         if (*kind == P2MRLeaf::SCHNORR) {
             const auto sig_key{std::make_pair(XOnlyPubKey{key_bytes}, leaf_hash)};
             if (const auto it{sigdata.taproot_script_sigs.find(sig_key)}; it != sigdata.taproot_script_sigs.end()) {
                 sig = it->second;
+                from_sigdata = true;
             } else if (may_sign && creator.CreateSchnorrSig(provider, sig, sig_key.first, &leaf_hash, /*merkle_root=*/nullptr, SigVersion::TAPSCRIPT)) {
                 sigdata.taproot_script_sigs[sig_key] = sig;
             } else {
@@ -767,16 +774,25 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
             const auto sig_key{std::make_pair(SLHDSAPubKey{key_bytes.first<SLHDSAPubKey::SIZE>()}, leaf_hash)};
             if (const auto it{sigdata.slhdsa_sigs.find(sig_key)}; it != sigdata.slhdsa_sigs.end()) {
                 sig = it->second;
+                from_sigdata = true;
             } else if (may_sign && creator.CreateSLHDSASig(provider, sig, sig_key.first, leaf_hash, SigVersion::TAPSCRIPT)) {
                 sigdata.slhdsa_sigs[sig_key] = sig;
             } else {
                 continue;
             }
         }
-        result = {std::move(sig), script, sigdata.p2mr_spenddata.scripts.at(*leaf)};
+        CScriptWitness witness;
+        witness.stack = {std::move(sig), script, sigdata.p2mr_spenddata.scripts.at(*leaf)};
+        if (from_sigdata && !VerifyScript(CScript{}, output_script, &witness, StandardScriptVerifyFlags(/*p2mr_active=*/true), creator.Checker())) {
+            if (!not_verified) not_verified = std::move(witness.stack);
+            continue;
+        }
+        result = std::move(witness.stack);
         return true;
     }
-    return false;
+    if (!not_verified) return false;
+    result = std::move(*not_verified);
+    return true;
 }
 
 /**

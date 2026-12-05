@@ -20,6 +20,7 @@
 #include <serialize.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <tinyformat.h>
 #include <uint256.h>
 #include <util/check.h>
 #include <util/strencodings.h>
@@ -28,6 +29,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -634,6 +636,102 @@ BOOST_AUTO_TEST_CASE(wrong_signature_in_the_psbt)
             BOOST_CHECK(!FinalizePSBT(psbt, /*p2mr_active=*/true));
             BOOST_CHECK(!IsFinalAndValid(psbt));
         }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(wrong_signature_beside_a_valid_one_for_another_leaf_of_its_kind)
+{
+    // A tree of two leaves of one kind at the same depth. A signature that is not one, for one
+    // of the leaves, does not stand in the way of the other leaf.
+    const Test test;
+    for (const P2MRLeaf kind : {P2MRLeaf::SCHNORR, P2MRLeaf::SLHDSA}) {
+        const bool schnorr{kind == P2MRLeaf::SCHNORR};
+        std::array<std::vector<unsigned char>, 2> pubkeys;
+        std::array<Leaf, 2> leaves;
+        std::array<FlatSigningProvider, 2> keys; //!< The tree, and the key of one leaf.
+        for (size_t i{0}; i < 2; ++i) {
+            const std::vector<unsigned char> secret(32, static_cast<unsigned char>(i + 1));
+            CKey key;
+            key.Set(secret.begin(), secret.end(), /*fCompressedIn=*/true);
+            BOOST_REQUIRE(key.IsValid());
+            if (schnorr) {
+                pubkeys[i] = ToByteVector(XOnlyPubKey{key.GetPubKey()});
+                keys[i].keys.emplace(key.GetPubKey().GetID(), key);
+            } else {
+                const SLHDSAKey slhdsa_key{SLHDSAKey::FromBIP32Child(key)};
+                const SLHDSAPubKey slhdsa_pubkey{slhdsa_key.GetPubKey()};
+                const auto bytes{slhdsa_pubkey.Bytes()};
+                pubkeys[i].assign(bytes.begin(), bytes.end());
+                keys[i].slh_keys.emplace(slhdsa_pubkey, slhdsa_key);
+            }
+            std::vector<unsigned char> script{32};
+            script.insert(script.end(), pubkeys[i].begin(), pubkeys[i].end());
+            script.push_back(schnorr ? OP_CHECKSIG : OP_CHECKSLHDSA);
+            leaves[i] = {std::move(script), 0xc0};
+        }
+        const auto tree{*Assert(BuildP2MRTree({{1, leaves[0].first, 0xc0}, {1, leaves[1].first, 0xc0}}))};
+        BOOST_REQUIRE_EQUAL(tree.scripts.at(leaves[0]).size(), tree.scripts.at(leaves[1]).size());
+        for (auto& provider : keys) provider.mr_trees.emplace(tree.merkle_root, tree);
+        const CScript spent{GetScriptForDestination(WitnessV2P2MR{tree.merkle_root})};
+
+        const auto add_wrong_signature{[&](PSBTInput& input, size_t i) {
+            const uint256 leaf_hash{ComputeTapleafHash(leaves[i].second, leaves[i].first)};
+            if (schnorr) {
+                input.m_tap_script_sigs.emplace(std::pair{XOnlyPubKey{pubkeys[i]}, leaf_hash}, std::vector<unsigned char>(64, 0x01));
+            } else {
+                input.m_proprietary.insert(MakePQField(PSBT_IN_PQ_SLHDSA_SIG, Concat(pubkeys[i], leaf_hash), std::vector<unsigned char>(SLHDSA_SIGNATURE_SIZE, 0x01)));
+            }
+        }};
+        const auto signatures{[&](const PSBTInput& input) { return schnorr ? input.m_tap_script_sigs.size() : input.GetP2MRFields().slhdsa_sigs.size(); }};
+
+        //! The leaf script of the final witness, if there is one.
+        const auto final_leaf{[](const PSBTInput& input) {
+            const auto& stack{input.final_script_witness.stack};
+            return stack.size() == 3 ? stack[1] : std::vector<unsigned char>{};
+        }};
+
+        // The wrong signature for the one leaf and for the other, so that each of them is once
+        // the leaf that the signer looks at first.
+        for (const size_t wrong : {0U, 1U}) {
+            const size_t valid{1 - wrong};
+            const std::string name{strprintf("%s leaves, wrong signature for leaf %d", schnorr ? "Schnorr" : "SLH-DSA", wrong)};
+
+            // The valid signature is in the PSBT: a finalizer without keys completes the input.
+            auto with_both{Test::MakePSBT(spent, test.outputs[1].script)};
+            BOOST_CHECK_MESSAGE(Sign(keys[valid], with_both, Options(kind, /*finalize=*/false)).has_value(), name);
+            add_wrong_signature(with_both.inputs[0], wrong);
+            BOOST_REQUIRE_MESSAGE(signatures(with_both.inputs[0]) == 2, name);
+            for (const bool finalizer : {false, true}) {
+                auto psbt{with_both};
+                if (finalizer) {
+                    BOOST_CHECK_MESSAGE(FinalizePSBT(psbt, /*p2mr_active=*/true), name);
+                } else {
+                    BOOST_CHECK_MESSAGE(Sign(DUMMY_SIGNING_PROVIDER, psbt, Options(kind, /*finalize=*/true)).has_value(), name);
+                }
+                BOOST_CHECK_MESSAGE(IsFinalAndValid(psbt), name);
+                BOOST_CHECK_MESSAGE(final_leaf(psbt.inputs[0]) == leaves[valid].first, name);
+            }
+
+            // The valid signature is not there yet: a signer with the key of the other leaf makes
+            // it. The wrong signature stays where it is.
+            auto with_wrong{Test::MakePSBT(spent, test.outputs[1].script)};
+            BOOST_CHECK_MESSAGE(IsIncomplete(Sign(HidingSigningProvider{&keys[valid], /*hide_secret=*/true, /*hide_origin=*/false}, with_wrong, Options(kind, /*finalize=*/false))), name);
+            add_wrong_signature(with_wrong.inputs[0], wrong);
+            BOOST_REQUIRE_MESSAGE(signatures(with_wrong.inputs[0]) == 1, name);
+            BOOST_CHECK_MESSAGE(Sign(keys[valid], with_wrong, Options(kind, /*finalize=*/false)).has_value(), name);
+            BOOST_CHECK_MESSAGE(signatures(with_wrong.inputs[0]) == 2, name);
+            BOOST_CHECK_MESSAGE(FinalizePSBT(with_wrong, /*p2mr_active=*/true), name);
+            BOOST_CHECK_MESSAGE(IsFinalAndValid(with_wrong), name);
+            BOOST_CHECK_MESSAGE(final_leaf(with_wrong.inputs[0]) == leaves[valid].first, name);
+        }
+
+        // Two wrong signatures are no better than one.
+        auto with_two_wrong{Test::MakePSBT(spent, test.outputs[1].script)};
+        BOOST_CHECK(IsIncomplete(Sign(HidingSigningProvider{&keys[0], /*hide_secret=*/true, /*hide_origin=*/false}, with_two_wrong, Options(kind, /*finalize=*/false))));
+        add_wrong_signature(with_two_wrong.inputs[0], 0);
+        add_wrong_signature(with_two_wrong.inputs[0], 1);
+        BOOST_CHECK(!FinalizePSBT(with_two_wrong, /*p2mr_active=*/true));
+        BOOST_CHECK(with_two_wrong.inputs[0].final_script_witness.IsNull());
     }
 }
 
