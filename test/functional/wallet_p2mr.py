@@ -411,7 +411,10 @@ class WalletP2MRTest(BitcoinTestFramework):
         wallet.encryptwallet(PASSPHRASE)
         with WalletUnlock(wallet, PASSPHRASE):
             new_keys = P2MRKeys.of_wallet(wallet)
-        assert new_keys.fingerprint != self.keys.fingerprint
+        # Two fingerprints of four bytes can be equal by chance, two extended keys cannot.
+        assert new_keys.master.pubkey().to_string() != self.keys.master.pubkey().to_string()
+        for internal in (False, True):
+            assert new_keys.address(internal, 0) != self.keys.address(internal, 0)
         listed = {d["desc"]: d["active"] for d in mr_descriptors(wallet)}
         assert_equal(listed, {new_keys.descriptor(False): True, new_keys.descriptor(True): True, old_descriptors[0]: False, old_descriptors[1]: False})
         assert_equal(wallet.getnewaddress("", "p2mr"), new_keys.address(False, 0))
