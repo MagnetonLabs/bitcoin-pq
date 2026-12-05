@@ -516,7 +516,15 @@ bool VerifyMessage(const Message& msg, std::span<const uint8_t> sig, std::span<c
  * SHA-256 compression functions keep the message schedule of the block in their stack frame and
  * leave it there. Words of the schedule of a block whose input was SK.seed, or a value of a WOTS+
  * chain below the one a signature reveals, were found on the stack after signing in x86-64 builds.
- * The function must not be inlined: its buffer has to lie where those frames were.
+ *
+ * This is best effort. C++ does not say where a function keeps its variables, so nothing but a
+ * measurement shows that the buffer here lies where those frames were. For that the function must
+ * not be inlined. A scan of the stack after signing and after key generation found none of these
+ * values in five builds, all on one Mac: x86-64 with the portable and with the SSE4 compression
+ * function (both under Rosetta 2), arm64 with the portable and with the ARM SHA one, and arm64
+ * without optimization. No other compiler or platform was measured. With another compiler, an
+ * instrumented stack or another calling convention the frames may be somewhere else, and the
+ * values then stay.
  */
 SLHDSA_NOINLINE void CleanseStackBelowCaller()
 {
