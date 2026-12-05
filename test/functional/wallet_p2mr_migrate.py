@@ -186,6 +186,10 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         assert_equal(node.getrawmempool(), mempool)
         assert_equal(next_addresses(wallet), descriptors)
 
+        # A limit that does not fit in 32 bits: all the coins in one transaction.
+        (transaction,) = wallet.migratetop2mr({"max_inputs": 2**32})["transactions"]
+        assert_equal(transaction["inputs"], 30)
+
         # bitcoin-cli gives the same answer, with the options by name and as one object.
         cli = node.cli("-rpcwallet=old")
         assert_equal(cli.migratetop2mr(dry_run=True, max_inputs=12, fee_rate=FEE_RATE), result)

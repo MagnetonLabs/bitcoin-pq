@@ -1746,8 +1746,11 @@ RPCMethod migratetop2mr()
             // The addresses that the transactions pay to. One that no transaction was sent to
             // is given back to the wallet, the last one first.
             std::list<ReserveDestination> reserved;
-            for (size_t first{0}; first < movable.size() && error.empty(); first += max_inputs) {
-                const std::span chunk{std::span{movable}.subspan(first, std::min<size_t>(max_inputs, movable.size() - first))};
+            for (size_t first{0}; first < movable.size() && error.empty();) {
+                // max_inputs need not fit in a size_t: the smaller of the two is taken in a type
+                // that holds both.
+                const std::span chunk{std::span{movable}.subspan(first, size_t(std::min<uint64_t>(max_inputs, movable.size() - first)))};
+                first += chunk.size();
 
                 ReserveDestination& reserve{reserved.emplace_back(pwallet.get(), OutputType::P2MR)};
                 const auto dest{reserve.GetReservedDestination(/*internal=*/true)};
