@@ -188,6 +188,10 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
             tx = node.mempool->get(psbt_input.prev_txid);
         }
         if (tx) {
+            // The parser refuses a PSBT that carries this transaction for such an input.
+            if (psbt_input.prev_out >= tx->vout.size()) {
+                throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Input specifies output index that does not exist");
+            }
             psbt_input.non_witness_utxo = tx;
         } else {
             coins[psbt_input.GetOutPoint()]; // Create empty map entry keyed by prevout

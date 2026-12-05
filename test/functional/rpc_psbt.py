@@ -725,6 +725,24 @@ class PSBTTest(BitcoinTestFramework):
         # Load the default wallet back for later test cases.
         self.nodes[0].loadwallet(self.default_wallet_name)
 
+    def test_output_index_does_not_exist(self):
+        self.log.info("Test that an input is refused when its previous transaction has no output with the given index")
+        node = self.nodes[0]
+        def_wallet = node.get_wallet_rpc(self.default_wallet_name)
+        address = def_wallet.getnewaddress()
+        # The previous transaction is in the mempool, where the node finds it, and in the wallet.
+        txid = def_wallet.sendtoaddress(address, 1)
+        vout = len(node.getrawtransaction(txid, True)["vout"])
+        for version in (0, 2):
+            psbt = node.createpsbt(inputs=[{"txid": txid, "vout": vout}], outputs=[{address: 0.5}], psbt_version=version)
+            assert_raises_rpc_error(-22, "Input specifies output index that does not exist", node.utxoupdatepsbt, psbt)
+            assert_raises_rpc_error(-22, "Input specifies output index that does not exist", node.descriptorprocesspsbt, psbt, [])
+            assert_raises_rpc_error(-25, "Inputs missing or spent", def_wallet.walletprocesspsbt, psbt)
+            # An index that exists is not refused.
+            psbt = node.createpsbt(inputs=[{"txid": txid, "vout": vout - 1}], outputs=[{address: 0.5}], psbt_version=version)
+            for updated in (node.utxoupdatepsbt(psbt), node.descriptorprocesspsbt(psbt, [])["psbt"], def_wallet.walletprocesspsbt(psbt, False)["psbt"]):
+                assert "non_witness_utxo" in node.decodepsbt(updated)["inputs"][0]
+
     def test_finalizepsbt_invalid_final_fields(self):
         self.log.info("Test that an input with an invalid final scriptSig or scriptWitness is not complete")
         node = self.nodes[0]
@@ -1718,6 +1736,7 @@ class PSBTTest(BitcoinTestFramework):
         self.test_psbt_named_parameter_handling()
         self.test_psbt_roundtrip()
         self.test_psbt_version()
+        self.test_output_index_does_not_exist()
         self.test_finalizepsbt_invalid_final_fields()
         self.test_psbt_with_invalid_signature()
         self.test_musig2_untrusted_derivation()
