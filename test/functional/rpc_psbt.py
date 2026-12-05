@@ -1609,6 +1609,27 @@ class PSBTTest(BitcoinTestFramework):
         comb_psbt = self.nodes[0].combinepsbt([psbt, parsed_psbt.to_base64()])
         assert_equal(comb_psbt, psbt)
 
+        self.log.info("Test the same for a key with an odd Y coordinate, before and after the wallet is loaded again")
+        privkey, pubkey = generate_keypair(wif=True)
+        while pubkey[0] != 3:
+            privkey, pubkey = generate_keypair(wif=True)
+        desc = descsum_create("tr({},pk({}))".format(H_POINT, pubkey.hex()))
+        res = watchonly.importdescriptors([{"desc": desc, "timestamp": "now"}])
+        assert_equal(res[0]["success"], True)
+        addr = self.nodes[0].deriveaddresses(desc)[0]
+        utxo = self.create_outpoints(self.nodes[0], outputs=[{addr: 1}])[0]
+        self.sync_mempools()
+        psbt = watchonly.walletcreatefundedpsbt([utxo], [{self.nodes[0].getnewaddress(): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0]})["psbt"]
+        self.nodes[0].createwallet(wallet_name="odd_y_key", blank=True)
+        signer = self.nodes[0].get_wallet_rpc("odd_y_key")
+        res = signer.importdescriptors([{"desc": descsum_create("tr({})".format(privkey)), "timestamp": "now"}])
+        assert_equal(res[0]["success"], True)
+        assert_equal(signer.walletprocesspsbt(psbt)["complete"], True)
+        signer.unloadwallet()
+        self.nodes[0].loadwallet("odd_y_key")
+        assert_equal(signer.walletprocesspsbt(psbt)["complete"], True)
+        signer.unloadwallet()
+
         self.log.info("Test that walletprocesspsbt both updates and signs a non-updated psbt containing Taproot inputs")
         addr = self.nodes[0].getnewaddress("", "bech32m")
         utxo = self.create_outpoints(self.nodes[0], outputs=[{addr: 1}])[0]

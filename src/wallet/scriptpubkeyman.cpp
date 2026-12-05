@@ -1301,7 +1301,11 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     // Always try to get the signing provider with private keys. This function should only be called during signing anyways
     std::unique_ptr<FlatSigningProvider> out = GetSigningProvider(index, true);
     if (!out->HaveKey(pubkey.GetID())) {
-        return nullptr;
+        // An x-only key read from a descriptor is known here with an even Y coordinate,
+        // but its private key is stored under the ID of its real public key, whose Y
+        // coordinate may be odd.
+        CKey key;
+        if (!out->GetKeyByXOnly(XOnlyPubKey{pubkey}, key)) return nullptr;
     }
     return out;
 }
