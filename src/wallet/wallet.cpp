@@ -2685,9 +2685,22 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+std::optional<std::string_view> CWallet::PQSunsetAddressError(const OutputType type, const bool internal) const
+{
+    // While the next block is in Phase A or Phase B of pqsunset, P2MR is the only address type of
+    // the wallet whose outputs the rule allows.
+    if (SunsetPhase() == PQSunsetPhase::NONE) return std::nullopt;
+    if (type != OutputType::P2MR) return PQSUNSET_OUTPUT_ERROR;
+    if (!GetScriptPubKeyMan(OutputType::P2MR, internal)) return internal ? PQSUNSET_CHANGE_ERROR : PQSUNSET_ADDRESS_ERROR;
+    return std::nullopt;
+}
+
 util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, const std::string& label)
 {
     LOCK(cs_wallet);
+    if (const auto error{PQSunsetAddressError(type, /*internal=*/false)}) {
+        return util::Error{Untranslated(std::string{*error})};
+    }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2704,6 +2717,9 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
 util::Result<CTxDestination> CWallet::GetNewChangeDestination(const OutputType type)
 {
     LOCK(cs_wallet);
+    if (const auto error{PQSunsetAddressError(type, /*internal=*/true)}) {
+        return util::Error{Untranslated(std::string{*error})};
+    }
 
     ReserveDestination reservedest(this, type);
     auto op_dest = reservedest.GetReservedDestination(true);

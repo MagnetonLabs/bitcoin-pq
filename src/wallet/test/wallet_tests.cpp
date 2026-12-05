@@ -4,13 +4,17 @@
 
 #include <wallet/wallet.h>
 
+#include <array>
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <string>
+#include <variant>
 #include <vector>
 
 #include <addresstype.h>
 #include <interfaces/chain.h>
+#include <key.h>
 #include <key_io.h>
 #include <node/blockstorage.h>
 #include <node/types.h>
@@ -32,6 +36,7 @@
 #include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/test/wallet_test_fixture.h>
+#include <wallet/walletdb.h>
 
 #include <boost/test/unit_test.hpp>
 #include <univalue.h>
@@ -858,6 +863,48 @@ BOOST_FIXTURE_TEST_CASE(RemoveTxs, TestChain100Setup)
     }
 
     TestUnloadWallet(std::move(wallet));
+}
+
+//! A node whose chain is the genesis block, and whose next block is in Phase A of pqsunset.
+struct PQSunsetPhaseASetup : public TestingSetup {
+    PQSunsetPhaseASetup()
+        : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqsunset:-1:9223372036854775807", "-pqsunsetphasea=1"}}} {}
+};
+
+//! The rule of Phase A for new addresses holds in the wallet functions that every caller uses,
+//! the graphical interface included, and not only in the RPCs.
+BOOST_FIXTURE_TEST_CASE(pqsunset_new_addresses, PQSunsetPhaseASetup)
+{
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    wallet.m_keypool_size = 2;
+    LOCK(wallet.cs_wallet);
+    BOOST_REQUIRE(wallet.SunsetPhase() == PQSunsetPhase::A);
+    const auto error{[](const util::Result<CTxDestination>& result) {
+        return result ? std::string{} : util::ErrorString(result).original;
+    }};
+
+    WalletBatch batch{wallet.GetDatabase()};
+    for (const bool internal : {false, true}) {
+        wallet.SetupDescriptorScriptPubKeyMan(batch, master, OutputType::BECH32, internal);
+    }
+    BOOST_CHECK_EQUAL(error(wallet.GetNewDestination(OutputType::BECH32, "")), PQSUNSET_OUTPUT_ERROR);
+    BOOST_CHECK_EQUAL(error(wallet.GetNewChangeDestination(OutputType::BECH32)), PQSUNSET_OUTPUT_ERROR);
+    BOOST_CHECK_EQUAL(error(wallet.GetNewDestination(OutputType::P2MR, "")), PQSUNSET_ADDRESS_ERROR);
+    BOOST_CHECK_EQUAL(error(wallet.GetNewChangeDestination(OutputType::P2MR)), PQSUNSET_CHANGE_ERROR);
+
+    for (const bool internal : {false, true}) {
+        wallet.SetupDescriptorScriptPubKeyMan(batch, master, OutputType::P2MR, internal);
+    }
+    BOOST_CHECK_EQUAL(error(wallet.GetNewDestination(OutputType::BECH32, "")), PQSUNSET_OUTPUT_ERROR);
+    BOOST_CHECK_EQUAL(error(wallet.GetNewChangeDestination(OutputType::BECH32)), PQSUNSET_OUTPUT_ERROR);
+    const auto receive{wallet.GetNewDestination(OutputType::P2MR, "")};
+    const auto change{wallet.GetNewChangeDestination(OutputType::P2MR)};
+    BOOST_REQUIRE(receive && change);
+    BOOST_CHECK(std::holds_alternative<WitnessV2P2MR>(*receive));
+    BOOST_CHECK(std::holds_alternative<WitnessV2P2MR>(*change));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

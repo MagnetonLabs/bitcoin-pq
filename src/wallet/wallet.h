@@ -824,6 +824,12 @@ public:
     util::Result<CTxDestination> GetNewDestination(OutputType type, const std::string& label);
     util::Result<CTxDestination> GetNewChangeDestination(OutputType type);
 
+    /** While the next block is in Phase A or Phase B of pqsunset: the error for a new address of
+     *  this type, for receiving or (internal) for change, if the rule refuses it. Nothing if the
+     *  wallet may give one. GetNewDestination and GetNewChangeDestination refuse such an address
+     *  with this error, for every caller. */
+    std::optional<std::string_view> PQSunsetAddressError(OutputType type, bool internal) const;
+
     bool IsMine(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMine(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Returns amount of debit, i.e. the amount leaving this wallet due to this input */

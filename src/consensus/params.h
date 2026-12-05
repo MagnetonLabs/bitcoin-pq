@@ -169,11 +169,12 @@ struct Params {
 } // namespace Consensus
 
 /** Phase of the sunset rules (BIP 361) for a block. NONE unless both the pq and the pqsunset
- *  deployments are active for it. */
+ *  deployments are active for it. The values are fixed: interfaces::Chain::pqSunsetPhase() passes
+ *  them to the wallet as numbers. */
 enum class PQSunsetPhase {
-    NONE, //!< The sunset rules do not apply.
-    A,    //!< New outputs must be post-quantum.
-    B,    //!< Phase A, and ECDSA and Schnorr signatures are refused.
+    NONE = 0, //!< The sunset rules do not apply.
+    A = 1,    //!< New outputs must be post-quantum.
+    B = 2,    //!< Phase A, and ECDSA and Schnorr signatures are refused.
 };
 
 #endif // BITCOIN_CONSENSUS_PARAMS_H

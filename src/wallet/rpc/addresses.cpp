@@ -61,11 +61,9 @@ RPCMethod getnewaddress()
         }
         output_type = parsed.value();
     }
-    if (pq_sunset && output_type != OutputType::P2MR) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
-    }
-    if (pq_sunset && !pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/false)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_ADDRESS_ERROR});
+    // The wallet refuses such an address itself; asked first, the refusal gets its own error code.
+    if (const auto error{pwallet->PQSunsetAddressError(output_type, /*internal=*/false)}) {
+        throw JSONRPCError(*error == PQSUNSET_OUTPUT_ERROR ? RPC_INVALID_PARAMETER : RPC_WALLET_ERROR, std::string{*error});
     }
 
     auto op_dest = pwallet->GetNewDestination(output_type, label);
@@ -116,11 +114,9 @@ RPCMethod getrawchangeaddress()
         }
         output_type = parsed.value();
     }
-    if (pq_sunset && output_type != OutputType::P2MR) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
-    }
-    if (pq_sunset && !pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) {
-        throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_CHANGE_ERROR});
+    // The wallet refuses such an address itself; asked first, the refusal gets its own error code.
+    if (const auto error{pwallet->PQSunsetAddressError(output_type, /*internal=*/true)}) {
+        throw JSONRPCError(*error == PQSUNSET_OUTPUT_ERROR ? RPC_INVALID_PARAMETER : RPC_WALLET_ERROR, std::string{*error});
     }
 
     auto op_dest = pwallet->GetNewChangeDestination(output_type);
