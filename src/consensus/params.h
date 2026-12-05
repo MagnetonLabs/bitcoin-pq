@@ -38,6 +38,7 @@ constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_PQ, // Deployment of post-quantum rules: P2MR outputs (BIP 360) and OP_CHECKSLHDSA
+    DEPLOYMENT_PQ_SUNSET, // Deployment of the sunset rules of BIP 361; they apply only while DEPLOYMENT_PQ is active too
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     // Removing an entry may require bumping MinBIP9WarningHeight.
     MAX_VERSION_BITS_DEPLOYMENTS
@@ -141,6 +142,12 @@ struct Params {
     bool signet_blocks{false};
     std::vector<uint8_t> signet_challenge;
 
+    /** Blocks from the first block for which DEPLOYMENT_PQ_SUNSET is active to the first block of
+     *  Phase A of the sunset rules (BIP 361). */
+    int pq_sunset_phase_a_delay{160000};
+    /** Blocks from the first block of Phase A to the first block of Phase B. */
+    int pq_sunset_phase_b_delay{105120};
+
     int DeploymentHeight(BuriedDeployment dep) const
     {
         switch (dep) {
@@ -160,5 +167,13 @@ struct Params {
 };
 
 } // namespace Consensus
+
+/** Phase of the sunset rules (BIP 361) for a block. NONE unless both the pq and the pqsunset
+ *  deployments are active for it. */
+enum class PQSunsetPhase {
+    NONE, //!< The sunset rules do not apply.
+    A,    //!< New outputs must be post-quantum.
+    B,    //!< Phase A, and ECDSA and Schnorr signatures are refused.
+};
 
 #endif // BITCOIN_CONSENSUS_PARAMS_H

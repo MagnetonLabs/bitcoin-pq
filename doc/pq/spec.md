@@ -14,6 +14,7 @@ the supply schedule, is unchanged.
 | 1 | Pay-to-Merkle-Root outputs (P2MR, [BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki) v0.12.1) | Implemented |
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
+| 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only | The deployment and its phases. The rules of Phase A and Phase B are not implemented yet. |
 
 ## Deployment
 
@@ -66,8 +67,9 @@ There are seven differences from Bitcoin Core v32.1 that do not depend on the de
    options of the call are, where v32.1 answers "Method not found". It is not in the list that
    `help` prints. `help migratetop2mr` describes it, and the calls that list hidden commands
    have it: `getopenrpcinfo true` and `help dump_all_command_conversions`.
-4. The option `-p2mrspend` exists (Part 3). It is a debug option: `-help` does not list it and
-   `-help-debug` does. v32.1 refuses to start with it.
+4. The option `-p2mrspend` exists (Part 3), and so do `-pqsunsetphasea` and `-pqsunsetphaseb`
+   (Part 4). They are debug options: `-help` does not list them and `-help-debug` does. v32.1
+   refuses to start with them.
 5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
    * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
      with a sum of output amounts above that, with "Transaction output amount must be valid"
@@ -648,3 +650,53 @@ transaction, in a dry run too; lock it to leave it out.
 | The check that a P2MR address can be spent from through both leaves; no SLH-DSA private key to sign through the Schnorr leaf | `src/wallet/test/scriptpubkeyman_tests.cpp` |
 | `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before and one with a row of unused addresses, an address that cannot be spent from, a coin that cannot be signed for, coins that only count, a wallet that does not broadcast, transactions that the mempool refuses | `test/functional/wallet_p2mr_migrate.py` |
 | Fuzz targets `descriptor_parse`, `psbt` and `script_sign` cover `mr()`, the fields and the signer | `src/test/fuzz/` |
+
+## Part 4: Sunset of ECDSA and Schnorr signatures
+
+[BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki) (Draft, read
+2026-12-04) fixes two numbers: Phase A starts 160,000 blocks after activation, and Phase B two
+years after Phase A. Everything else in this part is this fork's decision. The rules exist on
+regtest only, and only when they are turned on there.
+
+### Deployment
+
+The sunset rules are a second version bits deployment named `pqsunset` (bit 4).
+
+| Network | State |
+|---|---|
+| main, testnet3, testnet4, signet | Never active |
+| regtest | Never active. Turn on with `-vbparams=pqsunset:<start>:<timeout>`; `-vbparams=pqsunset:-1:9223372036854775807` makes it active from the genesis block. Signalling uses periods of 144 blocks and a threshold of 108. |
+
+`-vbparams` cannot change the `pqsunset` deployment on any other network, and `-pqsunsetphasea`
+and `-pqsunsetphaseb` cannot be used there: the node refuses to start ("The pqsunset deployment
+can only be changed on regtest.").
+
+While the deployment is never active, which is the default everywhere, no RPC output differs.
+Where `-vbparams` has scheduled it, `getdeploymentinfo` lists it, and `getblocktemplate` lists
+`pqsunset` in `vbavailable` while it is `started` or `locked_in` and in `rules` while it is
+active, in the way of `pq`. No RPC and no RPC field reports the phase: it follows from the heights
+below.
+
+### Phases
+
+H is the height of the first block for which `pqsunset` is active. For a deployment that is
+always active H is 0.
+
+| Phase | First block | On regtest |
+|---|---|---|
+| A | H + 160,000 | `-pqsunsetphasea=<blocks>` replaces 160,000 |
+| B | H + 160,000 + 105,120 (105,120 blocks are two years of 10-minute blocks) | `-pqsunsetphaseb=<blocks>` replaces 105,120 |
+
+Each phase applies to its first block and to every block after it; Phase B includes the rules of
+Phase A. The two options take a number from 0 to 2,147,483,647. Another value stops the node at
+startup with "Invalid value (<value>) for -pqsunsetphasea=<blocks>." (or `-pqsunsetphaseb`).
+
+The sunset rules apply to a block only if the `pq` deployment is active for that block too. While
+`pq` is not active a P2MR output can be spent by anyone, so requiring new outputs to be P2MR would
+make no sense. A node with `pq` off and `pqsunset` on enforces no sunset rule.
+
+### Tests
+
+| What | Where |
+|---|---|
+| The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, and with `pq` off; the values of the two options | `src/test/pqsunset_tests.cpp` |

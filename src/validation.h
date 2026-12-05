@@ -1415,6 +1415,10 @@ bool DeploymentEnabled(const ChainstateManager& chainman, DEP dep)
     return DeploymentEnabled(chainman.GetConsensus(), dep);
 }
 
+/** The phase of the sunset rules (BIP 361) for the block after pindexPrev. NONE unless both the pq
+ *  and the pqsunset deployments are active for that block. */
+PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
+
 /** Identifies blocks that overwrote an existing coinbase output in the UTXO set (see BIP30) */
 bool IsBIP30Repeat(const CBlockIndex& block_index);
 

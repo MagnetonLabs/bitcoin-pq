@@ -18,13 +18,17 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using util::SplitString;
 
-//! @param[in] allow_pq  Whether -vbparams may change the pq deployment. Its rules change which blocks are valid,
-//!                      so it can only be changed on regtest: anywhere else the node would leave its network.
+//! @param[in] allow_pq  Whether -vbparams may change the pq and pqsunset deployments, and whether
+//!                      -pqsunsetphasea and -pqsunsetphaseb may be used. Their rules change which blocks
+//!                      are valid, so they can only be changed on regtest: anywhere else the node would
+//!                      leave its network.
 static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::DeploymentOptions& options, bool allow_pq)
 {
     for (const std::string& arg : args.GetArgs("-testactivationheight")) {
@@ -75,8 +79,8 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
         bool found = false;
         for (int j=0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
             if (vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
-                if (j == Consensus::DEPLOYMENT_PQ && !allow_pq) {
-                    throw std::runtime_error("The pq deployment can only be changed on regtest.");
+                if ((j == Consensus::DEPLOYMENT_PQ || j == Consensus::DEPLOYMENT_PQ_SUNSET) && !allow_pq) {
+                    throw std::runtime_error(strprintf("The %s deployment can only be changed on regtest.", vDeploymentParams[0]));
                 }
                 options.version_bits_parameters[Consensus::DeploymentPos(j)] = vbparams;
                 found = true;
@@ -89,6 +93,22 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
             throw std::runtime_error(strprintf("Invalid deployment (%s)", vDeploymentParams[0]));
         }
     }
+
+    if (!allow_pq && (args.IsArgSet("-pqsunsetphasea") || args.IsArgSet("-pqsunsetphaseb"))) {
+        throw std::runtime_error("The pqsunset deployment can only be changed on regtest.");
+    }
+}
+
+//! Read -pqsunsetphasea or -pqsunsetphaseb: a number of blocks from 0 to the largest int.
+static std::optional<int> ReadPQSunsetDelay(const ArgsManager& args, const std::string& option)
+{
+    const auto value{args.GetArg(option)};
+    if (!value) return std::nullopt;
+    const auto blocks{ToIntegral<int32_t>(*value)};
+    if (!blocks || *blocks < 0) {
+        throw std::runtime_error(strprintf("Invalid value (%s) for %s=<blocks>.", *value, option));
+    }
+    return *blocks;
 }
 
 void ReadMainNetArgs(const ArgsManager& args, CChainParams::MainNetOptions& options)
@@ -126,6 +146,8 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     if (HasTestOption(args, "bip94")) options.enforce_bip94 = true;
 
     HandleDeploymentArgs(args, options.dep_opts, /*allow_pq=*/true);
+    options.pq_sunset_phase_a_delay = ReadPQSunsetDelay(args, "-pqsunsetphasea");
+    options.pq_sunset_phase_b_delay = ReadPQSunsetDelay(args, "-pqsunsetphaseb");
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;

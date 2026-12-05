@@ -6210,6 +6210,11 @@ Chainstate& ChainstateManager::AddChainstate(std::unique_ptr<Chainstate> chainst
     return curr_chainstate;
 }
 
+PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    return GetPQSunsetPhase(pindexPrev, chainman.GetConsensus(), chainman.m_versionbitscache);
+}
+
 bool IsBIP30Repeat(const CBlockIndex& block_index)
 {
     return (block_index.nHeight==91842 && block_index.GetBlockHash() == uint256{"00000000000a4d0a398161ffc163c503763b1f4360639393e0e4c8e300e0caec"}) ||

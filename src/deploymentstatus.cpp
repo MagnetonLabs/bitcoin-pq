@@ -5,8 +5,10 @@
 #include <deploymentstatus.h>
 
 #include <consensus/params.h>
+#include <util/check.h>
 #include <versionbits.h>
 
+#include <cstdint>
 #include <type_traits>
 
 /* Basic sanity checking for BuriedDeployment/DeploymentPos enums and
@@ -30,3 +32,19 @@ static constexpr bool is_minimum()
 
 static_assert(is_minimum<Consensus::BuriedDeployment, Consensus::DEPLOYMENT_HEIGHTINCB>(), "heightincb is not minimum value for BuriedDeployment");
 static_assert(is_minimum<Consensus::DeploymentPos, Consensus::DEPLOYMENT_TESTDUMMY>(), "testdummy is not minimum value for DeploymentPos");
+
+PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const Consensus::Params& params, VersionBitsCache& versionbitscache)
+{
+    if (!DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache) ||
+        !DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET, versionbitscache)) {
+        return PQSunsetPhase::NONE;
+    }
+    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
+    // The first block for which pqsunset is active. Only an always active deployment is active for
+    // the genesis block, and for one of those it is block 0.
+    const int active_since{pindexPrev == nullptr ? 0 : *Assert(versionbitscache.Info(*pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET).active_since)};
+    const int64_t blocks_active{int64_t{height} - active_since};
+    if (blocks_active >= int64_t{params.pq_sunset_phase_a_delay} + params.pq_sunset_phase_b_delay) return PQSunsetPhase::B;
+    if (blocks_active >= params.pq_sunset_phase_a_delay) return PQSunsetPhase::A;
+    return PQSunsetPhase::NONE;
+}

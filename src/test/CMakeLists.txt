@@ -87,6 +87,7 @@ add_executable(test_bitcoin
   pool_tests.cpp
   pow_tests.cpp
   pqkey_tests.cpp
+  pqsunset_tests.cpp
   prevector_tests.cpp
   private_broadcast_tests.cpp
   psbt_tests.cpp

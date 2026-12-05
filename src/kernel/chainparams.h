@@ -157,6 +157,9 @@ public:
         DeploymentOptions dep_opts{};
         bool fastprune{false};
         bool enforce_bip94{false};
+        //! Replace Consensus::Params::pq_sunset_phase_a_delay and pq_sunset_phase_b_delay.
+        std::optional<int> pq_sunset_phase_a_delay{};
+        std::optional<int> pq_sunset_phase_b_delay{};
     };
 
     struct MainNetOptions {

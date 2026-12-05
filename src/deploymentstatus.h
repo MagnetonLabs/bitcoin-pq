@@ -6,6 +6,7 @@
 #define BITCOIN_DEPLOYMENTSTATUS_H
 
 #include <chain.h>
+#include <consensus/params.h>
 #include <versionbits.h>
 
 #include <limits>
@@ -48,5 +49,10 @@ inline bool DeploymentEnabled(const Consensus::Params& params, Consensus::Deploy
     assert(Consensus::ValidDeployment(dep));
     return params.vDeployments[dep].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE;
 }
+
+/** The phase of the sunset rules (BIP 361) for the block after pindexPrev. NONE unless both the pq and
+ *  the pqsunset deployments are active for that block. Phases count from the first block for which
+ *  pqsunset is active. */
+PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const Consensus::Params& params, VersionBitsCache& versionbitscache);
 
 #endif // BITCOIN_DEPLOYMENTSTATUS_H

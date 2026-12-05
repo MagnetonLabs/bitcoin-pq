@@ -96,10 +96,13 @@ void CChainParams::ApplyDeploymentOptions(const DeploymentOptions& opts)
     }
 
     for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-        // The rules of the pq deployment change which blocks are valid. No caller may turn them on,
-        // or start signalling for them, on a network other than regtest.
+        // The rules of the pq and pqsunset deployments change which blocks are valid. No caller may
+        // turn them on, or start signalling for them, on a network other than regtest.
         if (deployment_pos == Consensus::DEPLOYMENT_PQ && m_chain_type != ChainType::REGTEST) {
             throw std::runtime_error("The pq deployment can only be changed on regtest.");
+        }
+        if (deployment_pos == Consensus::DEPLOYMENT_PQ_SUNSET && m_chain_type != ChainType::REGTEST) {
+            throw std::runtime_error("The pqsunset deployment can only be changed on regtest.");
         }
         consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
         consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
@@ -147,6 +150,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].period = 2016;
+        // The sunset rules of BIP 361 are not deployed on this network.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -284,6 +294,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].period = 2016;
+        // The sunset rules of BIP 361 are not deployed on this network.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -398,6 +415,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].period = 2016;
+        // The sunset rules of BIP 361 are not deployed on this network.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -556,6 +580,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].period = 2016;
+        // The sunset rules of BIP 361 are not deployed on this network.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
 
         ApplyDeploymentOptions(options.dep_opts);
 
@@ -653,6 +684,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].threshold = 108;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].period = 144;
+        // The sunset rules of BIP 361 are never active, regtest included. Use -vbparams=pqsunset:... to change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 108;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 144;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -667,6 +705,8 @@ public:
         m_assumed_chain_state_size = 0;
 
         ApplyDeploymentOptions(opts.dep_opts);
+        if (opts.pq_sunset_phase_a_delay) consensus.pq_sunset_phase_a_delay = *opts.pq_sunset_phase_a_delay;
+        if (opts.pq_sunset_phase_b_delay) consensus.pq_sunset_phase_b_delay = *opts.pq_sunset_phase_b_delay;
 
         genesis = CreateGenesisBlock(1296688602, 2, 0x207fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
