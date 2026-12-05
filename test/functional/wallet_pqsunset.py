@@ -7,6 +7,11 @@
 Part 1, Phase A: the wallet makes no output that the rule refuses, its change and new addresses
 are P2MR whatever -changetype says, and a wallet without P2MR descriptors is told to make them.
 
+Part 2, Phase B (freeze only): node 0 restarts with Phase B from height 130 and -p2mrspend=schnorr.
+The wallet signs P2MR inputs through the SLH-DSA leaf and pays the fee for it, never selects a coin
+outside P2MR, refuses such a coin when it is named, and reports no transaction as complete that
+the mempool refuses. getbalances still counts such a coin.
+
 Node 0 has the pqsunset deployment active from the genesis block. Node 1 has the post-quantum
 deployment ("pq", always active on regtest) but not pqsunset: it follows the chain of node 0,
 and its wallet keeps the behaviour of a node without the sunset rules.
@@ -15,6 +20,7 @@ and its wallet keeps the behaviour of a node without the sunset rules.
 from decimal import Decimal
 
 from test_framework.blocktools import COINBASE_MATURITY
+from test_framework.messages import COIN
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -26,10 +32,19 @@ PQSUNSET_ON = "-vbparams=pqsunset:-1:9223372036854775807"
 PHASE_A = COINBASE_MATURITY + 10
 # Phase B is out of reach in part 1.
 PHASE_B_DELAY = 1000
+# The first block of Phase B in part 2.
+PHASE_B = 130
+# The fee rate of part 2, in sat/vB.
+FEE_RATE = 3
+# The size of an SLH-DSA signature with SIGHASH_DEFAULT, and of a Schnorr signature.
+SLHDSA_SIGNATURE_SIZE = 7856
+SCHNORR_SIGNATURE_SIZE = 64
 KEYPOOL = 10
 OUTPUT_ERROR = "This output type is not allowed after Phase A of the pqsunset deployment"
 CHANGE_ERROR = 'Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"'
 ADDRESS_ERROR = 'Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"'
+FROZEN_ERROR = "Coins outside P2MR addresses cannot move after Phase B of the pqsunset deployment"
+SUNSET_SCRIPT_ERROR = "ECDSA and Schnorr signatures are no longer accepted"
 RPC_WALLET_ERROR = -4
 RPC_WALLET_INSUFFICIENT_FUNDS = -6
 RPC_INVALID_PARAMETER = -8
@@ -44,6 +59,7 @@ class WalletPQSunsetTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
+        self.sync_fun = None
         self.extra_args = [
             [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}", f"-keypool={KEYPOOL}", "-changetype=bech32"],
             [f"-keypool={KEYPOOL}"],
@@ -62,13 +78,20 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.test_wallet_without_p2mr_descriptors()
         self.test_migratetop2mr_in_phase_a()
         self.test_node_without_pqsunset()
+        self.prepare_phase_b()
+        self.test_payment_in_phase_b()
+        self.test_frozen_coin_in_phase_b()
+        self.test_signing_in_phase_b()
+        self.test_migratetop2mr_in_phase_b()
+        self.test_sendall_in_phase_b()
 
     def outputs(self, wallet, txid):
         return [out["scriptPubKey"]["address"] for out in wallet.gettransaction(txid, verbose=True)["decoded"]["vout"]]
 
     def mine(self, blocks=1):
-        """Mine to a P2MR address, the only kind of address a coinbase may pay in Phase A."""
-        return self.generatetoaddress(self.nodes[0], blocks, self.miner_address)
+        """Mine to a P2MR address, the only kind of address a coinbase may pay in Phase A. Node 0
+        is alone in part 2."""
+        return self.generatetoaddress(self.nodes[0], blocks, self.miner_address, sync_fun=self.sync_fun)
 
     def prepare(self):
         self.log.info("Two wallets with coins at addresses of the older types; one gets P2MR descriptors")
@@ -81,10 +104,14 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.mr.createwalletdescriptor("p2mr")
         node.createwallet("nomr")
         self.nomr = node.get_wallet_rpc("nomr")
+        # The wallet of part 2. Its P2WPKH coin is the coin that Phase B freezes.
+        node.createwallet("frozen")
+        self.frozen = node.get_wallet_rpc("frozen")
         self.off = node_off.get_wallet_rpc(self.default_wallet_name)
 
         outputs = {self.mr.getnewaddress("", address_type): Decimal("5") for address_type in OLD_TYPES}
         outputs[self.nomr.getnewaddress("", "bech32")] = Decimal("5")
+        outputs[self.frozen.getnewaddress("", "bech32")] = Decimal("5")
         outputs[self.off.getnewaddress("", "bech32")] = Decimal("5")
         default.sendmany("", outputs)
         self.generate(node, 1)
@@ -209,6 +236,127 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         assert self.off.getnewaddress().startswith("bcrt1q")
         txid = self.off.sendtoaddress(self.p2wpkh, Decimal("1"))
         assert txid in node_off.getrawmempool()
+
+    def prepare_phase_b(self):
+        self.log.info("Restart node 0 with Phase B from height %d and -p2mrspend=schnorr", PHASE_B)
+        node = self.nodes[0]
+        self.restart_node(0, extra_args=[PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B - PHASE_A}",
+                                         f"-keypool={KEYPOOL}", "-changetype=bech32", "-p2mrspend=schnorr"])
+        # The restart leaves node 0 without peers: node 1 has a transaction in its mempool that
+        # node 0 refuses.
+        self.sync_fun = self.no_op
+        node.loadwallet("mr")
+        node.loadwallet("frozen")
+        self.mr = node.get_wallet_rpc("mr")
+        self.frozen = node.get_wallet_rpc("frozen")
+        assert_equal(node.getrawmempool(), [])
+
+        self.log.info("In Phase A the wallet gets P2MR descriptors and P2MR coins; its P2WPKH coin stays")
+        self.frozen.createwalletdescriptor("p2mr")
+        (self.legacy,) = self.frozen.listunspent()
+        assert self.legacy["address"].startswith("bcrt1q")
+        self.mr.sendmany("", {self.frozen.getnewaddress(): Decimal("2") for _ in range(3)})
+        self.mine(PHASE_B - 2 - node.getblockcount())
+        assert_equal(len(self.frozen.listunspent()), 4)
+
+        self.log.info("A spend of the P2WPKH coin into P2MR is in the mempool when the next block is the last of Phase A")
+        self.destination = self.mr.getnewaddress()
+        self.pending = self.frozen.send(outputs=[{self.destination: Decimal("1")}], inputs=[self.legacy], add_inputs=False)["txid"]
+        assert_equal(node.getrawmempool(), [self.pending])
+
+        self.log.info("A block without it makes the next block the first of Phase B: the mempool is emptied")
+        self.generateblock(node, self.miner_address, [], sync_fun=self.no_op)
+        assert_equal(node.getblockcount(), PHASE_B - 1)
+        assert_equal(node.getrawmempool(), [])
+
+    def test_payment_in_phase_b(self):
+        node = self.nodes[0]
+        self.log.info("sendtoaddress spends a P2MR coin through the SLH-DSA leaf whatever -p2mrspend says")
+        txid = self.frozen.sendtoaddress(address=self.destination, amount=Decimal("1"), fee_rate=FEE_RATE)
+        tx = self.frozen.gettransaction(txid=txid, verbose=True)
+        assert txid in node.getrawmempool(), node.testmempoolaccept([tx["hex"]])
+        for txin in tx["decoded"]["vin"]:
+            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
+
+        self.log.info("Its fee is at least the fee rate times its size, and it is mined in the first block of Phase B")
+        entry = node.getmempoolentry(txid)
+        assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
+        self.mine()
+        assert_equal(node.getblockcount(), PHASE_B)
+        assert_equal(self.frozen.gettransaction(txid)["confirmations"], 1)
+
+    def test_frozen_coin_in_phase_b(self):
+        node = self.nodes[0]
+        legacy_input = [{"txid": self.legacy["txid"], "vout": self.legacy["vout"]}]
+        self.log.info("bumpfee refuses the spend of the P2WPKH coin that the mempool dropped")
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.bumpfee, self.pending)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.psbtbumpfee, self.pending)
+        self.frozen.abandontransaction(self.pending)
+
+        self.log.info("listunspent shows the P2WPKH coin as not spendable, getbalances counts it")
+        coins = self.frozen.listunspent()
+        (legacy,) = [coin for coin in coins if not is_p2mr(coin["address"])]
+        assert_equal((legacy["txid"], legacy["vout"], legacy["spendable"]), (self.legacy["txid"], self.legacy["vout"], False))
+        p2mr_coins = [coin for coin in coins if is_p2mr(coin["address"])]
+        assert p2mr_coins and all(coin["spendable"] for coin in p2mr_coins)
+        p2mr_balance = sum(coin["amount"] for coin in p2mr_coins)
+        assert_equal(self.frozen.getbalances()["mine"]["trusted"], p2mr_balance + self.legacy["amount"])
+
+        self.log.info("No command selects it: a payment larger than the P2MR coins fails")
+        amount = p2mr_balance + Decimal("1")
+        assert_raises_rpc_error(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient funds", self.frozen.sendtoaddress, self.destination, amount)
+        raw = node.createrawtransaction([], [{self.destination: amount}])
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Insufficient funds", self.frozen.fundrawtransaction, raw, {"add_inputs": True})
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "Insufficient funds", self.frozen.send, [{self.destination: amount}])
+
+        self.log.info("Named as an input, it is refused")
+        raw = node.createrawtransaction(legacy_input, [{self.destination: Decimal("1")}])
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.fundrawtransaction, raw)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.send, [{self.destination: Decimal("1")}], inputs=legacy_input)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.walletcreatefundedpsbt, legacy_input, [{self.destination: Decimal("1")}])
+        assert_raises_rpc_error(RPC_INVALID_PARAMETER, FROZEN_ERROR, self.frozen.sendall, [self.destination], inputs=legacy_input)
+        assert_equal(node.getrawmempool(), [])
+
+    def test_signing_in_phase_b(self):
+        node = self.nodes[0]
+        legacy_input = [{"txid": self.legacy["txid"], "vout": self.legacy["vout"]}]
+        outputs = [{self.destination: self.legacy["amount"] - Decimal("0.001")}]
+        self.log.info("signrawtransactionwithwallet and walletprocesspsbt do not complete a spend of the P2WPKH coin")
+        signed = self.frozen.signrawtransactionwithwallet(node.createrawtransaction(legacy_input, outputs))
+        assert not signed["complete"]
+        assert_equal([error["error"] for error in signed["errors"]], [SUNSET_SCRIPT_ERROR])
+        processed = self.frozen.walletprocesspsbt(node.createpsbt(legacy_input, outputs))
+        assert not processed["complete"]
+        assert "hex" not in processed
+
+        self.log.info("They complete a spend of a P2MR coin, through the SLH-DSA leaf")
+        coin = [coin for coin in self.frozen.listunspent() if is_p2mr(coin["address"])][0]
+        p2mr_input = [{"txid": coin["txid"], "vout": coin["vout"]}]
+        outputs = [{self.destination: coin["amount"] - Decimal("0.001")}]
+        signed = self.frozen.signrawtransactionwithwallet(node.createrawtransaction(p2mr_input, outputs))
+        processed = self.frozen.walletprocesspsbt(node.createpsbt(p2mr_input, outputs))
+        for hex_tx in (signed["hex"], processed["hex"]):
+            assert_equal(len(bytes.fromhex(node.decoderawtransaction(hex_tx)["vin"][0]["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
+            assert node.testmempoolaccept([hex_tx])[0]["allowed"]
+        assert signed["complete"] and processed["complete"]
+
+    def test_migratetop2mr_in_phase_b(self):
+        self.log.info("migratetop2mr fails while a coin outside P2MR remains")
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.migratetop2mr)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, FROZEN_ERROR, self.frozen.migratetop2mr, {"dry_run": False})
+
+    def test_sendall_in_phase_b(self):
+        node = self.nodes[0]
+        self.log.info("sendall moves the P2MR coins and leaves the P2WPKH coin")
+        result = self.frozen.sendall(recipients=[self.destination], fee_rate=FEE_RATE)
+        assert result["complete"]
+        entry = node.getmempoolentry(result["txid"])
+        assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"]
+        (legacy,) = self.frozen.listunspent(minconf=0)
+        assert_equal((legacy["txid"], legacy["vout"], legacy["spendable"]), (self.legacy["txid"], self.legacy["vout"], False))
+        self.mine()
+        assert_equal(self.frozen.gettransaction(result["txid"])["confirmations"], 1)
+        assert_equal(self.frozen.getbalances()["mine"]["trusted"], self.legacy["amount"])
 
 
 if __name__ == '__main__':

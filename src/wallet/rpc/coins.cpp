@@ -599,11 +599,16 @@ RPCMethod listunspent()
         cctl.m_max_depth = nMaxDepth;
         cctl.m_include_unsafe_inputs = include_unsafe;
         filter_coins.check_version_trucness = false;
+        // Frozen coins are listed, as not spendable.
+        filter_coins.skip_pq_sunset_frozen = false;
         LOCK(pwallet->cs_wallet);
         vecOutputs = AvailableCoins(*pwallet, &cctl, /*feerate=*/std::nullopt, filter_coins).All();
     }
 
     LOCK(pwallet->cs_wallet);
+
+    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot be spent.
+    const bool pq_sunset{pwallet->SunsetPhase() == PQSunsetPhase::B};
 
     const bool avoid_reuse = pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
 
@@ -673,7 +678,7 @@ RPCMethod listunspent()
                 entry.pushKV("ancestorfees", ancestor_fees);
             }
         }
-        entry.pushKV("spendable", true); // Any coins we list are always spendable
+        entry.pushKV("spendable", !pq_sunset || scriptPubKey.IsPayToMerkleRoot()); // Any coins we list are spendable, except those that Phase B of pqsunset freezes
         entry.pushKV("solvable", out.solvable);
         if (out.solvable) {
             std::unique_ptr<SigningProvider> provider = pwallet->GetSolvingProvider(scriptPubKey);

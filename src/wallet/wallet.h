@@ -154,6 +154,9 @@ inline constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
 inline constexpr std::string_view PQSUNSET_OUTPUT_ERROR{"This output type is not allowed after Phase A of the pqsunset deployment"};
 inline constexpr std::string_view PQSUNSET_CHANGE_ERROR{"Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
 inline constexpr std::string_view PQSUNSET_ADDRESS_ERROR{"Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
+//! The error of a wallet that is asked, while the next block is in Phase B of the pqsunset
+//! deployment, to spend a coin outside P2MR, or to move such coins with migratetop2mr.
+inline constexpr std::string_view PQSUNSET_FROZEN_ERROR{"Coins outside P2MR addresses cannot move after Phase B of the pqsunset deployment"};
 
 inline constexpr uint64_t KNOWN_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE
@@ -685,9 +688,16 @@ public:
      *  other, and it sets the fee of a transaction for the witness of this one. From -p2mrspend. */
     common::P2MRLeaf m_p2mr_leaf{common::P2MRLeaf::SCHNORR};
 
-    /** That kind of leaf while the P2MR rules are active. Nothing while they are not: a P2MR
-     *  output is then one that this wallet does not spend. */
-    std::optional<common::P2MRLeaf> P2MRSpendLeaf() const { return IsP2MRActive() ? std::optional{m_p2mr_leaf} : std::nullopt; }
+    /** That kind of leaf while the P2MR rules are active, except while the next block is in
+     *  Phase B of pqsunset: then the SLH-DSA leaf, whatever -p2mrspend says, because Phase B
+     *  refuses the Schnorr leaf. Nothing while the P2MR rules are not active: a P2MR output is
+     *  then one that this wallet does not spend. */
+    std::optional<common::P2MRLeaf> P2MRSpendLeaf() const
+    {
+        // Phase B applies only while the P2MR rules apply too.
+        if (SunsetPhase() == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
+        return IsP2MRActive() ? std::optional{m_p2mr_leaf} : std::nullopt;
+    }
 
     /** Show that this wallet can spend from a P2MR address through a Schnorr leaf and through an
      *  SLH-DSA leaf: it signs a spend of an output that does not exist through each kind of

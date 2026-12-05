@@ -1680,9 +1680,11 @@ bool PSBTInputSigned(const PSBTInput& input);
 /** Checks whether a PSBTInput is already signed by doing script verification using final fields.
  *
  * p2mr_active says whether the P2MR rules apply to the next block. Without it, an input that spends
- * a P2MR output is an undefined witness program and never verifies.
+ * a P2MR output is an undefined witness program and never verifies. pq_sunset says whether the
+ * next block is in Phase B of pqsunset: with it, an input with an ECDSA or Schnorr signature never
+ * verifies.
  */
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false);
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false, bool pq_sunset = false);
 
 /** Signs a PSBTInput, verifying that all provided data matches what is being signed.
  *

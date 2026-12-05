@@ -745,7 +745,7 @@ bool PSBTInputSigned(const PSBTInput& input)
     return !input.final_script_sig.empty() || !input.final_script_witness.IsNull();
 }
 
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active)
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset)
 {
     CTxOut utxo;
     assert(input_index < psbt.inputs.size());
@@ -773,7 +773,7 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
     }
     const CMutableTransaction& tx = *unsigned_tx;
     // p2mr_active only changes the result for an input that spends a P2MR output.
-    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active)};
+    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {

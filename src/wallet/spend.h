@@ -90,6 +90,9 @@ struct CoinFilterParams {
     // When true, filter unconfirmed coins by whether their
     // version's TRUCness matches what is set by CCoinControl.
     bool check_version_trucness{true};
+    // While the next block is in Phase B of pqsunset, skip coins outside P2MR: no transaction
+    // can spend them.
+    bool skip_pq_sunset_frozen{true};
 };
 
 /**

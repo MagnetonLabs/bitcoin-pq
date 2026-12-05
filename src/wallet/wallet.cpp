@@ -40,6 +40,7 @@
 #include <script/descriptor.h>
 #include <script/interpreter.h>
 #include <script/script.h>
+#include <script/script_error.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -2197,20 +2198,56 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
     return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors);
 }
 
+/** Whether every input of a transaction passes the script checks of a mempool whose next block is
+ *  in Phase B of pqsunset. An input that fails them gets the script error, unless it has an error
+ *  already. */
+static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, std::map<int, bilingual_str>& input_errors)
+{
+    std::vector<CTxOut> spent_outputs;
+    for (const CTxIn& txin : tx.vin) {
+        const auto coin{coins.find(txin.prevout)};
+        // The signer has given such an input an error.
+        if (coin == coins.end() || coin->second.IsSpent()) return false;
+        spent_outputs.push_back(coin->second.out);
+    }
+    const CTransaction tx_const{tx};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx_const, std::move(spent_outputs), /*force=*/true);
+    bool valid{true};
+    for (unsigned int i{0}; i < tx_const.vin.size(); ++i) {
+        const CTxOut& spent{txdata.m_spent_outputs[i]};
+        ScriptError serror{SCRIPT_ERR_OK};
+        if (!VerifyScript(tx_const.vin[i].scriptSig, spent.scriptPubKey, &tx_const.vin[i].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true, /*pq_sunset=*/true),
+                          TransactionSignatureChecker(&tx_const, i, spent.nValue, txdata, MissingDataBehavior::FAIL), &serror)) {
+            valid = false;
+            input_errors.try_emplace(i, Untranslated(ScriptErrorString(serror)));
+        }
+    }
+    return valid;
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
-    const SignOptions options{.sighash_type = sighash, .p2mr_active = IsP2MRActive(), .p2mr_leaf = m_p2mr_leaf};
+    // The leaf follows the chain: in Phase B of pqsunset it is the SLH-DSA leaf.
+    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf()};
+    const SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
+    bool complete{false};
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
-        // so we can exit early and return true if that happens
+        // so we can stop early if that happens
         if (spk_man->SignTransaction(tx, coins, options, input_errors)) {
-            return true;
+            complete = true;
+            break;
         }
     }
 
-    // At this point, one input was not fully signed otherwise we would have exited already
-    return false;
+    // While the next block is in Phase B of pqsunset, an input with an ECDSA or Schnorr signature
+    // is not complete: the mempool and the next block refuse it.
+    if (SunsetPhase() == PQSunsetPhase::B) {
+        complete = VerifyPQSunsetPhaseB(tx, coins, input_errors) && complete;
+    }
+    return complete;
 }
 
 util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) const
@@ -2263,10 +2300,15 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     }
     LOCK(cs_wallet);
     // What is done with inputs that spend P2MR outputs is not for the caller to say: the chain
-    // says whether the rules are active, and the wallet which kind of leaf it spends through.
+    // says whether the rules are active, and the wallet which kind of leaf it spends through (in
+    // Phase B of pqsunset the SLH-DSA leaf).
     common::PSBTFillOptions options{caller_options};
-    options.p2mr_active = IsP2MRActive();
-    options.p2mr_leaf = m_p2mr_leaf;
+    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf()};
+    options.p2mr_active = leaf.has_value();
+    options.p2mr_leaf = leaf.value_or(m_p2mr_leaf);
+    // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
+    // complete: the mempool and the next block refuse it.
+    const bool pq_sunset{SunsetPhase() == PQSunsetPhase::B};
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {
@@ -2310,7 +2352,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset);
     }
 
     return {};

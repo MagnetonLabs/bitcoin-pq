@@ -129,7 +129,11 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     }
 
     CMutableTransaction mtx;
+    // While the next block is in Phase B of pqsunset, FillPSBT reports a transaction that the
+    // mempool refuses as incomplete, and finalizing does not make it complete.
+    const bool filled{complete};
     complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->IsP2MRActive());
+    if (pwallet->SunsetPhase() == PQSunsetPhase::B) complete = complete && filled;
 
     UniValue result(UniValue::VOBJ);
 
@@ -1500,6 +1504,11 @@ RPCMethod sendall()
                     if (!tx || input.prevout.n >= tx->GetTx()->vout.size() || !pwallet->IsMine(tx->GetTx()->vout[input.prevout.n])) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of wallet.", input.prevout.hash.ToString(), input.prevout.n));
                     }
+                    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot
+                    // be spent. Without inputs, sendall does not select such a coin (AvailableCoins).
+                    if (pwallet->SunsetPhase() == PQSunsetPhase::B && !tx->GetTx()->vout[input.prevout.n].scriptPubKey.IsPayToMerkleRoot()) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_FROZEN_ERROR});
+                    }
                     if (pwallet->GetTxDepthInMainChain(*tx) == 0) {
                         if (tx->GetTx()->version == TRUC_VERSION && coin_control.m_version != TRUC_VERSION) {
                             throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Can't spend unconfirmed version 3 pre-selected input with a version %d tx", coin_control.m_version));
@@ -1722,6 +1731,7 @@ RPCMethod migratetop2mr()
             list_params.include_immature_coinbase = true;
             list_params.min_amount = 0;
             list_params.check_version_trucness = false;
+            list_params.skip_pq_sunset_frozen = false;
             int64_t remaining{0};
             std::vector<COutput> movable;
             for (const COutput& coin : AvailableCoins(*pwallet, &list_control, fee_rate, list_params).All()) {
@@ -1746,6 +1756,11 @@ RPCMethod migratetop2mr()
                 }
             }
             remaining += spent_outside_mempool.size();
+
+            // While the next block is in Phase B of pqsunset, none of these coins can move.
+            if (remaining > 0 && pwallet->SunsetPhase() == PQSunsetPhase::B) {
+                throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_FROZEN_ERROR});
+            }
 
             // The oldest coins first, and the same order in every call.
             std::ranges::sort(movable, [](const COutput& a, const COutput& b) {

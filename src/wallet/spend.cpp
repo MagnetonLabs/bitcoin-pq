@@ -280,6 +280,8 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
 {
     CoinsResult result;
     const bool can_grind_r = wallet.CanGrindR();
+    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot be spent.
+    const bool pq_sunset{wallet.SunsetPhase() == PQSunsetPhase::B};
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
@@ -308,6 +310,10 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
             }
 
             txout = *out;
+        }
+
+        if (pq_sunset && !txout.scriptPubKey.IsPayToMerkleRoot()) {
+            return util::Error{Untranslated(std::string{PQSUNSET_FROZEN_ERROR})};
         }
 
         if (input_bytes == -1) {
@@ -344,6 +350,8 @@ CoinsResult AvailableCoins(const CWallet& wallet,
     const int max_depth = {coinControl ? coinControl->m_max_depth : DEFAULT_MAX_DEPTH};
     const bool only_safe = {coinControl ? !coinControl->m_include_unsafe_inputs : true};
     const bool can_grind_r = wallet.CanGrindR();
+    // While the next block is in Phase B of pqsunset, coins outside P2MR are frozen.
+    const bool skip_frozen{params.skip_pq_sunset_frozen && wallet.SunsetPhase() == PQSunsetPhase::B};
     std::vector<COutPoint> outpoints;
 
     std::set<Txid> trusted_parents;
@@ -451,6 +459,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             continue;
 
         if (!allow_used_addresses && wallet.IsSpentKey(output.scriptPubKey)) {
+            continue;
+        }
+
+        if (skip_frozen && !output.scriptPubKey.IsPayToMerkleRoot()) {
             continue;
         }
 
