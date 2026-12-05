@@ -69,6 +69,7 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         self.test_backup_from_before()
         self.test_stop_at_first_failure()
         self.test_small_coins()
+        self.test_default_batch_size()
         self.test_immature_coinbase()
         self.test_destination_is_checked()
         self.test_coin_that_cannot_be_signed_for()
@@ -367,17 +368,37 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         result = wallet.migratetop2mr({"dry_run": False, "fee_rate": 1})
         assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([1], 0, True))
 
+    def test_default_batch_size(self):
+        self.log.info("Without max_inputs a transaction spends at most 200 coins")
+        node = self.nodes[0]
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        node.createwallet("many")
+        wallet = node.get_wallet_rpc("many")
+        wallet.createwalletdescriptor("p2mr")
+        default.sendmany("", {wallet.getnewaddress("", "bech32"): Decimal("0.001") for _ in range(201)})
+        self.generate(node, 1)
+        result = wallet.migratetop2mr({"fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([200, 1], 0, True))
+        wallet.unloadwallet()
+
     def test_immature_coinbase(self):
         self.log.info("A block reward that cannot be spent yet stays, and is counted")
         node = self.nodes[0]
         wallet = node.get_wallet_rpc("stops")
-        self.generatetoaddress(node, 1, wallet.getnewaddress("", "bech32"))
+        (block,) = self.generatetoaddress(node, 1, wallet.getnewaddress("", "bech32"))
+        reward = node.getblock(block)["tx"][0]
         assert_greater_than(wallet.getbalances()["mine"]["immature"], 0)
         for dry_run in (True, False):
             result = wallet.migratetop2mr({"dry_run": dry_run, "fee_rate": FEE_RATE})
             assert_equal((result["transactions"], result["remaining"], result["complete"]), ([], 1, False))
         assert_equal(node.getrawmempool(), [])
-        self.generate(node, 100)
+        # At 100 confirmations the wallet does not spend it yet; at 101 it does.
+        self.generate(node, 99)
+        assert_equal(wallet.gettransaction(reward)["confirmations"], 100)
+        result = wallet.migratetop2mr({"fee_rate": FEE_RATE})
+        assert_equal((result["transactions"], result["remaining"], result["complete"]), ([], 1, False))
+        self.generate(node, 1)
+        assert_equal(wallet.gettransaction(reward)["confirmations"], 101)
         result = wallet.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})
         assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([1], 0, True))
         self.generate(node, 1)
