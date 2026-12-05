@@ -1426,8 +1426,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
 
     // Limit size
-    if ((sign && GetTransactionWeight(*tx) > MAX_STANDARD_TX_WEIGHT) ||
-        (!sign && tx_sizes.weight > MAX_STANDARD_TX_WEIGHT))
+    const int max_tx_weight{coin_selection_params.m_max_tx_weight.value_or(MAX_STANDARD_TX_WEIGHT)};
+    if ((sign && GetTransactionWeight(*tx) > max_tx_weight) ||
+        (!sign && tx_sizes.weight > max_tx_weight))
     {
         return util::Error{_("Transaction too large")};
     }

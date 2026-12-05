@@ -844,6 +844,27 @@ class PSBTTest(BitcoinTestFramework):
         # ensure the transaction's weight is below the specified max_tx_weight.
         assert_greater_than_or_equal(max_tx_weight_sufficient, weight)
 
+        self.log.info("Test that max_tx_weight is also enforced when the preset inputs cover the amount")
+        preset_inputs = [{"txid": utxo["txid"], "vout": utxo["vout"]} for utxo in self.nodes[0].listunspent()[:2]]
+        psbt = self.nodes[0].walletcreatefundedpsbt(preset_inputs, dest_arg, 0, {"add_inputs": False})["psbt"]
+        decoded_psbt = self.nodes[0].decodepsbt(psbt)
+        assert_equal(len(decoded_psbt["inputs"]), 2)
+        # One recipient and the change
+        assert_equal(len(decoded_psbt["outputs"]), 2)
+        psbt = self.nodes[0].walletprocesspsbt(psbt)["psbt"]
+        preset_tx_weight = self.nodes[0].decoderawtransaction(self.nodes[0].finalizepsbt(psbt)["hex"])["weight"]
+        # The two inputs alone are heavier than the limit allows
+        assert_raises_rpc_error(-4, "Transaction too large", self.nodes[0].walletcreatefundedpsbt, preset_inputs, dest_arg, 0, {"add_inputs": False, "max_tx_weight": min_tx_weight})
+        # One vbyte less than the signed transaction is not enough either
+        assert_raises_rpc_error(-4, "Transaction too large", self.nodes[0].walletcreatefundedpsbt, preset_inputs, dest_arg, 0, {"add_inputs": False, "max_tx_weight": preset_tx_weight - WITNESS_SCALE_FACTOR})
+        # A limit with room for the whole transaction is accepted. The wallet sizes a transaction
+        # for the longest signatures it can make, so leave a few weight units above the signed weight.
+        max_tx_weight_preset = preset_tx_weight + 2 * WITNESS_SCALE_FACTOR
+        psbt = self.nodes[0].walletcreatefundedpsbt(preset_inputs, dest_arg, 0, {"add_inputs": False, "max_tx_weight": max_tx_weight_preset})["psbt"]
+        psbt = self.nodes[0].walletprocesspsbt(psbt)["psbt"]
+        weight = self.nodes[0].decoderawtransaction(self.nodes[0].finalizepsbt(psbt)["hex"])["weight"]
+        assert_greater_than_or_equal(max_tx_weight_preset, weight)
+
         # If inputs are specified, do not automatically add more:
         utxo1 = self.nodes[0].listunspent()[0]
         assert_raises_rpc_error(-4, "The preselected coins total amount does not cover the transaction target. "
