@@ -950,6 +950,12 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
         }
     }
 
+    // Final fields that did not pass the check above are invalid when that check knew every spent
+    // output. ProduceSignature() would take them as they are and report the input as complete.
+    if (txdata && txdata->m_spent_outputs_ready && PSBTInputSigned(input)) {
+        return util::Unexpected{PSBTError::INCOMPLETE};
+    }
+
     sigdata.witness = false;
     bool sig_complete;
     if (txdata == nullptr) {

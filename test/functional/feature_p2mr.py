@@ -535,10 +535,12 @@ class P2MRTest(BitcoinTestFramework):
         assert_equal(off_node.analyzepsbt(off_psbt)["inputs"][0]["is_final"], False)
         assert_equal(off_node.descriptorprocesspsbt(off_psbt, [])["complete"], False)
         assert_equal(off_node.combinerawtransaction([off_tx.serialize().hex(), off_tx.serialize().hex()]), off_tx.serialize_without_witness().hex())
-        # With the whole previous transaction the answers are those of v32.1 too.
+        # The same with the whole previous transaction, where v32.1 takes the witness as it is.
+        assert_equal(off_node.testmempoolaccept([off_tx.serialize().hex()])[0]["reject-reason"], "bad-txns-nonstandard-inputs")
         off_whole = self.finished_psbt(off_node, off_tx, off_utxo, whole_prev_tx=True)
-        assert_equal(off_node.finalizepsbt(off_whole), {"hex": off_tx.serialize().hex(), "complete": True})
+        assert_equal(off_node.finalizepsbt(off_whole)["complete"], False)
         assert_equal(off_node.analyzepsbt(off_whole)["inputs"][0]["is_final"], False)
+        assert_equal(off_node.descriptorprocesspsbt(off_whole, [])["complete"], False)
 
         if not self.is_wallet_compiled():
             return

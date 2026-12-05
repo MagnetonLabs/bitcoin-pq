@@ -23,6 +23,8 @@ from test_framework.messages import (
     MAX_BIP125_RBF_SEQUENCE,
     WITNESS_SCALE_FACTOR,
     ser_compact_size,
+    ser_string_vector,
+    tx_from_hex,
 )
 from test_framework.psbt import (
     PSBT,
@@ -45,6 +47,7 @@ from test_framework.psbt import (
     PSBT_IN_TAP_INTERNAL_KEY,
     PSBT_IN_TAP_LEAF_SCRIPT,
     PSBT_IN_WITNESS_UTXO,
+    PSBT_IN_FINAL_SCRIPTSIG,
     PSBT_IN_FINAL_SCRIPTWITNESS,
     PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS,
     PSBT_OUT_PROPRIETARY,
@@ -721,6 +724,61 @@ class PSBTTest(BitcoinTestFramework):
 
         # Load the default wallet back for later test cases.
         self.nodes[0].loadwallet(self.default_wallet_name)
+
+    def test_finalizepsbt_invalid_final_fields(self):
+        self.log.info("Test that an input with an invalid final scriptSig or scriptWitness is not complete")
+        node = self.nodes[0]
+        def_wallet = node.get_wallet_rpc(self.default_wallet_name)
+        garbage = [b"\x30\x06\x02\x01\x01\x02\x01\x01\x01", b"\x02" + bytes(32)]
+
+        for kind, field, invalid in (
+            ("wpkh", PSBT_IN_FINAL_SCRIPTWITNESS, ser_string_vector(garbage)),
+            ("pkh", PSBT_IN_FINAL_SCRIPTSIG, bytes(CScript(garbage))),
+            ("tr", PSBT_IN_FINAL_SCRIPTWITNESS, ser_string_vector([bytes(64)])),
+        ):
+            descriptor = descsum_create(f"{kind}({get_generate_key().privkey})")
+            address = node.deriveaddresses(node.getdescriptorinfo(descriptor)["descriptor"])[0]
+            utxo = self.create_outpoints(def_wallet, outputs=[{address: 1}])[0]
+            prev_tx = tx_from_hex(node.getrawtransaction(utxo["txid"]))
+            unsigned = node.createpsbt([utxo], {address: 0.999})
+            signed = node.descriptorprocesspsbt(psbt=unsigned, descriptors=[descriptor])
+            assert_equal(signed["complete"], True)
+            valid = PSBT.from_base64(signed["psbt"]).i[0].map[field]
+
+            # The PSBT carries the spent output, or the whole transaction that created it.
+            for whole_prev_tx in (False, True):
+                if kind == "pkh" and not whole_prev_tx:
+                    continue
+                psbt = PSBT.from_base64(unsigned)
+                if whole_prev_tx:
+                    psbt.i[0].map[PSBT_IN_NON_WITNESS_UTXO] = prev_tx.serialize_without_witness()
+                else:
+                    psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = prev_tx.vout[utxo["vout"]].serialize()
+
+                psbt.i[0].map[field] = valid
+                assert_equal(node.finalizepsbt(psbt.to_base64()), {"hex": signed["hex"], "complete": True})
+                analysis = node.analyzepsbt(psbt.to_base64())
+                assert_equal((analysis["inputs"][0]["is_final"], analysis["next"]), (True, "extractor"))
+                if whole_prev_tx:
+                    assert "estimated_vsize" in analysis
+                for res in (node.descriptorprocesspsbt(psbt.to_base64(), []), def_wallet.walletprocesspsbt(psbt.to_base64())):
+                    assert_equal((res["complete"], res["hex"]), (True, signed["hex"]))
+
+                psbt.i[0].map[field] = invalid
+                res = node.finalizepsbt(psbt.to_base64())
+                assert_equal((res["complete"], "hex" in res), (False, False))
+                analysis = node.analyzepsbt(psbt.to_base64())
+                assert_equal((analysis["inputs"][0]["is_final"], analysis["next"]), (False, "updater"))
+                for res in (node.descriptorprocesspsbt(psbt.to_base64(), []), def_wallet.walletprocesspsbt(psbt.to_base64())):
+                    assert_equal((res["complete"], "hex" in res), (False, False))
+
+            if kind == "tr":
+                # Next to an input whose spent output is unknown, the signature cannot be checked.
+                psbt = PSBT.from_base64(node.createpsbt([utxo, {"txid": "11" * 32, "vout": 0}], {address: 0.999}))
+                psbt.i[0].map[PSBT_IN_NON_WITNESS_UTXO] = prev_tx.serialize_without_witness()
+                psbt.i[0].map[field] = valid
+                assert_equal([i["next"] for i in node.analyzepsbt(psbt.to_base64())["inputs"]], ["finalizer", "updater"])
+                assert_equal(node.finalizepsbt(psbt.to_base64())["complete"], False)
 
     def run_test(self):
         # Create and fund a raw tx for sending 10 BTC
@@ -1660,6 +1718,7 @@ class PSBTTest(BitcoinTestFramework):
         self.test_psbt_named_parameter_handling()
         self.test_psbt_roundtrip()
         self.test_psbt_version()
+        self.test_finalizepsbt_invalid_final_fields()
         self.test_psbt_with_invalid_signature()
         self.test_musig2_untrusted_derivation()
 
