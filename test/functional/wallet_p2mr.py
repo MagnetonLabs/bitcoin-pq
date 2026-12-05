@@ -132,6 +132,7 @@ class WalletP2MRTest(BitcoinTestFramework):
         self.test_wallet_from_node_with_deployment_off()
         self.test_spend_through_schnorr_leaf()
         self.test_spend_through_slhdsa_leaf()
+        self.test_foreign_input_and_change_type()
         self.test_spend_option()
         self.test_coins_with_deployment_off()
 
@@ -600,6 +601,38 @@ class WalletP2MRTest(BitcoinTestFramework):
         accepted = node.testmempoolaccept([result["hex"]])[0]
         assert_equal(accepted["allowed"], True)
         self.check_fee(accepted["fees"]["base"], decoded)
+
+    def test_foreign_input_and_change_type(self):
+        self.log.info("A P2MR input that is not the wallet's is funded only with its weight given")
+        node = self.nodes[0]
+        wallet = node.get_wallet_rpc("p2mr_spend")
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        foreign = P2MRKeys(ExtendedPrivateKey.from_seed(bytes(range(16)))).address(False, 0)
+        txid = default.sendtoaddress(foreign, 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        (vout,) = [out["n"] for out in default.gettransaction(txid=txid, verbose=True)["decoded"]["vout"] if out["scriptPubKey"]["address"] == foreign]
+        destination = default.getnewaddress()
+        raw = node.createrawtransaction([{"txid": txid, "vout": vout}], {destination: Decimal("0.5")})
+        # The wallet knows the size of its own P2MR inputs, not of this one.
+        options = {"fee_rate": FEE_RATE, "add_inputs": False}
+        assert_raises_rpc_error(RPC_WALLET_ERROR, f"Not solvable pre-selected input COutPoint({txid[:10]}, {vout})", wallet.fundrawtransaction, raw, options)
+        # The weights of an input spent through the Schnorr leaf and through the SLH-DSA leaf.
+        for weight in (299, 8093):
+            funded = wallet.fundrawtransaction(raw, {**options, "input_weights": [{"txid": txid, "vout": vout, "weight": weight}]})
+            decoded = node.decoderawtransaction(funded["hex"])
+            # The transaction is not signed. Signed, it has the segwit marker and flag (2 WU) and
+            # the input weighs what was given instead of its 41 bytes without witness.
+            expected_vsize = (decoded["weight"] + 2 + weight - 4 * 41 + 3) // 4
+            assert_equal(int(funded["fee"] * COIN), FEE_RATE * expected_vsize)
+
+        self.log.info("-changetype decides the change of a wallet that has P2MR descriptors")
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", "-changetype=bech32"])
+        node.loadwallet("p2mr_spend")
+        wallet = node.get_wallet_rpc("p2mr_spend")
+        funded = wallet.fundrawtransaction(node.createrawtransaction([], {destination: 1}), {"fee_rate": FEE_RATE})
+        change = node.decoderawtransaction(funded["hex"])["vout"][funded["changepos"]]["scriptPubKey"]["address"]
+        info = wallet.getaddressinfo(change)
+        assert_equal((info["ismine"], info["ischange"], info["witness_version"]), (True, True, 0))
 
     def test_spend_option(self):
         self.log.info("-p2mrspend takes the two kinds of leaf and nothing else")
