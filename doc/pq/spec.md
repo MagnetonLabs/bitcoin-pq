@@ -50,7 +50,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are six differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are seven differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -77,11 +77,53 @@ There are six differences from Bitcoin Core v32.1 that do not depend on the depl
    * `sendall` refuses a list of inputs that names one output twice, with "Invalid parameter,
      duplicated input" (bitcoin/bitcoin#36344). v32.1 answers with the txid of a transaction
      that no block can hold and counts the coin as spent until `abandontransaction`.
+   * `encryptwallet` answers "Error: Failed to encrypt the wallet." and leaves the wallet as
+     it was, on disk and in memory, when a write to the wallet file fails
+     (bitcoin/bitcoin#35752, the part about `encryptwallet`). v32.1 reports success, or stops
+     the node, and can leave an unencrypted key record in the file.
 6. A descriptor with multipath keys (`<0;1>`) is refused when any of its alternatives has a
    public key twice in one miniscript, with "... is not sane: contains duplicate public keys".
    v32.1 checks the first alternative only. It accepts the descriptor, a wallet stores each
    alternative as a descriptor of its own, and that wallet does not load again ("Unrecognized
    descriptor found"). A wallet that already holds such a descriptor still does not load.
+7. Corrections to v32.1 that no release of Bitcoin Core has:
+   * `finalizepsbt` answers `"complete": false`, without `hex`, for an input whose final
+     scriptSig or witness fails the script checks of the mempool, in a PSBT that carries the
+     whole previous transaction and in which every spent output is known; `analyzepsbt` then
+     names `updater` as the next role. v32.1 answers `"complete": true` with a transaction that
+     the mempool rejects, and `finalizer`. This includes final fields that are valid in a block
+     but not standard. With only the spent output in the PSBT both answer as v32.1 does.
+   * `utxoupdatepsbt` and `descriptorprocesspsbt` answer error -22 "Input specifies output
+     index that does not exist" for an input that names an output its previous transaction
+     (found in the transaction index or the mempool) does not have. v32.1 returns a PSBT that
+     no RPC can decode.
+   * A wallet answers "Transaction too large" when a transaction with preset inputs is heavier
+     than `max_tx_weight`. v32.1 applies that limit only to inputs it selects itself and
+     returns the heavier transaction.
+   * A wallet that was loaded again still signs, in `walletprocesspsbt`, an input of a script
+     it does not own with the key of a `tr(<WIF>)` descriptor whose public key has an odd Y
+     coordinate. v32.1 signs it only until the wallet is loaded again.
+   * A descriptor is refused when one key path has more than 255 derivation steps ("Key path
+     must have at most 255 derivation steps") or one multipath specifier has more than 255
+     items ("Multipath key path specifiers must have at most 255 items"). v32.1 has no limit,
+     and a request of 26 KiB makes it use 445 MiB.
+   * A descriptor is refused when `musig(...)` is followed by text that is not a derivation,
+     with "musig(): expected '/', got '<character>'". v32.1 drops the text, so that
+     `tr(musig(A/0,A/1)0/*)`, which lacks one `/`, is read as a descriptor of one address.
+   * `descriptorprocesspsbt` adds no MuSig2 public nonce for a `tr(musig(...))` descriptor
+     with private keys: the node has nowhere to keep the secret nonce between calls. v32.1
+     adds a public nonce whose secret nonce is lost, after which no signer can complete that
+     PSBT, and a build with debugging checks stops.
+   * `-vbparams` with a `min_activation_height` outside the range of a 32-bit signed integer
+     is refused at startup with "Invalid min_activation_height (<value>)". v32.1 uses the low
+     32 bits of the value (4294967296 becomes 0).
+
+   Four more corrections change no answer of the node: `prevector` (the container of every
+   script) takes the value before it moves its storage in `push_back`, `emplace_back` and
+   `insert`, so an element of the same container can be passed; the passphrase of
+   `createwallet` is held in locked memory also when it is short; the key pair of a MuSig2
+   partial signature is held in locked memory; and `AES256CBCEncrypt` documents that it does
+   not support an empty input.
 
 ## Part 1: P2MR
 
@@ -180,11 +222,13 @@ before running scripts are not applied: a spend with an annex, with a stack elem
 large, or of a leaf at depth zero is reported as complete although the mempool rejects it with
 `bad-witness-nonstandard`. `testmempoolaccept` gives the answer of the mempool.
 
-While the deployment is off, all of them treat the input as an undefined witness program, exactly
-as v32.1 does; `combinerawtransaction` removes its witness. `bitcoin-tx` has no access to the state of the deployment and
+While the deployment is off, all of them treat the input as an undefined witness program, as
+v32.1 does, with the one correction of difference 7: an input whose final witness the mempool
+rejects is not complete, also in a PSBT that carries the whole previous transaction.
+`combinerawtransaction` removes its witness. `bitcoin-tx` has no access to the state of the deployment and
 always behaves as v32.1 does: its `sign` command removes the witness of a P2MR input. The
-graphical interface does not pass the state of the deployment and treats these inputs as v32.1
-does.
+graphical interface does not pass the state of the deployment and treats these inputs as an
+undefined witness program in the same way.
 
 If the tip moves back over the activation height (a reorganisation of the block before the first
 block with the rules), P2MR spends that were accepted stay in the mempool. They are valid in the
