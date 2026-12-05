@@ -13,6 +13,7 @@
 #include <key_io.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
+#include <support/allocators/secure.h>
 #include <univalue.h>
 #include <util/bip32.h>
 #include <util/translation.h>
@@ -425,7 +426,7 @@ static RPCMethod createwallet()
     ReadDatabaseArgs(*context.args, options);
     options.require_create = true;
     options.create_flags = flags;
-    options.create_passphrase = passphrase;
+    SecureAssign(options.create_passphrase, passphrase);
     bilingual_str error;
     std::optional<bool> load_on_start = request.params[6].isNull() ? std::nullopt : std::optional<bool>(request.params[6].get_bool());
     const std::shared_ptr<CWallet> wallet = CreateWallet(context, request.params[0].get_str(), load_on_start, options, status, error, warnings);

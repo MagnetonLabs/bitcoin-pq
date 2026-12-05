@@ -9,8 +9,10 @@
 #include <support/lockedpool.h>
 #include <support/cleanse.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 
 //
 // Allocator that locks its contents from being paged
@@ -51,6 +53,19 @@ struct secure_allocator {
 // This is exactly like std::string, but with a custom allocator.
 // TODO: Consider finding a way to make incoming RPC request.params[i] mlock()ed as well
 typedef std::basic_string<char, std::char_traits<char>, secure_allocator<char> > SecureString;
+
+/**
+ * Copy a secret into a new SecureString so that its bytes are in locked memory whatever its length.
+ *
+ * A string that is short enough (up to 22 characters with libc++, 15 with libstdc++) is otherwise kept inside
+ * the SecureString object itself: it never reaches the allocator, so it is neither locked nor wiped.
+ * Reserving more than the object can hold first makes the string allocate, and assigning keeps the allocation.
+ */
+inline void SecureAssign(SecureString& dst, std::string_view src)
+{
+    dst.reserve(std::max(src.size(), sizeof(SecureString)));
+    dst.assign(src);
+}
 
 template<typename T>
 struct SecureUniqueDeleter {

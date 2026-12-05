@@ -3,15 +3,19 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <common/system.h>
+#include <support/allocators/secure.h>
 #include <support/lockedpool.h>
 #include <test/util/common.h>
 #include <util/byte_units.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -226,6 +230,37 @@ BOOST_AUTO_TEST_CASE(lockedpool_tests_live)
     BOOST_CHECK(pool.stats().total <= (initial.total + LockedPool::ARENA_SIZE));
     // Usage must be back to where it started
     BOOST_CHECK(pool.stats().used == initial.used);
+}
+
+BOOST_AUTO_TEST_CASE(secure_string_short_secret)
+{
+    // Whether the characters of a string are kept inside the string object itself (small-string optimisation),
+    // which is ordinary stack or heap memory, instead of in memory from secure_allocator.
+    const auto inside_object{[](const SecureString& str) {
+        const auto object{reinterpret_cast<uintptr_t>(&str)};
+        const auto data{reinterpret_cast<uintptr_t>(str.data())};
+        return data >= object && data < object + sizeof(SecureString);
+    }};
+
+    for (const std::string_view secret : {"", "hunter2", "correct horse battery", "correct horse battery staple, 40 chars.."}) {
+        // The way the wallet RPCs hold a passphrase they were given.
+        SecureString source;
+        source.reserve(100);
+        source = secret;
+        BOOST_CHECK(!inside_object(source));
+
+        // A plain copy of a short secret is not in locked memory: libc++ keeps up to 22 characters inside the
+        // object, libstdc++ and the Microsoft library up to 15.
+        SecureString plain;
+        plain = source;
+        if (secret.size() <= 15) BOOST_CHECK(inside_object(plain));
+
+        SecureString assigned;
+        SecureAssign(assigned, source);
+        BOOST_CHECK(assigned == source);
+        BOOST_CHECK(!inside_object(assigned));
+        BOOST_CHECK_GE(assigned.capacity(), secret.size());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
