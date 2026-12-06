@@ -439,6 +439,15 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, TxValidationS
     return CheckInputScripts(tx, state, view, flags, /* cacheSigStore= */ true, /* cacheFullScriptStore= */ true, txdata, validation_cache);
 }
 
+/** Whether OP_CHECKSHRINCS is defined in the block after tip: the pq and the pqshrincs deployments
+ *  are both active for it. Where pqshrincs can never be active, the answer takes one comparison. */
+static bool SHRINCSActiveAfter(const CBlockIndex* tip, const ChainstateManager& chainman)
+{
+    return DeploymentEnabled(chainman, Consensus::DEPLOYMENT_PQ_SHRINCS) &&
+           DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ) &&
+           DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ_SHRINCS);
+}
+
 /** Whether a transaction has an output that Phase A of pqsunset refuses. */
 static bool HasPQSunsetRefusedOutput(const CTransaction& tx)
 {
@@ -925,7 +934,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     // Check for non-standard witnesses.
-    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view)) {
+    if (tx.HasWitness() && m_pool.m_opts.require_standard &&
+        !IsWitnessStandard(tx, m_view, /*shrincs_active=*/SHRINCSActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman))) {
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-nonstandard");
     }
 
@@ -1162,8 +1172,12 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
 
     // The post-quantum rules, and Phase B of pqsunset, are only applied once they are active for
     // the next block.
-    const script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ),
-                                                                          /*pq_sunset=*/NextBlockPQSunsetPhase() == PQSunsetPhase::B)};
+    script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ),
+                                                                    /*pq_sunset=*/NextBlockPQSunsetPhase() == PQSunsetPhase::B)};
+    // So is OP_CHECKSHRINCS. Until then the opcode is OP_SUCCESS129, which the standard flags refuse.
+    if (SHRINCSActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_SHRINCS;
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -1208,6 +1222,10 @@ bool MemPoolAccept::ConsensusScriptChecks(Workspace& ws)
     // Later tips are in Phase B themselves, so this adds nothing there.
     if (NextBlockPQSunsetPhase() == PQSunsetPhase::B) {
         currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_PQ_SUNSET;
+    }
+    // The same for OP_CHECKSHRINCS.
+    if (SHRINCSActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)) {
+        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_SHRINCS;
     }
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip(), GetValidationCache())) {
@@ -2323,6 +2341,10 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce the post-quantum rules: P2MR (BIP 360) and OP_CHECKSLHDSA
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQ)) {
         flags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
+        // OP_CHECKSHRINCS in P2MR leaves, only while the post-quantum rules are active too
+        if (SHRINCSActiveAfter(block_index.pprev, chainman)) {
+            flags |= SCRIPT_VERIFY_SHRINCS;
+        }
     }
 
     // Phase B of the sunset rules (BIP 361, freeze only): ECDSA and Schnorr signatures fail

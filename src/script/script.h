@@ -214,6 +214,10 @@ enum opcodetype
     // Everywhere else this byte is OP_SUBSTR, or OP_SUCCESS127 in a Taproot leaf.
     OP_CHECKSLHDSA = OP_SUBSTR,
 
+    // SHRINCS signature check, defined only in P2MR leaves while SCRIPT_VERIFY_SHRINCS is set.
+    // Everywhere else this byte is OP_RIGHT, or OP_SUCCESS129 in a Taproot or P2MR leaf.
+    OP_CHECKSHRINCS = OP_RIGHT,
+
     OP_INVALIDOPCODE = 0xff,
 };
 

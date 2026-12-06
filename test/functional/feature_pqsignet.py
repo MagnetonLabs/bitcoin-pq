@@ -196,6 +196,7 @@ class PQSignetTest(BitcoinTestFramework):
             deployments = node.getdeploymentinfo(node.getblockhash(1))["deployments"]
             assert_equal(deployments["pq"]["active"], True)
             assert "pqsunset" not in deployments
+            assert "pqshrincs" not in deployments
         assert_equal(node0.getmempoolinfo()["maxmempool"], 100 * 1000 * 1000)
 
     def test_spare_key(self):

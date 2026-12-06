@@ -71,10 +71,12 @@ There are eight differences from Bitcoin Core v32.1 that do not depend on the de
    have it: `getopenrpcinfo true` and `help dump_all_command_conversions`.
 4. The option `-p2mrspend` exists (Part 3), and so do `-pqsunsetphasea` and `-pqsunsetphaseb`
    (Part 4). They are debug options: `-help` does not list them and `-help-debug` does. v32.1
-   refuses to start with them. `-vbparams` takes the deployment names `pq` and `pqsunset` on
-   regtest, where v32.1 refuses to start with "Invalid deployment (pq)" or "Invalid deployment
-   (pqsunset)". On the other networks both refuse to start; this fork says "The pq deployment can
-   only be changed on regtest." or "The pqsunset deployment can only be changed on regtest."
+   refuses to start with them. `-vbparams` takes the deployment names `pq`, `pqsunset` and
+   `pqshrincs` on regtest, where v32.1 refuses to start with "Invalid deployment (pq)", "Invalid
+   deployment (pqsunset)" or "Invalid deployment (pqshrincs)". On the other networks both refuse
+   to start; this fork says "The pq deployment can only be changed on regtest.", "The pqsunset
+   deployment can only be changed on regtest." or "The pqshrincs deployment can only be changed on
+   regtest."
 5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
    * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
      with a sum of output amounts above that, with "Transaction output amount must be valid"
@@ -1097,14 +1099,16 @@ Decisions (F1 to F9). A statement that no test shows is marked "not tested".
 | Seeds | The DNS seed `seed.pqsignet.magneton.io` (F6). No fixed seeds. |
 | `pq` deployment | Always active (F2) |
 | `pqsunset` deployment | Never active (F2a) |
+| `pqshrincs` deployment | Never active |
 | Other consensus numbers | Those of signet (F4): a target of 10 minutes per block, a new difficulty every 2016 blocks, the proof-of-work limit and the subsidy of signet, and BIP 34, BIP 65, BIP 66, CSV and segwit from block 1 |
 | Not present | Assumeutxo snapshots, an assumed-valid block, a minimum chain work and transaction statistics for the progress estimate. The node assumes 1 GB of disk space for blocks and 1 GB for the chain state. |
 
-On `pqsignet`, `-vbparams=pq:...`, `-vbparams=pqsunset:...`, `-pqsunsetphasea` and
-`-pqsunsetphaseb` make the node refuse to start, with "The pq deployment can only be changed on
-regtest." or "The pqsunset deployment can only be changed on regtest.", as on the other networks
-outside regtest. The chain parameters cannot be built with either deployment changed by any other
-caller either. For any other deployment `-vbparams` is ignored outside regtest, as in v32.1:
+On `pqsignet`, `-vbparams=pq:...`, `-vbparams=pqsunset:...`, `-vbparams=pqshrincs:...`,
+`-pqsunsetphasea` and `-pqsunsetphaseb` make the node refuse to start, with "The pq deployment can
+only be changed on regtest.", "The pqsunset deployment can only be changed on regtest." or "The
+pqshrincs deployment can only be changed on regtest.", as on the other networks outside regtest.
+The chain parameters cannot be built with any of the three deployments changed by any other caller
+either. For any other deployment `-vbparams` is ignored outside regtest, as in v32.1:
 `bitcoin-util -chain=pqsignet -vbparams=testdummy:0:1 getchainparams` succeeds and prints the same
 as without the option (not tested).
 
@@ -1118,7 +1122,7 @@ this for main only.
 `pqsignet`. `getblocktemplate`, called with the rules `signet` and `segwit`, gives
 `signet_challenge` and lists `!signet` in `rules`; as on signet, the code refuses a call without
 the `signet` rule (not tested on `pqsignet`). `getdeploymentinfo` lists `pq` as active and does not
-list `pqsunset`.
+list `pqsunset` or `pqshrincs`.
 
 ### What a node accepts and refuses
 
@@ -1321,15 +1325,15 @@ the README have not been run (see Not provided).
 |---|---|
 | The name and `-chain=pqsignet`; `-pqsignet` refused ("Invalid parameter -pqsignet"); the `[pqsignet]` section of the config file recognized and used, `[signet]` not, also for an option set only in `[signet]` (`pqsignet_name`) | `src/test/pqsignet_tests.cpp` |
 | The genesis block, its time, nonce and hash, and that it differs from signet's; the challenge, the message start and the network it maps back to; the ports and the data folder; the consensus numbers equal to signet's; the address and key prefixes and a test network; the DNS seed and no fixed seeds, snapshots, minimum chain work, assumed-valid block or transaction statistics; assumed sizes of 1 GB; the headers-sync parameters of signet (`pqsignet_default_params`) | `src/test/pqsignet_tests.cpp` |
-| `pq` active and `pqsunset` not, for block 1 and block 1,000, and no sunset phase (`pqsignet_deployments`) | `src/test/pqsignet_tests.cpp` |
+| `pq` active and `pqsunset` and `pqshrincs` not, for block 1 and block 1,000, and no sunset phase (`pqsignet_deployments`) | `src/test/pqsignet_tests.cpp` |
 | `pq` and `pqsunset` not active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit, and each message start maps back to its network (`pqsignet_other_networks_unchanged`) | `src/test/pqsignet_tests.cpp` |
-| `-vbparams=pq:0:1`, `-vbparams=pqsunset:0:1`, `-pqsunsetphasea` and `-pqsunsetphaseb` refused with the errors above, and so are the two deployments changed by a caller that builds the parameters (`pqsignet_deployments_not_changeable`) | `src/test/pqsignet_tests.cpp` |
+| `-vbparams=pq:0:1`, `-vbparams=pqsunset:0:1`, `-vbparams=pqshrincs:0:1`, `-pqsunsetphasea` and `-pqsunsetphaseb` refused with the errors above, and so are the three deployments changed by a caller that builds the parameters (`pqsignet_deployments_not_changeable`) | `src/test/pqsignet_tests.cpp` |
 | Another challenge: another message start that maps to no network, the same genesis block and P2P port, `pq` active and `pqsunset` not; `-signetseednode` replaces the seeds, and without it there are none (`pqsignet_other_challenge`) | `src/test/pqsignet_tests.cpp` |
 | `-signetchallenge` and `-signetseednode` change nothing on main (`pqsignet_options_ignored_on_main`) | `src/test/pqsignet_tests.cpp` |
 | A snapshot made for `pqsignet` read on main fails with the error that names both networks; one made for another challenge with the error for an unrecognized network (`pqsignet_snapshot_network`) | `src/test/pqsignet_tests.cpp` |
 | A block signed by either key of a 1-of-2 challenge is valid; unsigned, signed by a third key, changed after signing, or signed for the test challenge and checked against the network's challenge, it is not (`pqsignet_block_signature`) | `src/test/pqsignet_tests.cpp` |
 | No two deployments of `pqsignet` share a bit, and each can reach its final state (`versionbits_computeblockversion`); the genesis block, the target timespan and the proof-of-work limit of `pqsignet` are consistent (`ChainParams_PQSIGNET_sanity`) | `src/test/versionbits_tests.cpp`, `src/test/pow_tests.cpp` |
-| 110 blocks signed by key 1 made with `contrib/signet/miner --chain=pqsignet`, one start of the tool per block, and followed by a second node (on a host clock later than 2026-12-05 22:30 UTC, because the tool holds back a block dated more than 1 h 55 min after the host clock); `chain` and `signet_challenge` in `getblockchaininfo` and `getmininginfo`; `signet_challenge` and `!signet` in `getblocktemplate`; `pq` active and `pqsunset` not listed in `getdeploymentinfo`; the value of the `[pqsignet]` section used and that of `[signet]` not (`test_chain`) | `test/functional/feature_pqsignet.py` |
+| 110 blocks signed by key 1 made with `contrib/signet/miner --chain=pqsignet`, one start of the tool per block, and followed by a second node (on a host clock later than 2026-12-05 22:30 UTC, because the tool holds back a block dated more than 1 h 55 min after the host clock); `chain` and `signet_challenge` in `getblockchaininfo` and `getmininginfo`; `signet_challenge` and `!signet` in `getblocktemplate`; `pq` active and `pqsunset` and `pqshrincs` not listed in `getdeploymentinfo`; the value of the `[pqsignet]` section used and that of `[signet]` not (`test_chain`) | `test/functional/feature_pqsignet.py` |
 | A block made with a wallet that holds only key 2 accepted by the other node (`test_spare_key`) | `test/functional/feature_pqsignet.py` |
 | An unsigned block and the same block signed by a third key refused with `bad-signet-blksig`, the tip unchanged; signed by key 1 it is accepted (`test_bad_blocks`) | `test/functional/feature_pqsignet.py` |
 | Coins on `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses: `migratetop2mr {"dry_run": false}` refused with the error above on a node with `-fallbackfee=0`; coin type 1 in the wallet's ranged descriptors; `-vbparams=pq:0:1` refused at startup; after a restart with `-fallbackfee=0.0001` the coins moved with 4 inputs in all, mined, and held on `tb1z...` addresses, less the fees reported (`test_migration`) | `test/functional/feature_pqsignet.py` |

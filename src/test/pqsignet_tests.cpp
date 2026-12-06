@@ -252,7 +252,7 @@ BOOST_AUTO_TEST_CASE(pqsignet_default_params)
     BOOST_CHECK(!params->IsMockableChain());
 }
 
-//! (c) pq is active from block 1, pqsunset is not.
+//! (c) pq is active from block 1, pqsunset and pqshrincs are not.
 BOOST_AUTO_TEST_CASE(pqsignet_deployments)
 {
     const MockChain mock{1001};
@@ -262,10 +262,14 @@ BOOST_AUTO_TEST_CASE(pqsignet_deployments)
     BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
     BOOST_CHECK(DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ));
     BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SUNSET));
+    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit, 1);
+    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
+    BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS));
     VersionBitsCache cache;
     for (const int height : {1, 1000}) {
         BOOST_CHECK(DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ, cache));
         BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SUNSET, cache));
+        BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SHRINCS, cache));
         BOOST_CHECK(GetPQSunsetPhase(mock.Prev(height), consensus, cache) == PQSunsetPhase::NONE);
     }
 }
@@ -289,17 +293,19 @@ BOOST_AUTO_TEST_CASE(pqsignet_other_networks_unchanged)
     }
 }
 
-//! (e) The deployments pq and pqsunset cannot be changed on pqsignet.
+//! (e) The deployments pq, pqsunset and pqshrincs cannot be changed on pqsignet.
 BOOST_AUTO_TEST_CASE(pqsignet_deployments_not_changeable)
 {
     BOOST_CHECK_EXCEPTION(ParamsFor(ChainType::PQSIGNET, {"-vbparams=pq:0:1"}), std::runtime_error, HasReason{"The pq deployment can only be changed on regtest."});
     BOOST_CHECK_EXCEPTION(ParamsFor(ChainType::PQSIGNET, {"-vbparams=pqsunset:0:1"}), std::runtime_error, HasReason{"The pqsunset deployment can only be changed on regtest."});
+    BOOST_CHECK_EXCEPTION(ParamsFor(ChainType::PQSIGNET, {"-vbparams=pqshrincs:0:1"}), std::runtime_error, HasReason{"The pqshrincs deployment can only be changed on regtest."});
     BOOST_CHECK_EXCEPTION(ParamsFor(ChainType::PQSIGNET, {"-pqsunsetphasea=10"}), std::runtime_error, HasReason{"The pqsunset deployment can only be changed on regtest."});
     BOOST_CHECK_EXCEPTION(ParamsFor(ChainType::PQSIGNET, {"-pqsunsetphaseb=10"}), std::runtime_error, HasReason{"The pqsunset deployment can only be changed on regtest."});
 
     // The same holds for a caller that builds the parameters without the argument parser.
     for (const auto& [deployment, reason] : {std::pair{Consensus::DEPLOYMENT_PQ, "The pq deployment can only be changed on regtest."},
-                                             std::pair{Consensus::DEPLOYMENT_PQ_SUNSET, "The pqsunset deployment can only be changed on regtest."}}) {
+                                             std::pair{Consensus::DEPLOYMENT_PQ_SUNSET, "The pqsunset deployment can only be changed on regtest."},
+                                             std::pair{Consensus::DEPLOYMENT_PQ_SHRINCS, "The pqshrincs deployment can only be changed on regtest."}}) {
         CChainParams::SigNetOptions options;
         options.dep_opts.version_bits_parameters[deployment] = {.start_time = Consensus::BIP9Deployment::NEVER_ACTIVE, .timeout = Consensus::BIP9Deployment::NO_TIMEOUT, .min_activation_height = 0};
         BOOST_CHECK_EXCEPTION(CChainParams::PQSigNet(options), std::runtime_error, HasReason{reason});

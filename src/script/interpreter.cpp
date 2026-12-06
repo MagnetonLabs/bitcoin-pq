@@ -8,6 +8,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/shrincs.h>
 #include <crypto/slhdsa.h>
 #include <prevector.h>
 #include <pubkey.h>
@@ -406,11 +407,19 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
 static_assert(SLHDSA_PUBKEY_SIZE == slhdsa::PUBLIC_KEY_SIZE);
 static_assert(SLHDSA_SIGNATURE_SIZE == slhdsa::SIGNATURE_SIZE);
 
+static_assert(SHRINCS_PUBKEY_SIZE == shrincs::PUBLIC_KEY_SIZE);
+static_assert(shrincs::STATEFUL_SIGNATURE_SIZE_MIN > MAX_SCRIPT_ELEMENT_SIZE);
+
+bool IsSHRINCSElementSize(size_t size)
+{
+    return shrincs::IsSignatureSize(size) || (size > 0 && shrincs::IsSignatureSize(size - 1));
+}
+
 /** Whether a stack element is too large to be copied or hashed. Only a script in which OP_CHECKSLHDSA
- *  is defined can have such an element on its stack: a signature for that opcode. */
+ *  or OP_CHECKSHRINCS is defined can have such an element on its stack: a signature for that opcode. */
 static bool IsLargeElement(const valtype& elem, const ScriptExecutionData& execdata)
 {
-    return execdata.m_slhdsa_active && elem.size() > MAX_SCRIPT_ELEMENT_SIZE;
+    return (execdata.m_slhdsa_active || execdata.m_shrincs_active) && elem.size() > MAX_SCRIPT_ELEMENT_SIZE;
 }
 
 /** Helper for OP_CHECKSLHDSA. The return value and success are as for EvalChecksig. */
@@ -435,6 +444,38 @@ static bool EvalCheckSLHDSA(const valtype& sig, const valtype& pubkey, ScriptExe
         return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
     } else if (pubkey.size() == SLHDSA_PUBKEY_SIZE) {
         if (success && !checker.CheckSLHDSASignature(sig, pubkey, sigversion, execdata, serror)) {
+            return false; // serror is set
+        }
+    } else {
+        // Public keys of other sizes are reserved for future signature schemes.
+        if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+        }
+    }
+
+    return true;
+}
+
+/** Helper for OP_CHECKSHRINCS. The return value and success are as for EvalChecksig. */
+static bool EvalCheckSHRINCS(const valtype& sig, const valtype& pubkey, ScriptExecutionData& execdata, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror, bool& success)
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+
+    // The validation sequence is the one of EvalCheckSLHDSA, and as consensus critical.
+    success = !sig.empty();
+    if (success) {
+        // A check costs as much validation weight as its signature has bytes, and at least as much as
+        // a check of BIP 342. The witness that carries the signature adds its size to the budget.
+        assert(execdata.m_validation_weight_left_init);
+        execdata.m_validation_weight_left -= std::max<int64_t>(VALIDATION_WEIGHT_PER_SIGOP_PASSED, sig.size());
+        if (execdata.m_validation_weight_left < 0) {
+            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+        }
+    }
+    if (pubkey.size() == 0) {
+        return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+    } else if (pubkey.size() == SHRINCS_PUBKEY_SIZE) {
+        if (success && !checker.CheckSHRINCSSignature(sig, pubkey, sigversion, execdata, serror)) {
             return false; // serror is set
         }
     } else {
@@ -517,11 +558,12 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
             }
 
-            // OP_SUBSTR is OP_CHECKSLHDSA in a script in which that opcode is defined.
+            // OP_SUBSTR is OP_CHECKSLHDSA, and OP_RIGHT is OP_CHECKSHRINCS, in a script in which that
+            // opcode is defined.
             if (opcode == OP_CAT ||
                 (opcode == OP_SUBSTR && !(sigversion == SigVersion::TAPSCRIPT && execdata.m_slhdsa_active)) ||
                 opcode == OP_LEFT ||
-                opcode == OP_RIGHT ||
+                (opcode == OP_RIGHT && !(sigversion == SigVersion::TAPSCRIPT && execdata.m_shrincs_active)) ||
                 opcode == OP_INVERT ||
                 opcode == OP_AND ||
                 opcode == OP_OR ||
@@ -1180,6 +1222,25 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 }
                 break;
 
+                case OP_CHECKSHRINCS:
+                {
+                    // Only defined in a P2MR leaf while the SHRINCS rules are active. Elsewhere this
+                    // opcode is OP_RIGHT, which was rejected above, or OP_SUCCESS129.
+                    if (sigversion != SigVersion::TAPSCRIPT || !execdata.m_shrincs_active) return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+
+                    // (sig pubkey -- bool)
+                    if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    const valtype& sig = stacktop(-2);
+                    const valtype& pubkey = stacktop(-1);
+
+                    bool success = true;
+                    if (!EvalCheckSHRINCS(sig, pubkey, execdata, flags, checker, sigversion, serror, success)) return false;
+                    popstack(stack);
+                    popstack(stack);
+                    stack.push_back(success ? vchTrue : vchFalse);
+                }
+                break;
+
                 case OP_CHECKSIGADD:
                 {
                     // OP_CHECKSIGADD is only available in Tapscript
@@ -1603,8 +1664,8 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         ext_flag = 1;
         // key_version is 0 for the signature opcodes of BIP 342, representing the
         // current version of 32-byte public keys in those opcodes.
-        // OP_CHECKSLHDSA requests SLHDSA_KEY_VERSION, so that its signatures and
-        // theirs never sign the same message.
+        // OP_CHECKSLHDSA requests SLHDSA_KEY_VERSION and OP_CHECKSHRINCS requests
+        // SHRINCS_KEY_VERSION, so that no two kinds of signature sign the same message.
         key_version = tapscript_key_version;
         break;
     default:
@@ -1882,6 +1943,39 @@ bool GenericTransactionSignatureChecker<T>::CheckSLHDSASignature(std::span<const
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifySHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    // shrincs_verify with an empty context string.
+    return shrincs::Verify(sighash, sig, pubkey);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+    // The caller is responsible for the size of the public key, and for empty signatures.
+    assert(pubkey.size() == SHRINCS_PUBKEY_SIZE);
+    if (sig.empty()) return set_error(serror, SCRIPT_ERR_SHRINCS_SIG_SIZE);
+    // The first byte of a signature says which size it has: 255 is a stateless signature, any other
+    // value is the height of the one-time key of a stateful one. One more byte is the hash type.
+    const size_t size{shrincs::SignatureSizeFor(sig[0])};
+    if (sig.size() != size && sig.size() != size + 1) return set_error(serror, SCRIPT_ERR_SHRINCS_SIG_SIZE);
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == size + 1) {
+        hashtype = SpanPopBack(sig);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_SHRINCS_SIG_HASHTYPE);
+    }
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb, SHRINCS_KEY_VERSION)) {
+        return set_error(serror, SCRIPT_ERR_SHRINCS_SIG_HASHTYPE);
+    }
+    if (!VerifySHRINCSSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SHRINCS_SIG);
+    return true;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
     // There are two kinds of nLockTime: lock-by-blockheight
@@ -1974,6 +2068,8 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
     std::vector<valtype> stack{stack_span.begin(), stack_span.end()};
     //! Whether the script has an OP_CHECKSLHDSA opcode, executed or not.
     bool has_checkslhdsa{false};
+    //! Whether the script has an OP_CHECKSHRINCS opcode, executed or not.
+    bool has_checkshrincs{false};
 
     if (sigversion == SigVersion::TAPSCRIPT) {
         // OP_SUCCESSx processing overrides everything, including stack element size limits
@@ -1987,6 +2083,10 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
             // New opcodes will be listed here. May use a different sigversion to modify existing opcodes.
             if (execdata.m_slhdsa_active && opcode == OP_CHECKSLHDSA) {
                 has_checkslhdsa = true;
+                continue;
+            }
+            if (execdata.m_shrincs_active && opcode == OP_CHECKSHRINCS) {
+                has_checkshrincs = true;
                 continue;
             }
             if (IsOpSuccess(opcode)) {
@@ -2005,9 +2105,11 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
     // A script with OP_CHECKSLHDSA needs signatures that are larger than that: its initial stack may
     // also have elements of exactly the size of such a signature, without or with a hash type.
     // Without the SLH-DSA rules the same script is valid through OP_SUCCESSx.
+    // The same holds for a script with OP_CHECKSHRINCS and the sizes of its signatures.
     for (const valtype& elem : stack) {
         if (elem.size() <= MAX_SCRIPT_ELEMENT_SIZE) continue;
         if (has_checkslhdsa && (elem.size() == SLHDSA_SIGNATURE_SIZE || elem.size() == SLHDSA_SIGNATURE_SIZE + 1)) continue;
+        if (has_checkshrincs && IsSHRINCSElementSize(elem.size())) continue;
         return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
@@ -2193,6 +2295,8 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             execdata.m_validation_weight_left_init = true;
             // P2MR leaves are the only scripts in which OP_CHECKSLHDSA is defined.
             execdata.m_slhdsa_active = (flags & SCRIPT_VERIFY_SLHDSA) != 0;
+            // The same holds for OP_CHECKSHRINCS.
+            execdata.m_shrincs_active = (flags & SCRIPT_VERIFY_SHRINCS) != 0;
             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
         }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
@@ -2405,6 +2509,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(P2MR),
         FLAG_NAME(SLHDSA),
         FLAG_NAME(PQ_SUNSET),
+        FLAG_NAME(SHRINCS),
     };
 #undef FLAG_NAME
     return g_names_to_enum;
