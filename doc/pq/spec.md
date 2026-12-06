@@ -665,16 +665,16 @@ transaction, in a dry run too; lock it to leave it out.
 
 [BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki) (Draft, Informational,
 read 2026-12-04) sunsets ECDSA and Schnorr signatures in two phases after a post-quantum output
-type exists. Phase A "disallows sending of any funds to quantum-vulnerable addresses". Phase B
-"restricts ECDSA/Schnorr spends by encumbering them with a quantum-safe rescue protocol". The BIP
+type exists. Phase A disallows "sending of any funds to quantum-vulnerable addresses". Phase B
+restricts "ECDSA/Schnorr spends by encumbering them with a quantum-safe rescue protocol". The BIP
 fixes two numbers: Phase A starts 160,000 blocks after activation, and Phase B two years after
 Phase A. It does not specify the rescue protocol.
 
 This fork implements Phase A, and Phase B, freeze only; the rescue protocol of BIP 361 is not
 specified. Without it, Phase B is a freeze: from its first block, a coin that can only be spent
-with an ECDSA or Schnorr signature cannot move at all. That is every P2PK, P2PKH and P2WPKH coin,
-and every multisig or Taproot coin whose scripts all need such a signature. A P2MR coin moves
-through its SLH-DSA leaf.
+with an ECDSA or Schnorr signature cannot move at all. That includes every P2PK, P2PKH and P2WPKH
+coin, and every multisig or Taproot coin whose scripts all need such a signature. A P2MR coin
+moves through its SLH-DSA leaf.
 
 Everything else in this part is this fork's decision. The decisions are listed with their reasons
 under Decisions (E1 to E8; the tests cite these numbers). The rules exist on regtest only, and
@@ -700,9 +700,11 @@ it in `vbavailable` while it is `started` or `locked_in` and in `rules` while it
 `pq`, `getblocktemplate` names it `!pqsunset` (BIP 9), because Phase A restricts the coinbase,
 which the mining client builds itself: while the deployment is active, a call whose `rules` do not
 include `pqsunset` fails with "Support for 'pqsunset' rule requires explicit client support", and
-while it is `started` or `locked_in` such a call gets a `version` without bit 4. No RPC and no RPC
-field reports the phase: it follows from the heights below. Only the `script_flags` that
-`getdeploymentinfo` lists for a block of Phase B include `PQ_SUNSET` (see Phase B below).
+while it is `started` or `locked_in` such a call gets a `version` without bit 4. A block proposal
+(`"mode": "proposal"`) needs no `rules`: the block is checked against the rules of its height. No
+RPC and no RPC field reports the phase: it follows from the heights below. Only the
+`script_flags` that `getdeploymentinfo` lists for a block of Phase B include `PQ_SUNSET` (see
+Phase B below).
 
 ### Phases
 
@@ -762,7 +764,10 @@ never holds a transaction with such an output.
 
 `generatetoaddress`, `generatetodescriptor` and `generateblock` fail when they pay a script that
 the rule refuses, and `generateblock` also when one of its transactions has such an output. The
-error starts with "TestBlockValidity failed: bad-txns-pqsunset-output", and nothing is mined.
+error starts with "TestBlockValidity failed: bad-txns-pqsunset-output", and the block that fails
+is not mined. A call of `generatetoaddress` or `generatetodescriptor` for several blocks keeps the
+blocks it mined before that one: at the tip two blocks before Phase A, a call for two blocks mines
+the last block before Phase A and then fails, and its answer is the error, not that block's hash.
 
 The block template of `getblocktemplate` has a placeholder coinbase that pays `OP_RETURN` instead
 of `OP_TRUE`, because Phase A refuses an `OP_TRUE` output; the client builds its own coinbase, and
@@ -781,19 +786,30 @@ While the next block is in Phase A or Phase B, the wallet makes no output that t
   `psbtbumpfee` too: their replacement pays the outputs given with `outputs`, or else those of
   the transaction it replaces, its change address included, so without `outputs` a transaction
   made before Phase A with an output or change of a refused type cannot be bumped (see Known
-  limits). `OP_RETURN` data outputs stay allowed.
-* Change goes to a P2MR address, whatever `-changetype` or `change_type` say. A wallet without
-  P2MR descriptors has no such address: a transaction that needs change fails with "Change must
-  be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"".
+  limits). One exception: without `outputs`, of several outputs to the wallet's own change
+  addresses the replacement keeps only the last as change, and drops the others (as before
+  Phase A). If only a dropped one is of a refused type, the bump succeeds. `OP_RETURN` data
+  outputs stay allowed.
+* Change that the wallet chooses goes to a P2MR address, whatever `-changetype` or `change_type`
+  say. A wallet without P2MR descriptors has no such address: a transaction that needs change
+  fails with "Change must be P2MR after Phase A of the pqsunset deployment: run
+  createwalletdescriptor "p2mr"". A change address given with `changeAddress` or `change_address`
+  may be of any type that the rule allows, a witness program of version 3 for example, also in a
+  wallet without P2MR descriptors.
 * `getnewaddress` and `getrawchangeaddress` without a type give a P2MR address, whatever
   `-addresstype` and `-changetype` say. With another type they fail with the error for outputs
   above. In a wallet without P2MR descriptors `getnewaddress` fails with "Addresses must be P2MR
   after Phase A of the pqsunset deployment: run createwalletdescriptor "p2mr"" and
   `getrawchangeaddress` with the error for change. The wallet applies this rule wherever it makes
-  a new address, the graphical interface included (see Not provided).
+  a new address, the graphical interface included (see Not provided). A wallet with no keys at
+  all, a blank wallet, fails with "Error: This wallet has no available keys" first, as before
+  Phase A.
 * `migratetop2mr` works as before Phase A: it pays only P2MR addresses.
 
 The wallet still spends coins of every type in Phase A, as the rule allows.
+`signrawtransactionwithwallet` and `walletprocesspsbt` do not judge outputs: they sign, and report
+as complete, a transaction that pays an output the rule refuses, as they do for a dust output, and
+the mempool refuses it with `bad-txns-pqsunset-output`.
 
 ### Phase B: ECDSA and Schnorr signatures (freeze only)
 
@@ -801,8 +817,11 @@ The script rule of Phase B fails a script, with the script error "ECDSA and Schn
 no longer accepted", when:
 
 * `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, `OP_CHECKMULTISIG`, `OP_CHECKMULTISIGVERIFY` or
-  `OP_CHECKSIGADD` is executed with a signature that is not empty. This holds in every script:
-  scriptSig, scriptPubKey and P2SH redeem scripts, witness v0 scripts, tapscript and P2MR leaves.
+  `OP_CHECKSIGADD` is executed with a signature that is not empty, in a script in which the
+  opcode is defined: `OP_CHECKSIG` and `OP_CHECKSIGVERIFY` in every script (scriptSig,
+  scriptPubKey and P2SH redeem scripts, witness v0 scripts, tapscript and P2MR leaves),
+  `OP_CHECKMULTISIG(VERIFY)` outside tapscript and P2MR leaves, and `OP_CHECKSIGADD` only in
+  them. Elsewhere these opcodes fail the script with the error they have without the rule.
   For `OP_CHECKMULTISIG(VERIFY)` it holds when any of the signatures the opcode takes is not
   empty, also one that the opcode would not reach; the extra element that the opcode removes is
   not a signature. The rule comes before every check of the signature or the public key, so the
@@ -818,7 +837,8 @@ neither are scripts that are not executed: Taproot leaves of an unknown version,
 depth zero, and tapscripts with an `OP_SUCCESSx` opcode.
 
 The script verification flag `SCRIPT_VERIFY_PQ_SUNSET` (name `PQ_SUNSET`) implements this rule.
-Like every new rule it only makes spends invalid: each spend it refuses is valid without it.
+Like every new rule it only makes spends invalid: every spend that is valid with the flag is
+valid without it.
 
 ### Phase B in blocks, the mempool and mining
 
@@ -828,21 +848,24 @@ longer accepted)`. `getdeploymentinfo` lists `PQ_SUNSET` in the `script_flags` o
 and of no other. With `pq` off no block is in Phase B, so no block is checked with the flag.
 
 While the next block is in Phase B, the mempool checks every transaction with the flag, also with
-`-acceptnonstdtxn`, and refuses a spend that the rule refuses with `mempool-script-verify-flag-failed
-(ECDSA and Schnorr signatures are no longer accepted)`, as it refuses every other spend that is
-invalid for the next block. The second check of the mempool, against the rules of the tip, adds the
-flag too, so a transaction accepted when the tip is the last block before Phase B is stored in the
-script cache with the flags of the first block of Phase B. Results stored with other flags are not
+`-acceptnonstdtxn`, and refuses a spend that the rule refuses with
+`mempool-script-verify-flag-failed (ECDSA and Schnorr signatures are no longer accepted)`, as it
+refuses every other spend that is invalid for the next block. The second check of the mempool,
+against the rules of the tip, adds the flag too, so a transaction accepted when the tip is the last
+block before Phase B is stored in the script cache with the flags of the first block of Phase B,
+unless `pq` also starts at that block (see Known limits). Results stored with other flags are not
 used for a block of Phase B.
 
 When a block makes the next block the first one of Phase B, whether it is connected normally or in
 a reorg, and also when no block of Phase A came before, the mempool is emptied, valid transactions
-included, with the removal reason `reorg`. Wallets broadcast again what is still valid. This
-happens each time a block at that height is connected: a reorg that replaces it empties the
-mempool again. Transactions of disconnected blocks return to the mempool only if the next block
-allows them: a spend without an ECDSA or Schnorr signature returns, one with such a signature does
-not. After a reorg below the first block of Phase B, the transactions of the disconnected blocks
-return to the mempool as for any reorg, and spends with a signature are accepted again. A block
+included, with the removal reason `reorg`. Wallets broadcast again what is still valid on their
+usual schedule, 12 to 36 hours later, or at restart. This happens each time a block at that height
+is connected: a reorg that replaces it empties the mempool again. Transactions of disconnected
+blocks return to the mempool only if the next block allows them: a spend without an ECDSA or
+Schnorr signature returns, one with such a signature does not. After a reorg to a tip that makes
+the next block one before Phase B, the transactions of the disconnected blocks return to the
+mempool as for any reorg, and spends with a signature are accepted again. Disconnecting only the
+first block of Phase B leaves the next block in Phase B, and such spends stay refused. A block
 template for a block of Phase B therefore never holds a transaction that the rule refuses, and the
 generate RPCs do not fail because of one.
 
@@ -857,29 +880,35 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   leaf with the SLH-DSA leaf.
 * A coin outside P2MR is frozen. No command selects it (`sendtoaddress`, `sendmany`, `send`,
   `sendall`, `fundrawtransaction` and `walletcreatefundedpsbt`, also with `add_inputs`), so a
-  payment that only such coins could fund fails with "Insufficient funds". Named as an input of
-  `send`, `fundrawtransaction`, `walletcreatefundedpsbt` or `sendall`, or as an input of the
-  transaction that `bumpfee` or `psbtbumpfee` replaces, it is refused with "Coins outside P2MR
-  addresses cannot move after Phase B of the pqsunset deployment". With `send`,
-  `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` this holds for every named
-  input outside P2MR, also one that is not the wallet's and one whose script needs no signature,
-  which the script rule allows (see Known limits). `sendall` refuses an input that is not the
-  wallet's with "Input not found. UTXO (<txid>:<n>) is not part of wallet.", and `bumpfee` a
-  transaction with such an input with "Transaction contains inputs that don't belong to this
-  wallet", in every phase. `migratetop2mr` fails with the same error while
-  the wallet has such a coin, also in a dry run.
+  payment that only such coins could fund fails with "Insufficient funds"; `sendall` without
+  `inputs` fails with its own error for that case, "Total value of UTXO pool too low to pay for
+  transaction. Try using lower feerate or excluding uneconomic UTXOs with 'send_max' option.".
+  Named as an input of `send`, `fundrawtransaction`, `walletcreatefundedpsbt` or `sendall`, or as
+  an input of the transaction that `bumpfee` or `psbtbumpfee` replaces, it is refused with "Coins
+  outside P2MR addresses cannot move after Phase B of the pqsunset deployment". With `send`,
+  `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` this holds for every named input
+  outside P2MR, also one that is not the wallet's and one whose script needs no signature, which
+  the script rule allows (see Known limits). `sendall` refuses an input that is not the wallet's
+  with "Input not found. UTXO (<txid>:<n>) is not part of wallet.", and `bumpfee` a transaction
+  with such an input with "Transaction contains inputs that don't belong to this wallet", in every
+  phase. `migratetop2mr` fails with the same error while the wallet has such a coin, also in a dry
+  run; a wallet without P2MR descriptors gets the error for that first ("This wallet has no P2MR
+  addresses. Make them with createwalletdescriptor "p2mr" first.").
 * `listunspent` lists such a coin with `spendable: false`. Its help text still says that the
   field is always true, which holds whenever the next block is not in Phase B.
 * `signrawtransactionwithwallet` and `walletprocesspsbt` report a transaction as complete only if
-  the mempool would accept its scripts. `signrawtransactionwithwallet` gives an input with an
-  ECDSA or Schnorr signature, a P2MR input through its Schnorr leaf included, the error "ECDSA and
-  Schnorr signatures are no longer accepted"; `walletprocesspsbt` answers `"complete": false`
-  and returns no `hex`. An input that already holds a valid witness of the Schnorr leaf of a P2MR
-  output is not signed again: it keeps that witness and is not complete. A Schnorr signature that
-  a PSBT holds for a P2MR input, not yet made into a witness, stays in the PSBT and does not
-  complete the input: `walletprocesspsbt` signs the input through the SLH-DSA leaf, if the wallet
-  can, and makes the witness of that leaf. The commands that sign and send (`sendtoaddress`,
-  `sendmany`, `send`, `sendall`, `bumpfee`) make no such transaction.
+  the mempool would accept its scripts. `signrawtransactionwithwallet` gives an input with an ECDSA
+  or Schnorr signature, a P2MR input through its Schnorr leaf included, the error "ECDSA and
+  Schnorr signatures are no longer accepted"; `walletprocesspsbt` answers `"complete": false` and
+  returns no `hex`. When the previous output of one input is missing,
+  `signrawtransactionwithwallet` reports that ("Input not found or already spent") and not the
+  Phase B error for the other inputs; the transaction is incomplete either way. An input that
+  already holds a valid witness of the Schnorr leaf of a P2MR output is not signed again: it keeps
+  that witness and is not complete. A Schnorr signature that a PSBT holds for a P2MR input, not yet
+  made into a witness, stays in the PSBT and does not complete the input: `walletprocesspsbt` signs
+  the input through the SLH-DSA leaf, if the wallet can, and makes the witness of that leaf. The
+  commands that sign and send (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`) make no
+  such transaction.
 
 Each wallet command that makes, funds or signs a transaction (`sendtoaddress`, `sendmany`, `send`,
 `sendall`, `bumpfee`, `psbtbumpfee`, `fundrawtransaction`, `walletcreatefundedpsbt`,
@@ -942,6 +971,9 @@ refuses it (see Known limits).
   ECDSA or Schnorr as complete (for a PSBT whose inputs are all finalized, `analyzepsbt` names
   `extractor` as the next role), and the mempool refuses the transaction. `testmempoolaccept`
   gives the answer of the mempool. `bitcoin-tx` does not know the phase either.
+* The kernel library and `bitcoin-chainstate`. The public script verification flags of the
+  kernel library cannot express the rules of this fork, and `bitcoin-chainstate -regtest` cannot
+  be given a sunset schedule, so neither can check a regtest chain that one applies to.
 
 ### Known limits
 
@@ -951,15 +983,20 @@ refuses it (see Known limits).
   `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` refuse every input outside
   P2MR, also an external one whose script needs no signature, such as a hash lock or a timelock
   branch, which the script rule allows (E3).
-* A P2MR coin whose tree has no SLH-DSA leaf the wallet can sign for cannot move in Phase B. The
-  wallet treats it as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
-  `listunspent` shows it as not solvable, and a payment that takes it fails with "Missing solving
-  data for estimating transaction size".
+* A P2MR coin cannot move in Phase B unless the wallet can sign through an SLH-DSA leaf of its
+  tree. If the wallet knows no such leaf (the tree has none, or the wallet lacks its data), it
+  treats the coin as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
+  `listunspent` shows it as not solvable, a payment whose coin selection takes it fails with
+  "Missing solving data for estimating transaction size", and one that names it as an input
+  fails with "Not solvable pre-selected input" and the outpoint. If the wallet knows the leaf but
+  not its private key, as a watch-only wallet does, `listunspent` shows the coin as solvable, and
+  signing leaves the input incomplete.
 * A wallet transaction that the mempool drops at a phase boundary, or refuses because the block
   that starts a phase arrived while the command made it, stays in the wallet, and its inputs count
   as spent, until it is mined, replaced or abandoned. `abandontransaction` gives its coins back,
   and they can be sent again. `bumpfee` and `psbtbumpfee` refuse it in Phase B when it spends a
-  coin outside P2MR, and in Phase A when it has an output or change of a refused type.
+  coin outside P2MR, and in Phase A, without `outputs`, when it has an output or change of a
+  refused type.
 * A transaction that is funded on one side of the first block of Phase B and signed on the other
   pays the fee of the wrong leaf for each P2MR input (the limit of Part 3, Wallet spending).
   Funded before Phase B with `-p2mrspend=schnorr` (`fundrawtransaction`,
@@ -969,6 +1006,24 @@ refuses it (see Known limits).
   met"). Funded in Phase B and signed after a reorg below it by a wallet started with
   `-p2mrspend=schnorr`, it pays the fee of the SLH-DSA witness for a Schnorr witness, that much
   too much. Fund the transaction again on the side where it is signed.
+* `psbtbumpfee` of a transaction with an input of another party's P2MR coin that was signed
+  through the Schnorr leaf sizes that input by its old witness, so in Phase B, where the other
+  party must sign it again through the SLH-DSA leaf, the replacement can pay less than the fee
+  rate asked for.
+* The schedule (`-vbparams=pqsunset`, `-pqsunsetphasea`, `-pqsunsetphaseb`) must not change for an
+  existing data directory. The output rule of Phase A is checked when a block is first accepted,
+  as every contextual block rule of Bitcoin Core is; blocks already stored are checked against a
+  new schedule only by `-reindex`.
+* The assumeutxo snapshots of regtest are those of the unmodified history, whose coinbases pay
+  P2PK. They are not valid under a schedule whose Phase A covers their heights, and the node does
+  not refuse them for it.
+* When `pq` and Phase B start at the same block, a transaction that the mempool accepts while the
+  tip is the block before is stored in the script cache without the P2MR flags of that block, so
+  the block runs its scripts again. The result is the same; only the time is lost.
+* After a signalled activation, each lookup of the phase walks back one period at a time to the
+  height at which `pqsunset` became active, so it costs more the more periods have passed: 275
+  periods after activation, a mempool acceptance took about 25 microseconds longer. The answer is
+  not cached.
 
 ### Tests
 
