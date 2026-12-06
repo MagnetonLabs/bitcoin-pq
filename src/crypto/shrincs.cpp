@@ -26,7 +26,7 @@ using slhdsa::impl::Message;
 using slhdsa::impl::Node;
 using slhdsa::impl::TreeNode;
 
-static_assert(N == slhdsa::N);
+static_assert(N == slhdsa::impl::N);
 
 // The stateless path: SLH-DSA with h = 45, d = 5, a = 13, k = 10.
 using Stateless = slhdsa::impl::Scheme<45, 5, 13, 10>;

@@ -21,6 +21,7 @@ using impl::Overlap;
 
 // Parameters of SLH-DSA-SHA2-128s (FIPS 205, Table 2): h = 63, d = 7, a = 12, k = 14.
 using Scheme = impl::Scheme<63, 7, 12, 14>;
+static_assert(impl::N == N);
 static_assert(Scheme::HP == 9 && Scheme::M == 30);
 static_assert(Scheme::SIGNATURE_SIZE == SIGNATURE_SIZE);
 

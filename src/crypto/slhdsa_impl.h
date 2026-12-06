@@ -8,7 +8,6 @@
 #include <crypto/common.h>
 #include <crypto/hmac_sha256.h>
 #include <crypto/sha256.h>
-#include <crypto/slhdsa.h>
 #include <support/cleanse.h>
 
 #include <algorithm>
@@ -30,6 +29,7 @@
  */
 namespace slhdsa::impl {
 
+constexpr size_t N{16};                      //!< Security parameter n: the size in bytes of every hash value
 constexpr unsigned W{16};                    //!< Winternitz parameter (lg_w = 4)
 constexpr unsigned WOTS_LEN1{2 * N};         //!< Base-w digits of a message
 constexpr unsigned WOTS_LEN2{3};             //!< Base-w digits of the checksum
