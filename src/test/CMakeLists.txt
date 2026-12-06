@@ -112,6 +112,7 @@ add_executable(test_bitcoin
   serialize_tests.cpp
   settings_tests.cpp
   shrincs_tests.cpp
+  shrincskey_tests.cpp
   sighash_tests.cpp
   sigopcount_tests.cpp
   skiplist_tests.cpp
