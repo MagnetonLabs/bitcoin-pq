@@ -160,6 +160,11 @@ enum class script_verify_flag_name : uint8_t {
     //
     SCRIPT_VERIFY_PQ_SUNSET,
 
+    // OP_CHECKSHRINCS in P2MR leaves: a signature check of the hash-based scheme SHRINCS, as its
+    // draft stood on 2026-12-05 (see crypto/shrincs.h). Has no effect without SCRIPT_VERIFY_P2MR.
+    //
+    SCRIPT_VERIFY_SHRINCS,
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
@@ -244,6 +249,11 @@ struct ScriptExecutionData
     //! than MAX_SCRIPT_ELEMENT_SIZE.
     bool m_slhdsa_active = false;
 
+    //! Whether OP_CHECKSHRINCS is defined in the script being executed: it is a P2MR leaf and
+    //! SCRIPT_VERIFY_SHRINCS is set. The stack of such a script can hold signatures that are larger
+    //! than MAX_SCRIPT_ELEMENT_SIZE.
+    bool m_shrincs_active = false;
+
     //! Whether m_validation_weight_left is initialized.
     bool m_validation_weight_left_init = false;
     //! How much validation weight is left (decremented for every successful non-empty signature check).
@@ -276,6 +286,18 @@ inline constexpr size_t SLHDSA_PUBKEY_SIZE = 32;
 inline constexpr size_t SLHDSA_SIGNATURE_SIZE = 7856;
 /** Key version in the signature message of OP_CHECKSLHDSA. The signature opcodes of BIP 342 use 0. */
 inline constexpr uint8_t SLHDSA_KEY_VERSION = 2;
+
+/** Size of the public key of OP_CHECKSHRINCS: pk_seed, the root of the stateless tree and the root of the stateful tree. */
+inline constexpr size_t SHRINCS_PUBKEY_SIZE = 48;
+/** Key version in the signature message of OP_CHECKSHRINCS. */
+inline constexpr uint8_t SHRINCS_KEY_VERSION = 4;
+/**
+ * Whether a stack element has the size of an OP_CHECKSHRINCS signature, without or with a hash type
+ * byte. A stateful signature has one of 255 sizes from 548 to 4,619 bytes, by the depth of its
+ * one-time key, and a stateless one has 5,777 bytes: 512 sizes with the hash type, all above
+ * MAX_SCRIPT_ELEMENT_SIZE.
+ */
+bool IsSHRINCSElementSize(size_t size);
 
 extern const HashWriter HASHER_TAPSIGHASH; //!< Hasher with tag "TapSighash" pre-fed to it.
 extern const HashWriter HASHER_TAPLEAF;    //!< Hasher with tag "TapLeaf" pre-fed to it.
@@ -321,6 +343,11 @@ public:
         return false;
     }
 
+    virtual bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const
+    {
+        return false;
+    }
+
     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
     {
          return false;
@@ -361,6 +388,7 @@ protected:
     virtual bool VerifyECDSASignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
     virtual bool VerifySchnorrSignature(std::span<const unsigned char> sig, const XOnlyPubKey& pubkey, const uint256& sighash) const;
     virtual bool VerifySLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const;
+    virtual bool VerifySHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const;
 
 public:
     GenericTransactionSignatureChecker(const T* txToIn, unsigned int nInIn, const CAmount& amountIn, MissingDataBehavior mdb) : txTo(txToIn), m_mdb(mdb), nIn(nInIn), amount(amountIn), txdata(nullptr) {}
@@ -368,6 +396,7 @@ public:
     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
     bool CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+    bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
     bool CheckLockTime(const CScriptNum& nLockTime) const override;
     bool CheckSequence(const CScriptNum& nSequence) const override;
 };
@@ -396,6 +425,11 @@ public:
     bool CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
     {
         return m_checker.CheckSLHDSASignature(sig, pubkey, sigversion, execdata, serror);
+    }
+
+    bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        return m_checker.CheckSHRINCSSignature(sig, pubkey, sigversion, execdata, serror);
     }
 
     bool CheckLockTime(const CScriptNum& nLockTime) const override

@@ -25,7 +25,7 @@
 
 using util::SplitString;
 
-//! @param[in] allow_pq  Whether -vbparams may change the pq and pqsunset deployments, and whether
+//! @param[in] allow_pq  Whether -vbparams may change the pq, pqsunset and pqshrincs deployments, and whether
 //!                      -pqsunsetphasea and -pqsunsetphaseb may be used. Their rules change which blocks
 //!                      are valid, so they can only be changed on regtest: anywhere else the node would
 //!                      leave its network.
@@ -79,7 +79,7 @@ static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::Deployme
         bool found = false;
         for (int j=0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
             if (vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
-                if ((j == Consensus::DEPLOYMENT_PQ || j == Consensus::DEPLOYMENT_PQ_SUNSET) && !allow_pq) {
+                if ((j == Consensus::DEPLOYMENT_PQ || j == Consensus::DEPLOYMENT_PQ_SUNSET || j == Consensus::DEPLOYMENT_PQ_SHRINCS) && !allow_pq) {
                     throw std::runtime_error(strprintf("The %s deployment can only be changed on regtest.", vDeploymentParams[0]));
                 }
                 options.version_bits_parameters[Consensus::DeploymentPos(j)] = vbparams;

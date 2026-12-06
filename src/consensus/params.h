@@ -39,6 +39,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_PQ, // Deployment of post-quantum rules: P2MR outputs (BIP 360) and OP_CHECKSLHDSA
     DEPLOYMENT_PQ_SUNSET, // Deployment of the sunset rules of BIP 361; they apply only while DEPLOYMENT_PQ is active too
+    DEPLOYMENT_PQ_SHRINCS, // Deployment of OP_CHECKSHRINCS in P2MR leaves; it applies only while DEPLOYMENT_PQ is active too
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     // Removing an entry may require bumping MinBIP9WarningHeight.
     MAX_VERSION_BITS_DEPLOYMENTS

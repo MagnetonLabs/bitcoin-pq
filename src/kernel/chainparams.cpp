@@ -96,13 +96,16 @@ void CChainParams::ApplyDeploymentOptions(const DeploymentOptions& opts)
     }
 
     for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-        // The rules of the pq and pqsunset deployments change which blocks are valid. No caller may
+        // The rules of the pq, pqsunset and pqshrincs deployments change which blocks are valid. No caller may
         // turn them on, or start signalling for them, on a network other than regtest.
         if (deployment_pos == Consensus::DEPLOYMENT_PQ && m_chain_type != ChainType::REGTEST) {
             throw std::runtime_error("The pq deployment can only be changed on regtest.");
         }
         if (deployment_pos == Consensus::DEPLOYMENT_PQ_SUNSET && m_chain_type != ChainType::REGTEST) {
             throw std::runtime_error("The pqsunset deployment can only be changed on regtest.");
+        }
+        if (deployment_pos == Consensus::DEPLOYMENT_PQ_SHRINCS && m_chain_type != ChainType::REGTEST) {
+            throw std::runtime_error("The pqshrincs deployment can only be changed on regtest.");
         }
         consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
         consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
@@ -157,6 +160,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -301,6 +311,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -422,6 +439,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -587,6 +611,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].period = 2016;
 
         ApplyDeploymentOptions(options.dep_opts);
 
@@ -691,6 +722,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 108;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 144;
+        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 108;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].period = 144;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
