@@ -13,6 +13,7 @@
 #include <consensus/tx_check.h>
 #include <crypto/sha256.h>
 #include <deploymentstatus.h>
+#include <interfaces/chain.h>
 #include <kernel/chainparams.h>
 #include <key.h>
 #include <key_io.h>
@@ -38,7 +39,9 @@
 #include <boost/test/unit_test.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -463,6 +466,20 @@ BOOST_FIXTURE_TEST_CASE(pqsunset_phase_of_chainman, PQSunsetNodeSetup)
     BOOST_REQUIRE(genesis);
     BOOST_CHECK_EQUAL(GetPQSunsetPhase(nullptr, chainman), PQSunsetPhase::NONE);
     BOOST_CHECK_EQUAL(GetPQSunsetPhase(genesis, chainman), PQSunsetPhase::A);
+}
+
+//! Where pqsunset can never be active, the node gives the wallet the phase without taking cs_main:
+//! a thread that holds cs_main does not hold up the answer.
+BOOST_FIXTURE_TEST_CASE(pqsunset_phase_without_cs_main, TestingSetup)
+{
+    BOOST_REQUIRE(!DeploymentEnabled(*m_node.chainman, Consensus::DEPLOYMENT_PQ_SUNSET));
+    std::future<int> answer;
+    {
+        LOCK(cs_main);
+        answer = std::async(std::launch::async, [&] { return m_node.chain->pqSunsetPhase(); });
+        BOOST_CHECK(answer.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+    }
+    BOOST_CHECK_EQUAL(answer.get(), static_cast<int>(PQSunsetPhase::NONE));
 }
 
 BOOST_AUTO_TEST_CASE(pqsunset_flag_fails_signatures)

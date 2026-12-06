@@ -791,8 +791,20 @@ public:
     }
     int pqSunsetPhase() override
     {
+        // Where the deployment can never be active, which is the default on every network, the
+        // answer needs no lock: the chain parameters do not change after startup.
+        if (!DeploymentEnabled(chainman(), Consensus::DEPLOYMENT_PQ_SUNSET)) return static_cast<int>(PQSunsetPhase::NONE);
         LOCK(::cs_main);
         return static_cast<int>(GetPQSunsetPhase(chainman().ActiveChain().Tip(), chainman()));
+    }
+    interfaces::NextBlockPQRules nextBlockPQRules() override
+    {
+        // The sunset rules apply only while the P2MR rules do.
+        if (!DeploymentEnabled(chainman(), Consensus::DEPLOYMENT_PQ)) return {};
+        LOCK(::cs_main);
+        const CBlockIndex* tip{chainman().ActiveChain().Tip()};
+        return {.p2mr_active = DeploymentActiveAfter(tip, chainman(), Consensus::DEPLOYMENT_PQ),
+                .sunset_phase = static_cast<int>(GetPQSunsetPhase(tip, chainman()))};
     }
     bool shutdownRequested() override { return ShutdownRequested(m_node); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

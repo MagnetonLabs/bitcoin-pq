@@ -15,6 +15,7 @@
 #define BITCOIN_WALLET_TYPES_H
 
 #include <consensus/amount.h>
+#include <consensus/params.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <util/fees.h>
@@ -31,6 +32,17 @@ struct MinimumFeeRateResult {
 
     MinimumFeeRateResult(CFeeRate fee_rate, FeeReason fee_reason, std::optional<int> returned_target)
         : fee_rate{fee_rate}, fee_reason{fee_reason}, returned_target{std::move(returned_target)} {}
+};
+
+/** The rules for the next block that decide which outputs the wallet may make and how it spends
+ *  P2MR outputs. A wallet operation reads them once (CWallet::GetPQRules) and makes and signs its
+ *  transaction under them, so that a block that changes them in between cannot give it the rules
+ *  of two blocks. */
+struct PQRules {
+    //! Whether the P2MR rules (the "pq" deployment) apply.
+    bool p2mr_active{false};
+    //! The phase of the sunset rules (the "pqsunset" deployment).
+    PQSunsetPhase sunset_phase{PQSunsetPhase::NONE};
 };
 
 /**

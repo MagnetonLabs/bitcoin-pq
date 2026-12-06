@@ -8,6 +8,9 @@
 #include <consensus/consensus.h>
 #include <script/interpreter.h>
 #include <primitives/transaction.h>
+#include <wallet/types.h>
+
+#include <optional>
 
 class uint256;
 enum class FeeEstimateMode;
@@ -57,10 +60,11 @@ Result CreateRateBumpTransaction(CWallet& wallet,
     const std::vector<CTxOut>& outputs,
     std::optional<uint32_t> original_change_index = std::nullopt);
 
-//! Sign the new transaction,
+//! Sign the new transaction, under the rules for the next block that it was made under (read
+//! again if not given),
 //! @return false if the tx couldn't be found or if it was
 //! impossible to create the signature(s)
-bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx);
+bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules = std::nullopt);
 
 //! Commit the bumpfee transaction.
 //! @return success in case of CWallet::CommitTransaction was successful,

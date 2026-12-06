@@ -875,6 +875,15 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   output is not signed again: it keeps that witness and is not complete. The commands that sign
   and send (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`) make no such transaction.
 
+Each wallet command that makes, funds or signs a transaction (`sendtoaddress`, `sendmany`, `send`,
+`sendall`, `bumpfee`, `psbtbumpfee`, `fundrawtransaction`, `walletcreatefundedpsbt`,
+`walletprocesspsbt`, `signrawtransactionwithwallet`, `migratetop2mr`), and `listunspent`, reads the
+phase of the next block once, when it starts, and follows that phase to the end. A block that
+changes the phase while the command runs does not change it: the fee is set for the leaf that the
+transaction is signed through, and the change is of a type that the phase allows. Such a
+transaction is one of the phase before the block, and the mempool refuses it if the new phase
+refuses it (see Known limits).
+
 ### Decisions
 
 | # | Decision | Reason | Cost |
@@ -940,10 +949,11 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   wallet treats it as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
   `listunspent` shows it as not solvable, and a payment that takes it fails with "Missing solving
   data for estimating transaction size".
-* A wallet transaction that the mempool drops at a phase boundary stays in the wallet, and its
-  inputs count as spent, until it is mined, replaced or abandoned. `abandontransaction` gives its
-  coins back, and they can be sent again. `bumpfee` and `psbtbumpfee` refuse it in Phase B when it
-  spends a coin outside P2MR, and in Phase A when it has an output or change of a refused type.
+* A wallet transaction that the mempool drops at a phase boundary, or refuses because the block
+  that starts a phase arrived while the command made it, stays in the wallet, and its inputs count
+  as spent, until it is mined, replaced or abandoned. `abandontransaction` gives its coins back,
+  and they can be sent again. `bumpfee` and `psbtbumpfee` refuse it in Phase B when it spends a
+  coin outside P2MR, and in Phase A when it has an output or change of a refused type.
 * A transaction that is funded on one side of the first block of Phase B and signed on the other
   pays the fee of the wrong leaf for each P2MR input (the limit of Part 3, Wallet spending).
   Funded before Phase B with `-p2mrspend=schnorr` (`fundrawtransaction`,
@@ -952,15 +962,7 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   `"complete": true` with `hex`, and the mempool may refuse the transaction ("min relay fee not
   met"). Funded in Phase B and signed after a reorg below it by a wallet started with
   `-p2mrspend=schnorr`, it pays the fee of the SLH-DSA witness for a Schnorr witness, that much
-  too much. Fund the transaction again on the side where
-  it is signed.
-* The wallet reads the phase more than once while it makes one transaction. If the block that
-  changes the phase arrives in between, one transaction can follow the rules of both phases: at
-  the start of Phase A its change can be of the older type, and at the start of Phase B (or after
-  a reorg below it) its fee can be set for the other kind of leaf than its signature, with the
-  results of the limit above. The command still answers with the transaction id; the mempool
-  refuses the transaction or it pays the wrong fee, and the wallet keeps it until
-  `abandontransaction`.
+  too much. Fund the transaction again on the side where it is signed.
 
 ### Tests
 
@@ -972,6 +974,8 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
 | No script vector of v32.1 changes without the rule, and adding the rule never makes an invalid spend valid | `src/test/transaction_tests.cpp`, `src/test/script_tests.cpp`, `src/test/txvalidationcache_tests.cpp`, the `script_flags` fuzz target |
 | `getdeploymentinfo` lists `pqsunset` when it is turned on, and not otherwise; `getblocktemplate` names it `!pqsunset` while it is started, locked in and active, refuses a client that does not know it while it is active, and does not signal for such a client before; in blocks: before Phase A, a P2WPKH output of a transaction and a coinbase that pays P2WPKH; in Phase A a coinbase paying P2PKH, a P2TR output and a pay-to-anchor output make a block invalid, and the same blocks are valid for a node without `pqsunset`; P2MR, version 3 and `OP_RETURN` outputs, the witness commitment, and a spend of a P2WPKH coin created before Phase A into P2MR are valid; after a reorg below Phase A, each block is judged by the rules of its own height; in the mempool: a transaction with a P2WPKH output and its child are removed when the tip makes the next block Phase A, a transaction that pays P2MR stays, and the template does not list them; in Phase A the mempool refuses a P2WPKH output and a P2TR output, and a node without `pqsunset` accepts the second; it accepts P2MR and `OP_RETURN`; `generatetoaddress`, `generatetodescriptor` and `generateblock` paying P2WPKH fail, and `generatetoaddress` to a P2MR address mines; after a reorg to a chain whose tip is the first block of Phase A, a transaction with a P2WPKH output from a disconnected block does not return to the mempool, and does on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |
 | Phase B, on a chain of its own: when the tip makes the next block the first one of Phase B, the mempool, holding a P2WPKH spend and a P2MR SLH-DSA spend, is emptied and the template is empty; then spends of P2PK, P2PKH, P2SH 2-of-3 multisig, P2WPKH (one that the mempool had accepted before), P2WSH 1-of-2 multisig with one signature, the P2TR key path, a P2TR `OP_CHECKSIG` script path, a P2TR 1-of-2 `OP_CHECKSIGADD` with one signature and a P2MR Schnorr leaf are refused by the mempool and in a block, accepted by the mempool and in a block by a node without `pqsunset`, and accepted in a block by a node with `pqsunset` but not `pq`; a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT`, 0-of-1 `OP_CHECKMULTISIG`, a timelock branch beside an untaken `OP_CHECKSIG` branch, a tapscript `OP_CHECKSIGADD` with an empty signature and a P2MR SLH-DSA leaf are mined in the first block of Phase B; the `script_flags` of `getdeploymentinfo`; a reorg below Phase B returns the spends of the disconnected blocks to the mempool, a P2WPKH spend is mined two blocks before Phase B, and the mempool accepts a P2PKH spend for the block before Phase B; a reorg into Phase B empties the mempool, a spend without a signature from a disconnected block returns and the P2WPKH spend does not, except on a node without `pqsunset` | `test/functional/feature_pqsunset.py` |
+| The wallet reads the phase once for a transaction: with a chain whose answer changes after any number of questions, a payment from a P2MR coin pays the fee of the leaf that it is signed through and has only change that its phase allows; with rules handed to it in the coin control it asks the chain nothing and follows them; a signed P2MR input larger than the size its fee was set for is an error | `src/wallet/test/spend_tests.cpp` |
+| Where `pqsunset` can never be active, the node gives the wallet the phase while another thread holds `cs_main` | `src/test/pqsunset_tests.cpp` |
 | The wallet in Phase A, below the RPCs: the functions that make new addresses for every caller, the graphical interface included, refuse a P2WPKH address for receiving and for change, and a P2MR address in a wallet without P2MR descriptors, with the errors of the RPCs; with P2MR descriptors they give P2MR addresses | `src/wallet/test/wallet_tests.cpp` |
 | The wallet in Phase A: before it, a payment to P2WPKH and change of the type of `-changetype`; in it, payments to P2WPKH and P2TR refused by `sendtoaddress`, `sendmany`, `sendall`, `send`, `walletcreatefundedpsbt`, `fundrawtransaction` and `psbtbumpfee`, and a P2WPKH change address; P2MR change with `-changetype=bech32` and `change_type` `bech32`, after `bumpfee` too; an `OP_RETURN` output; addresses of each type; a wallet without P2MR descriptors before and after `createwalletdescriptor "p2mr"`; `migratetop2mr`; a node without `pqsunset` pays P2WPKH at the same height | `test/functional/wallet_pqsunset.py` |
 | The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; `sendtoaddress` signs through the SLH-DSA leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SLH-DSA leaf; `migratetop2mr` fails; `sendall` leaves the coin | `test/functional/wallet_pqsunset.py` |

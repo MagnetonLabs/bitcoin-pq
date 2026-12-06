@@ -170,6 +170,8 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     CCoinControl new_coin_control(coin_control);
 
     LOCK(wallet.cs_wallet);
+    // The replacement is sized and made under one reading of the rules for the next block.
+    if (!new_coin_control.m_pq_rules) new_coin_control.m_pq_rules = wallet.GetPQRules();
     errors.clear();
     auto it = wallet.mapWallet.find(txid);
     if (it == wallet.mapWallet.end()) {
@@ -329,7 +331,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     return Result::OK;
 }
 
-bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx) {
+bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules) {
     LOCK(wallet.cs_wallet);
 
     if (wallet.IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
@@ -339,13 +341,13 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx) {
         // First fill transaction with our data without signing,
         // so external signers are not asked to sign more than once.
         bool complete;
-        wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete);
-        auto err{wallet.FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete)};
+        wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, rules);
+        auto err{wallet.FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete, /*n_signed=*/nullptr, rules)};
         if (err) return false;
         complete = FinalizeAndExtractPSBT(psbtx, mtx);
         return complete;
     } else {
-        return wallet.SignTransaction(mtx);
+        return wallet.SignTransaction(mtx, rules);
     }
 }
 

@@ -89,6 +89,13 @@ enum class SettingsAction {
 
 using SettingsUpdate = std::function<std::optional<interfaces::SettingsAction>(common::SettingsValue&)>;
 
+//! Whether the P2MR rules apply to the next block, and the phase of the sunset rules for it (as
+//! Chain::pqSunsetPhase() gives it).
+struct NextBlockPQRules {
+    bool p2mr_active{false};
+    int sunset_phase{0};
+};
+
 //! Interface giving clients (wallet processes, maybe other analysis tools in
 //! the future) ability to access to the chain state, receive notifications,
 //! estimate fees, and submit transactions.
@@ -289,8 +296,12 @@ public:
     virtual bool isP2MRActive() = 0;
 
     //! The phase of the sunset rules (the "pqsunset" deployment) for the next block, as the value
-    //! of PQSunsetPhase: 0 for none, 1 for Phase A, 2 for Phase B.
+    //! of PQSunsetPhase: 0 for none, 1 for Phase A, 2 for Phase B. Where the deployment can never
+    //! be active, the answer takes no lock.
     virtual int pqSunsetPhase() = 0;
+
+    //! Both answers above for the same next block, read under one lock.
+    virtual NextBlockPQRules nextBlockPQRules() = 0;
 
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;

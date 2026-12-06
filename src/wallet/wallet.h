@@ -675,7 +675,8 @@ public:
     bool ShouldResend() const;
     void ResubmitWalletTransactions(node::TxBroadcast broadcast_method, bool force);
 
-    OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;
+    /** The type of change of a transaction made under `rules`. */
+    OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend, const PQRules& rules) const;
 
     /** Fetch the inputs and sign with SIGHASH_ALL. */
     //! Whether the P2MR rules apply to the next block. False for a wallet that has no chain.
@@ -684,19 +685,28 @@ public:
     //! The phase of the sunset rules for the next block. NONE for a wallet that has no chain.
     PQSunsetPhase SunsetPhase() const { return HaveChain() ? static_cast<PQSunsetPhase>(chain().pqSunsetPhase()) : PQSunsetPhase::NONE; }
 
+    //! Both of the above for the same next block, read once. A wallet operation that makes or
+    //! signs a transaction reads them here, at its start, and passes them down.
+    PQRules GetPQRules() const
+    {
+        if (!HaveChain()) return {};
+        const interfaces::NextBlockPQRules rules{chain().nextBlockPQRules()};
+        return {.p2mr_active = rules.p2mr_active, .sunset_phase = static_cast<PQSunsetPhase>(rules.sunset_phase)};
+    }
+
     /** The kind of leaf that this wallet spends its P2MR outputs through: it signs through no
      *  other, and it sets the fee of a transaction for the witness of this one. From -p2mrspend. */
     common::P2MRLeaf m_p2mr_leaf{common::P2MRLeaf::SCHNORR};
 
-    /** That kind of leaf while the P2MR rules are active, except while the next block is in
-     *  Phase B of pqsunset: then the SLH-DSA leaf, whatever -p2mrspend says, because Phase B
-     *  refuses the Schnorr leaf. Nothing while the P2MR rules are not active: a P2MR output is
-     *  then one that this wallet does not spend. */
-    std::optional<common::P2MRLeaf> P2MRSpendLeaf() const
+    /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset: then the
+     *  SLH-DSA leaf, whatever -p2mrspend says, because Phase B refuses the Schnorr leaf. Nothing
+     *  while the P2MR rules are not active: a P2MR output is then one that this wallet does not
+     *  spend. */
+    std::optional<common::P2MRLeaf> P2MRSpendLeaf(const PQRules& rules) const
     {
         // Phase B applies only while the P2MR rules apply too.
-        if (SunsetPhase() == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
-        return IsP2MRActive() ? std::optional{m_p2mr_leaf} : std::nullopt;
+        if (rules.sunset_phase == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
+        return rules.p2mr_active ? std::optional{m_p2mr_leaf} : std::nullopt;
     }
 
     /** Show that this wallet can spend from a P2MR address through a Schnorr leaf and through an
@@ -705,9 +715,10 @@ public:
      *
      *  migratetop2mr asks this of each address before it sends coins there. */
     util::Result<void> VerifyP2MRSpendable(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    bool SignTransaction(CMutableTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Without `rules`, both functions below read them for the next block. */
+    bool SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules = std::nullopt) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Sign the tx given the input coins and sighash. */
-    bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const;
+    bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules = std::nullopt) const;
     SigningResult SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const;
 
     /**
@@ -720,12 +731,14 @@ public:
      * @param[in]  options options for filling or signing
      * @param[out] complete indicates whether the PSBT is now complete
      * @param[out] n_signed the number of inputs signed by this wallet
+     * @param[in]  rules the rules for the next block that the caller read (read here if not given)
      * @returns an error if something goes wrong
      */
     std::optional<common::PSBTError> FillPSBT(PartiallySignedTransaction& psbtx,
                   const common::PSBTFillOptions& options,
                   bool& complete,
-                  size_t* n_signed = nullptr) const;
+                  size_t* n_signed = nullptr,
+                  const std::optional<PQRules>& rules = std::nullopt) const;
 
     /**
      * Submit the transaction to the node's mempool and then relay to peers.

@@ -35,6 +35,9 @@ static_assert(is_minimum<Consensus::DeploymentPos, Consensus::DEPLOYMENT_TESTDUM
 
 PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const Consensus::Params& params, VersionBitsCache& versionbitscache)
 {
+    // Where the deployment can never be active, which is the default on every network, the answer
+    // needs neither the version bits cache nor its lock.
+    if (!DeploymentEnabled(params, Consensus::DEPLOYMENT_PQ_SUNSET)) return PQSunsetPhase::NONE;
     if (!DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache) ||
         !DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET, versionbitscache)) {
         return PQSunsetPhase::NONE;

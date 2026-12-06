@@ -11,6 +11,7 @@
 #include <script/keyorigin.h>
 #include <script/signingprovider.h>
 #include <util/fees.h>
+#include <wallet/types.h>
 
 #include <algorithm>
 #include <map>
@@ -117,6 +118,9 @@ public:
     std::optional<uint32_t> m_locktime;
     //! Caps weight of resulting tx
     std::optional<int> m_max_tx_weight{std::nullopt};
+    //! The rules for the next block that the transaction is made and signed under. CreateTransaction
+    //! reads them if the caller has not; nothing below it asks the chain again.
+    std::optional<PQRules> m_pq_rules;
 
     CCoinControl();
 

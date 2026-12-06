@@ -439,17 +439,6 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, TxValidationS
     return CheckInputScripts(tx, state, view, flags, /* cacheSigStore= */ true, /* cacheFullScriptStore= */ true, txdata, validation_cache);
 }
 
-/** The phase of pqsunset for the block after pindexPrev. Where the deployment can never be
- * active, which is the default on every network, it answers NONE after one comparison, without
- * the version bits cache. */
-static PQSunsetPhase PQSunsetPhaseIfDeployed(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
-{
-    if (chainman.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) {
-        return PQSunsetPhase::NONE;
-    }
-    return GetPQSunsetPhase(pindexPrev, chainman);
-}
-
 /** Whether a transaction has an output that Phase A of pqsunset refuses. */
 static bool HasPQSunsetRefusedOutput(const CTransaction& tx)
 {
@@ -767,7 +756,7 @@ private:
     {
         AssertLockHeld(cs_main);
         if (!m_pqsunset_phase) {
-            m_pqsunset_phase = PQSunsetPhaseIfDeployed(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
+            m_pqsunset_phase = GetPQSunsetPhase(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
         }
         return *m_pqsunset_phase;
     }
@@ -2337,7 +2326,7 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     }
 
     // Phase B of the sunset rules (BIP 361, freeze only): ECDSA and Schnorr signatures fail
-    if (PQSunsetPhaseIfDeployed(block_index.pprev, chainman) == PQSunsetPhase::B) {
+    if (GetPQSunsetPhase(block_index.pprev, chainman) == PQSunsetPhase::B) {
         flags |= SCRIPT_VERIFY_PQ_SUNSET;
     }
 
@@ -3152,7 +3141,7 @@ bool Chainstate::ConnectTip(
     // in the mempool yet: MaybeUpdateMempoolForReorg checks them against the next block when it
     // adds them back.
     if (m_mempool) {
-        const PQSunsetPhase next_phase{PQSunsetPhaseIfDeployed(pindexNew, m_chainman)};
+        const PQSunsetPhase next_phase{GetPQSunsetPhase(pindexNew, m_chainman)};
         if (next_phase != PQSunsetPhase::NONE) {
             const PQSunsetPhase phase{GetPQSunsetPhase(pindexNew->pprev, m_chainman)};
             if (next_phase == PQSunsetPhase::B && phase != PQSunsetPhase::B) {

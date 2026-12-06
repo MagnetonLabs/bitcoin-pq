@@ -66,18 +66,18 @@ static bool UseMaxSig(const std::optional<CTxIn>& txin, const CCoinControl* coin
  * @param coin_control Information about the context to determine the size of ECDSA signatures.
  * @param tx_is_segwit Whether the transaction has at least a single input spending a segwit coin.
  * @param can_grind_r Whether the signer will be able to grind the R of the signature.
- * @param p2mr_wallet The wallet that spends the coin if it is a P2MR output, if there is one.
+ * @param p2mr_leaf The kind of leaf through which the wallet spends the coin if it is a P2MR output, if it spends one.
  */
 static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::optional<CTxIn>& txin,
                                              const CCoinControl* coin_control, const bool tx_is_segwit,
-                                             const bool can_grind_r, const CWallet* p2mr_wallet) {
+                                             const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf) {
     std::optional<int64_t> sat_weight;
     if (desc.GetOutputType() == OutputType::P2MR) {
         // The witness of an SLH-DSA leaf is 7,794 bytes larger than that of a Schnorr leaf. The
         // size is that of the kind of leaf that the wallet signs through; it never signs through
-        // the other one. The wallet is asked for P2MR outputs only: the answer needs the chain.
-        if (const auto leaf{p2mr_wallet ? p2mr_wallet->P2MRSpendLeaf() : std::nullopt}) {
-            sat_weight = desc.MaxP2MRSatisfactionWeight(*leaf);
+        // the other one.
+        if (p2mr_leaf) {
+            sat_weight = desc.MaxP2MRSatisfactionWeight(*p2mr_leaf);
         }
     } else {
         sat_weight = desc.MaxSatisfactionWeight(!can_grind_r || UseMaxSig(txin, coin_control));
@@ -102,12 +102,12 @@ static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::
     return {};
 }
 
-int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control, const CWallet* p2mr_wallet)
+int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control, const std::optional<common::P2MRLeaf> p2mr_leaf)
 {
     if (!provider) return -1;
 
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
-        if (const auto weight = MaxInputWeight(*desc, CTxIn{outpoint}, coin_control, true, can_grind_r, p2mr_wallet)) {
+        if (const auto weight = MaxInputWeight(*desc, CTxIn{outpoint}, coin_control, true, can_grind_r, p2mr_leaf)) {
             return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
         }
     }
@@ -115,10 +115,16 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
     return -1;
 }
 
-int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
+int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control, const std::optional<common::P2MRLeaf> p2mr_leaf)
 {
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
-    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, wallet);
+    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, p2mr_leaf);
+}
+
+/** The rules that the transaction of coin_control is made under, or else those for the next block. */
+static PQRules RulesFor(const CWallet& wallet, const CCoinControl* coin_control)
+{
+    return coin_control && coin_control->m_pq_rules ? *coin_control->m_pq_rules : wallet.GetPQRules();
 }
 
 /** Infer a descriptor for the given output script. */
@@ -138,7 +144,7 @@ static std::unique_ptr<Descriptor> GetDescriptor(const CWallet* wallet, const CC
 /** Infer the maximum size of this input after it will be signed. */
 static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const CCoinControl* coin_control,
                                                   const CTxIn& txin, const CTxOut& txo, const bool tx_is_segwit,
-                                                  const bool can_grind_r)
+                                                  const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf)
 {
     // If weight was provided, use that.
     std::optional<int64_t> weight;
@@ -148,7 +154,7 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
 
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
-    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, wallet);
+    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, p2mr_leaf);
 
     return {};
 }
@@ -172,8 +178,9 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     for (const auto& txo : tx.vout) weight += GetSerializeSize(txo) * WITNESS_SCALE_FACTOR;
 
     // Add the size of the transaction inputs as if they were signed.
+    const std::optional<common::P2MRLeaf> p2mr_leaf{wallet->P2MRSpendLeaf(RulesFor(*wallet, coin_control))};
     for (uint32_t i = 0; i < txouts.size(); i++) {
-        const auto txin_weight = GetSignedTxinWeight(wallet, coin_control, tx.vin[i], txouts[i], is_segwit, wallet->CanGrindR());
+        const auto txin_weight = GetSignedTxinWeight(wallet, coin_control, tx.vin[i], txouts[i], is_segwit, wallet->CanGrindR(), p2mr_leaf);
         if (!txin_weight) return TxSize{-1, -1};
         assert(*txin_weight > -1);
         weight += *txin_weight;
@@ -280,8 +287,10 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
 {
     CoinsResult result;
     const bool can_grind_r = wallet.CanGrindR();
-    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot be spent.
-    const bool pq_sunset{wallet.SunsetPhase() == PQSunsetPhase::B};
+    const PQRules rules{RulesFor(wallet, &coin_control)};
+    const std::optional<common::P2MRLeaf> p2mr_leaf{wallet.P2MRSpendLeaf(rules)};
+    // In Phase B of pqsunset, a coin outside P2MR cannot be spent.
+    const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
@@ -292,7 +301,7 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
         if (auto txo = wallet.GetTXO(outpoint)) {
             txout = txo->GetTxOut();
             if (input_bytes == -1) {
-                input_bytes = CalculateMaximumSignedInputSize(txout, &wallet, &coin_control);
+                input_bytes = CalculateMaximumSignedInputSize(txout, &wallet, &coin_control, p2mr_leaf);
             }
             const CWalletTx& parent_tx = txo->GetWalletTx();
             if (wallet.GetTxDepthInMainChain(parent_tx) == 0) {
@@ -350,8 +359,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
     const int max_depth = {coinControl ? coinControl->m_max_depth : DEFAULT_MAX_DEPTH};
     const bool only_safe = {coinControl ? !coinControl->m_include_unsafe_inputs : true};
     const bool can_grind_r = wallet.CanGrindR();
-    // While the next block is in Phase B of pqsunset, coins outside P2MR are frozen.
-    const bool skip_frozen{params.skip_pq_sunset_frozen && wallet.SunsetPhase() == PQSunsetPhase::B};
+    const PQRules rules{RulesFor(wallet, coinControl)};
+    const std::optional<common::P2MRLeaf> p2mr_leaf{wallet.P2MRSpendLeaf(rules)};
+    // In Phase B of pqsunset, coins outside P2MR are frozen.
+    const bool skip_frozen{params.skip_pq_sunset_frozen && rules.sunset_phase == PQSunsetPhase::B};
     std::vector<COutPoint> outpoints;
 
     std::set<Txid> trusted_parents;
@@ -470,7 +481,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
         std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, &wallet);
+        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, p2mr_leaf);
         // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
         // it is safe to assume that this input is solvable if input_bytes is greater than -1.
         bool solvable = input_bytes > -1;
@@ -1110,13 +1121,18 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Static vsize overhead + outputs vsize. 4 nVersion, 4 nLocktime, 1 input count, 1 witness overhead (dummy, flag, stack size)
     coin_selection_params.tx_noinputs_size = 10 + GetSizeOfCompactSize(vecSend.size()); // bytes for output count
 
+    // The rules that CreateTransaction read for the whole transaction: nothing below asks the
+    // chain again, so a block that arrives meanwhile cannot give the transaction the rules of two
+    // blocks.
+    const PQRules& rules{*Assert(coin_control.m_pq_rules)};
+    const std::optional<common::P2MRLeaf> p2mr_leaf{wallet.P2MRSpendLeaf(rules)};
     CAmount recipients_sum = 0;
-    const OutputType change_type = wallet.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : wallet.m_default_change_type, vecSend);
+    const OutputType change_type = wallet.TransactionChangeType(coin_control.m_change_type ? *coin_control.m_change_type : wallet.m_default_change_type, vecSend, rules);
     ReserveDestination reservedest(&wallet, change_type);
-    // While the next block is in Phase A or Phase B of pqsunset, the mempool and blocks refuse a
-    // transaction with an output that is not post-quantum. Such an output is refused here, before
-    // anything is selected or signed, and change goes to a P2MR address (TransactionChangeType).
-    const bool pq_sunset{wallet.SunsetPhase() != PQSunsetPhase::NONE};
+    // In Phase A or Phase B of pqsunset, the mempool and blocks refuse a transaction with an
+    // output that is not post-quantum. Such an output is refused here, before anything is
+    // selected or signed, and change goes to a P2MR address (TransactionChangeType).
+    const bool pq_sunset{rules.sunset_phase != PQSunsetPhase::NONE};
     unsigned int outputs_to_subtract_fee_from = 0; // The number of outputs which we are subtracting the fee from
     for (const auto& recipient : vecSend) {
         if (pq_sunset && !IsPQSunsetOutput(GetScriptForDestination(recipient.dest))) {
@@ -1146,9 +1162,6 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // coin control: send change to custom address
     if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
         scriptChange = GetScriptForDestination(coin_control.destChange);
-        if (pq_sunset && !IsPQSunsetOutput(scriptChange)) {
-            return util::Error{Untranslated(std::string{PQSUNSET_OUTPUT_ERROR})};
-        }
     } else { // no coin control: send change to newly generated address
         // Note: We use a new key here to keep it from being obvious which side is the change.
         //  The drawback is that by not reusing a previous key, the change may be lost if a
@@ -1177,11 +1190,15 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         // change keypool ran out, but change is required.
         CHECK_NONFATAL(IsValidDestination(dest) != scriptChange.empty());
     }
+    // The change script, given or reserved, is checked like the other outputs.
+    if (pq_sunset && !scriptChange.empty() && !IsPQSunsetOutput(scriptChange)) {
+        return util::Error{Untranslated(std::string{PQSUNSET_OUTPUT_ERROR})};
+    }
     CTxOut change_prototype_txout(0, scriptChange);
     coin_selection_params.change_output_size = GetSerializeSize(change_prototype_txout);
 
     // Get size of spending the change output
-    int change_spend_size = CalculateMaximumSignedInputSize(change_prototype_txout, &wallet, /*coin_control=*/nullptr);
+    int change_spend_size = CalculateMaximumSignedInputSize(change_prototype_txout, &wallet, /*coin_control=*/nullptr, p2mr_leaf);
     // If the wallet doesn't know how to sign change output, assume p2sh-p2wpkh
     // as lower-bound to allow BnB to do its thing
     if (change_spend_size == -1) {
@@ -1446,12 +1463,24 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{error};
     }
 
-    if (sign && !wallet.SignTransaction(txNew)) {
+    if (sign && !wallet.SignTransaction(txNew, rules)) {
         return util::Error{_("Signing transaction failed")};
     }
 
     // Return the constructed transaction data.
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
+
+    // The fee was set for the largest witness of the leaf that the rules name for each P2MR
+    // input. Signed through a larger leaf, the input would pay less than the fee rate.
+    if (sign) {
+        for (const auto& coin : selected_coins) {
+            if (!coin->txout.scriptPubKey.IsPayToMerkleRoot()) continue;
+            const auto txin{std::ranges::find(tx->vin, coin->outpoint, &CTxIn::prevout)};
+            if (txin == tx->vin.end() || GetVirtualTransactionSize(GetTransactionInputWeight(*txin), 0, 0) > coin->input_bytes) {
+                return util::Error{Untranslated(STR_INTERNAL_BUG("Signed P2MR input is larger than its fee was set for"))};
+            }
+        }
+    }
 
     // Limit size
     const int max_tx_weight{coin_selection_params.m_max_tx_weight.value_or(MAX_STANDARD_TX_WEIGHT)};
@@ -1487,7 +1516,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         CWallet& wallet,
         const std::vector<CRecipient>& vecSend,
         std::optional<unsigned int> change_pos,
-        const CCoinControl& coin_control,
+        const CCoinControl& coin_control_in,
         bool sign)
 {
     if (vecSend.empty()) {
@@ -1495,6 +1524,10 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     }
 
     LOCK(wallet.cs_wallet);
+
+    // The transaction is made and signed under one reading of the rules for the next block.
+    CCoinControl coin_control{coin_control_in};
+    if (!coin_control.m_pq_rules) coin_control.m_pq_rules = wallet.GetPQRules();
 
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign);
     TRACEPOINT(coin_selection, normal_create_tx_internal,

@@ -21,19 +21,21 @@
 
 namespace wallet {
 /** Get the marginal bytes if spending the specified output from this transaction.
- * Use CoinControl to determine whether to expect signature grinding when calculating the size of the input spend. */
-int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* pwallet, const CCoinControl* coin_control);
-/** @param p2mr_wallet The wallet that spends the output if it is a P2MR (BIP 360) output: it says
- *                     through which kind of leaf (CWallet::P2MRSpendLeaf). With none, a P2MR
- *                     output is one that cannot be spent. */
-int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, const SigningProvider* pwallet, bool can_grind_r, const CCoinControl* coin_control, const CWallet* p2mr_wallet = nullptr);
+ * Use CoinControl to determine whether to expect signature grinding when calculating the size of the input spend.
+ * @param p2mr_leaf The kind of leaf through which the wallet spends the output if it is a P2MR
+ *                  (BIP 360) output (CWallet::P2MRSpendLeaf). With none, a P2MR output is one that
+ *                  cannot be spent. */
+int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* pwallet, const CCoinControl* coin_control, std::optional<common::P2MRLeaf> p2mr_leaf = std::nullopt);
+int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, const SigningProvider* pwallet, bool can_grind_r, const CCoinControl* coin_control, std::optional<common::P2MRLeaf> p2mr_leaf = std::nullopt);
 struct TxSize {
     int64_t vsize{-1};
     int64_t weight{-1};
 };
 
 /** Calculate the size of the transaction using CoinControl to determine
- * whether to expect signature grinding when calculating the size of the input spend. */
+ * whether to expect signature grinding when calculating the size of the input spend.
+ * P2MR inputs are sized for the leaf of the rules in coin_control (CCoinControl::m_pq_rules), or
+ * else of the rules for the next block. */
 TxSize CalculateMaximumSignedTxSize(const CTransaction& tx, const CWallet* wallet, const std::vector<CTxOut>& txouts, const CCoinControl* coin_control = nullptr);
 TxSize CalculateMaximumSignedTxSize(const CTransaction& tx, const CWallet* wallet, const CCoinControl* coin_control = nullptr) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet);
 

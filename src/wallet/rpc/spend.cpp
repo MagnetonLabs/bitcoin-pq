@@ -101,7 +101,8 @@ std::set<int> InterpretSubtractFeeFromOutputInstructions(const UniValue& sffo_in
     return sffo_set;
 }
 
-static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, CMutableTransaction& rawTx)
+/** Sign, and send unless options say otherwise, a transaction that was funded under `rules`. */
+static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, CMutableTransaction& rawTx, const PQRules& rules)
 {
     bool can_anti_fee_snipe = !options.exists("locktime");
 
@@ -122,18 +123,18 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     // First fill transaction with our data without signing,
     // so external signers are not asked to sign more than once.
     bool complete;
-    pwallet->FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete);
-    const auto err{pwallet->FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete)};
+    pwallet->FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, rules);
+    const auto err{pwallet->FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete, /*n_signed=*/nullptr, rules)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }
 
     CMutableTransaction mtx;
-    // While the next block is in Phase B of pqsunset, FillPSBT reports a transaction that the
-    // mempool refuses as incomplete, and finalizing does not make it complete.
+    // In Phase B of pqsunset, FillPSBT reports a transaction that the mempool refuses as
+    // incomplete, and finalizing does not make it complete.
     const bool filled{complete};
-    complete = FinalizeAndExtractPSBT(psbtx, mtx, pwallet->IsP2MRActive());
-    if (pwallet->SunsetPhase() == PQSunsetPhase::B) complete = complete && filled;
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active);
+    if (rules.sunset_phase == PQSunsetPhase::B) complete = complete && filled;
 
     UniValue result(UniValue::VOBJ);
 
@@ -1120,6 +1121,8 @@ static RPCMethod bumpfee_helper(std::string method_name)
 
     EnsureWalletIsUnlocked(*pwallet);
 
+    // The replacement is made and signed under one reading of the rules for the next block.
+    coin_control.m_pq_rules = pwallet->GetPQRules();
 
     std::vector<bilingual_str> errors;
     CAmount old_fee;
@@ -1149,7 +1152,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
     // For bumpfee, return the new transaction id.
     // For psbtbumpfee, return the base64-encoded unsigned PSBT of the new transaction.
     if (!want_psbt) {
-        if (!feebumper::SignTransaction(*pwallet, mtx)) {
+        if (!feebumper::SignTransaction(*pwallet, mtx, coin_control.m_pq_rules)) {
             if (pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Transaction incomplete. Try psbtbumpfee instead.");
             }
@@ -1165,7 +1168,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
     } else {
         PartiallySignedTransaction psbtx(mtx, psbt_version);
         bool complete = false;
-        const auto err{pwallet->FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete)};
+        const auto err{pwallet->FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, coin_control.m_pq_rules)};
         CHECK_NONFATAL(!err);
         CHECK_NONFATAL(!complete);
         DataStream ssTx{};
@@ -1304,10 +1307,13 @@ RPCMethod send()
             // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
             // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
             rawTx.vout.clear();
+            // The transaction is funded and signed under one reading of the rules for the next block.
+            const PQRules rules{pwallet->GetPQRules()};
+            coin_control.m_pq_rules = rules;
             auto txr = FundTransaction(*pwallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/false);
 
             CMutableTransaction tx = CMutableTransaction(*txr.tx);
-            return FinishTransaction(pwallet, options, tx);
+            return FinishTransaction(pwallet, options, tx, rules);
         }
     };
 }
@@ -1474,9 +1480,13 @@ RPCMethod sendall()
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf, coin_control.m_version)};
             LOCK(pwallet->cs_wallet);
 
+            // The transaction is made and signed under one reading of the rules for the next block.
+            const PQRules rules{pwallet->GetPQRules()};
+            coin_control.m_pq_rules = rules;
+
             // sendall does not go through CreateTransaction, which refuses such an output for the
             // other commands.
-            if (pwallet->SunsetPhase() != PQSunsetPhase::NONE) {
+            if (rules.sunset_phase != PQSunsetPhase::NONE) {
                 for (const CTxOut& out : rawTx.vout) {
                     if (!IsPQSunsetOutput(out.scriptPubKey)) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_OUTPUT_ERROR});
@@ -1504,9 +1514,9 @@ RPCMethod sendall()
                     if (!tx || input.prevout.n >= tx->GetTx()->vout.size() || !pwallet->IsMine(tx->GetTx()->vout[input.prevout.n])) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not found. UTXO (%s:%d) is not part of wallet.", input.prevout.hash.ToString(), input.prevout.n));
                     }
-                    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot
-                    // be spent. Without inputs, sendall does not select such a coin (AvailableCoins).
-                    if (pwallet->SunsetPhase() == PQSunsetPhase::B && !tx->GetTx()->vout[input.prevout.n].scriptPubKey.IsPayToMerkleRoot()) {
+                    // In Phase B of pqsunset, a coin outside P2MR cannot be spent. Without inputs,
+                    // sendall does not select such a coin (AvailableCoins).
+                    if (rules.sunset_phase == PQSunsetPhase::B && !tx->GetTx()->vout[input.prevout.n].scriptPubKey.IsPayToMerkleRoot()) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string{PQSUNSET_FROZEN_ERROR});
                     }
                     if (pwallet->GetTxDepthInMainChain(*tx) == 0) {
@@ -1543,7 +1553,7 @@ RPCMethod sendall()
             }
 
             // estimate final size of tx
-            const TxSize tx_size{CalculateMaximumSignedTxSize(CTransaction(rawTx), pwallet.get())};
+            const TxSize tx_size{CalculateMaximumSignedTxSize(CTransaction(rawTx), pwallet.get(), &coin_control)};
             if (tx_size.vsize == -1) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Unable to determine the size of the transaction, the wallet contains unsolvable descriptors");
             }
@@ -1614,7 +1624,7 @@ RPCMethod sendall()
                 }
             }
 
-            return FinishTransaction(pwallet, options, rawTx);
+            return FinishTransaction(pwallet, options, rawTx, rules);
         }
     };
 }
@@ -1708,6 +1718,9 @@ RPCMethod migratetop2mr()
             }
 
             LOCK(pwallet->cs_wallet);
+            // Every transaction below is made under one reading of the rules for the next block.
+            const PQRules rules{pwallet->GetPQRules()};
+            fee_control.m_pq_rules = rules;
             if (!pwallet->GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "This wallet has no P2MR addresses. Make them with createwalletdescriptor \"p2mr\" first.");
             }
@@ -1723,6 +1736,7 @@ RPCMethod migratetop2mr()
             // move: confirmed, not locked, spendable, and each worth a transaction of its own.
             // So every transaction below can be made, however the coins fall into it.
             CCoinControl list_control;
+            list_control.m_pq_rules = rules;
             list_control.m_min_depth = 0;
             list_control.m_include_unsafe_inputs = true;
             list_control.m_avoid_address_reuse = false;
@@ -1757,8 +1771,8 @@ RPCMethod migratetop2mr()
             }
             remaining += spent_outside_mempool.size();
 
-            // While the next block is in Phase B of pqsunset, none of these coins can move.
-            if (remaining > 0 && pwallet->SunsetPhase() == PQSunsetPhase::B) {
+            // In Phase B of pqsunset, none of these coins can move.
+            if (remaining > 0 && rules.sunset_phase == PQSunsetPhase::B) {
                 throw JSONRPCError(RPC_WALLET_ERROR, std::string{PQSUNSET_FROZEN_ERROR});
             }
 
@@ -1912,8 +1926,9 @@ RPCMethod walletprocesspsbt()
     if (sign) EnsureWalletIsUnlocked(*pwallet);
 
     // Read once: the answer changes when the tip moves over the activation height.
-    const bool p2mr_active{wallet.IsP2MRActive()};
-    const auto err{wallet.FillPSBT(psbtx, {.sign = sign, .sighash_type = nHashType, .finalize = finalize, .bip32_derivs = bip32derivs, .p2mr_active = p2mr_active}, complete)};
+    const PQRules rules{wallet.GetPQRules()};
+    const bool p2mr_active{rules.p2mr_active};
+    const auto err{wallet.FillPSBT(psbtx, {.sign = sign, .sighash_type = nHashType, .finalize = finalize, .bip32_derivs = bip32derivs, .p2mr_active = p2mr_active}, complete, /*n_signed=*/nullptr, rules)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }
@@ -2048,6 +2063,9 @@ RPCMethod walletcreatefundedpsbt()
     // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
     // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
     rawTx.vout.clear();
+    // The transaction is funded and filled in under one reading of the rules for the next block.
+    const PQRules rules{wallet.GetPQRules()};
+    coin_control.m_pq_rules = rules;
     auto txr = FundTransaction(wallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/true);
 
     // Make a blank psbt
@@ -2064,7 +2082,7 @@ RPCMethod walletcreatefundedpsbt()
     // Fill transaction with out data but don't sign
     bool bip32derivs = request.params[4].isNull() ? true : request.params[4].get_bool();
     bool complete = true;
-    const auto err{wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = bip32derivs}, complete)};
+    const auto err{wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = bip32derivs}, complete, /*n_signed=*/nullptr, rules)};
     if (err) {
         throw JSONRPCPSBTError(*err);
     }

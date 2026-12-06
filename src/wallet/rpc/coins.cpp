@@ -592,8 +592,11 @@ RPCMethod listunspent()
 
     UniValue results(UniValue::VARR);
     std::vector<COutput> vecOutputs;
+    // The coins are listed and judged under one reading of the rules for the next block.
+    const PQRules rules{pwallet->GetPQRules()};
     {
         CCoinControl cctl;
+        cctl.m_pq_rules = rules;
         cctl.m_avoid_address_reuse = false;
         cctl.m_min_depth = nMinDepth;
         cctl.m_max_depth = nMaxDepth;
@@ -607,8 +610,8 @@ RPCMethod listunspent()
 
     LOCK(pwallet->cs_wallet);
 
-    // While the next block is in Phase B of pqsunset, a coin outside P2MR cannot be spent.
-    const bool pq_sunset{pwallet->SunsetPhase() == PQSunsetPhase::B};
+    // In Phase B of pqsunset, a coin outside P2MR cannot be spent.
+    const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
 
     const bool avoid_reuse = pwallet->IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);
 

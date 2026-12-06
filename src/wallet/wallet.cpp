@@ -2179,7 +2179,7 @@ void MaybeResendWalletTxs(WalletContext& context)
 }
 
 
-bool CWallet::SignTransaction(CMutableTransaction& tx) const
+bool CWallet::SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules) const
 {
     AssertLockHeld(cs_wallet);
 
@@ -2195,7 +2195,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
         coins[input.prevout] = Coin(wtx.GetTx()->vout[input.prevout.n], prev_height, wtx.IsCoinBase());
     }
     std::map<int, bilingual_str> input_errors;
-    return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors);
+    return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors, rules);
 }
 
 /** Whether every input of a transaction passes the script checks of a mempool whose next block is
@@ -2226,10 +2226,12 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     return valid;
 }
 
-bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
+bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in) const
 {
-    // The leaf follows the chain: in Phase B of pqsunset it is the SLH-DSA leaf.
-    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf()};
+    // The leaf and the check below follow the same rules: in Phase B of pqsunset the leaf is the
+    // SLH-DSA leaf.
+    const PQRules rules{rules_in ? *rules_in : GetPQRules()};
+    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     const SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
     bool complete{false};
     // Try to sign with all ScriptPubKeyMans
@@ -2244,7 +2246,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
 
     // While the next block is in Phase B of pqsunset, an input with an ECDSA or Schnorr signature
     // is not complete: the mempool and the next block refuse it.
-    if (SunsetPhase() == PQSunsetPhase::B) {
+    if (rules.sunset_phase == PQSunsetPhase::B) {
         complete = VerifyPQSunsetPhaseB(tx, coins, input_errors) && complete;
     }
     return complete;
@@ -2293,7 +2295,7 @@ util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) cons
     return {};
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed, const std::optional<PQRules>& rules_in) const
 {
     if (n_signed) {
         *n_signed = 0;
@@ -2303,12 +2305,13 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // says whether the rules are active, and the wallet which kind of leaf it spends through (in
     // Phase B of pqsunset the SLH-DSA leaf).
     common::PSBTFillOptions options{caller_options};
-    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf()};
+    const PQRules rules{rules_in ? *rules_in : GetPQRules()};
+    const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     options.p2mr_active = leaf.has_value();
     options.p2mr_leaf = leaf.value_or(m_p2mr_leaf);
     // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
     // complete: the mempool and the next block refuse it.
-    const bool pq_sunset{SunsetPhase() == PQSunsetPhase::B};
+    const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {
@@ -2371,11 +2374,11 @@ SigningResult CWallet::SignMessage(const std::string& message, const PKHash& pkh
     return SigningResult::PRIVATE_KEY_NOT_AVAILABLE;
 }
 
-OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const
+OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend, const PQRules& rules) const
 {
-    // While the next block is in Phase A or Phase B of pqsunset, only a P2MR output may hold the
-    // change, whatever -changetype or change_type say.
-    if (SunsetPhase() != PQSunsetPhase::NONE) {
+    // In Phase A or Phase B of pqsunset, only a P2MR output may hold the change, whatever
+    // -changetype or change_type say.
+    if (rules.sunset_phase != PQSunsetPhase::NONE) {
         return OutputType::P2MR;
     }
 
@@ -2386,7 +2389,7 @@ OutputType CWallet::TransactionChangeType(const std::optional<OutputType>& chang
 
     // A wallet that was given P2MR descriptors keeps its change in P2MR outputs. With change of
     // another type every payment would move coins out of its P2MR addresses again.
-    if (GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true) && IsP2MRActive()) {
+    if (GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true) && rules.p2mr_active) {
         return OutputType::P2MR;
     }
 
