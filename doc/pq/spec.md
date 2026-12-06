@@ -136,8 +136,8 @@ There are eight differences from Bitcoin Core v32.1 that do not depend on the de
    recognized. On the other networks the help texts name `pqsignet` as well: the allowed values
    of `-chain`, the defaults of `-port`, `-rpcport` (also in `bitcoin-cli`) and `-bind`, the
    descriptions of `-signetchallenge` and `-signetseednode`, and the `chain` field in the help of
-   `getblockchaininfo` and `getmininginfo`. `loadtxoutset` with a snapshot made for `pqsignet`
-   fails with "The network of the snapshot (pqsignet) does not match the network of this node
+   `getblockchaininfo` and `getmininginfo`. On a node of main, testnet3, testnet4, the default
+   signet or regtest, `loadtxoutset` with a snapshot made for `pqsignet` fails with "The network of the snapshot (pqsignet) does not match the network of this node
    (<network>).", where v32.1 fails with "This snapshot has been created for an unrecognized
    network. This could be a custom signet, a new testnet or possibly caused by data corruption."
 
@@ -798,7 +798,7 @@ While the next block is in Phase A or Phase B, the wallet makes no output that t
   `psbtbumpfee` too: their replacement pays the outputs given with `outputs`, or else those of
   the transaction it replaces, its change address included, so without `outputs` a transaction
   made before Phase A with an output or change of a refused type cannot be bumped (see Known
-  limits). One exception: without `original_change_index`, of several outputs to the wallet's own
+  limits; not tested). One exception (not tested): without `original_change_index`, of several outputs to the wallet's own
   change addresses, among the outputs of the transaction it replaces or among those given with
   `outputs`, the replacement keeps only the last as change and drops the others (as before
   Phase A). If only a dropped one is of a refused type, the bump succeeds. With
@@ -898,7 +898,7 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   `inputs` fails with its own error for that case, "Total value of UTXO pool too low to pay for
   transaction. Try using lower feerate or excluding uneconomic UTXOs with 'send_max' option.", or
   with `send_max` true "Total value of UTXO pool too low to pay for transaction, try using lower
-  feerate.".
+  feerate." (neither error is tested).
   Named as an input of `send`, `fundrawtransaction`, `walletcreatefundedpsbt` or `sendall`, or as
   an input of the transaction that `bumpfee` or `psbtbumpfee` replaces, it is refused with "Coins
   outside P2MR addresses cannot move after Phase B of the pqsunset deployment". With `send`,
@@ -923,7 +923,7 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   that witness and is not complete. A Schnorr signature that a PSBT holds for a P2MR input, not yet
   made into a witness, stays in the PSBT and does not complete the input: `walletprocesspsbt` signs
   the input through the SLH-DSA leaf, if the wallet can, and makes the witness of that leaf; with
-  `finalize` false it adds the SLH-DSA signature to the PSBT and makes no witness. The commands
+  `finalize` false it adds the SLH-DSA signature to the PSBT and makes no witness (not tested). The commands
   that sign and send (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`) make no such
   transaction.
 
@@ -1065,15 +1065,16 @@ refuses it (see Known limits).
 
 `pqsignet` is a sixth network, a signet as BIP 325 defines it: a block is valid only when its
 coinbase carries a solution that satisfies the network's challenge script, so only the holders of
-the challenge's keys can make blocks. It has its own genesis block, message start, data folder and
-ports, so that it cannot mix with another network. On it the `pq` deployment is always active, so
-that P2MR outputs and SLH-DSA signatures can be used from block 1 on a chain that several people
-share.
+the challenge's keys can make blocks. The genesis block is the one exception: it is exempt from the
+check (`src/signet.cpp`). It has its own genesis block, message start, data folder and ports, so
+that it cannot mix with another network. On it the `pq` deployment is always active, so that P2MR
+outputs and SLH-DSA signatures can be used from block 1 on a chain meant to be shared by several
+people.
 
 The network is not online yet: no public node, block signer or faucet runs. This part describes
 the code and the files in this repository, and what the tests show on networks that they start
 themselves. [contrib/pqsignet/README.md](/contrib/pqsignet/README.md) has the steps for joining the
-network and for running its server.
+network once it is online and for running its server.
 
 Everything in this part is this fork's decision. The decisions are listed with their reasons under
 Decisions (F1 to F9). A statement that no test shows is marked "not tested".
@@ -1088,7 +1089,7 @@ Decisions (F1 to F9). A statement that no test shows is marked "not tested".
 | Data folder | `pqsignet/` in the data directory |
 | P2P port | 39333. The default onion port is 39334 (not tested). |
 | RPC port | 39332 |
-| Genesis block | Time 1796515200 (2026-12-06 00:00:00 UTC), nonce 11012615, bits `0x1e0377ae`, version 1, 50 BTC to the coinbase of the other networks. The nonce is the lowest that meets the target. |
+| Genesis block | Time 1796515200 (2026-12-06 00:00:00 UTC), nonce 11012615, bits `0x1e0377ae`, version 1, and the coinbase transaction of the genesis block of signet (which main, testnet3 and regtest share; testnet4 has its own): 50 BTC. The nonce is the lowest that meets the target (found by searching from 0, not tested). |
 | Genesis block hash | `000002cdde96f6f31755c916c475f267d3ded6a8d6fab24099e1d2a9f941d58a` |
 | Challenge | `512102579770a70cf684e72bf32d7ba571d82bf049b47af58fec6e79dec0f5d22cdda12103839a255e1529474140392c77fac444dc997043b11ce7b99115607c703d7ce75552ae`, that is `OP_1 <key 1> <key 2> OP_2 OP_CHECKMULTISIG`: a block needs a signature by either key (F3) |
 | Message start | `12c7a018`, the first four bytes of the double SHA-256 of the challenge with its length byte, as on signet |
@@ -1103,7 +1104,9 @@ On `pqsignet`, `-vbparams=pq:...`, `-vbparams=pqsunset:...`, `-pqsunsetphasea` a
 `-pqsunsetphaseb` make the node refuse to start, with "The pq deployment can only be changed on
 regtest." or "The pqsunset deployment can only be changed on regtest.", as on the other networks
 outside regtest. The chain parameters cannot be built with either deployment changed by any other
-caller either.
+caller either. For any other deployment `-vbparams` is ignored outside regtest, as in v32.1:
+`bitcoin-util -chain=pqsignet -vbparams=testdummy:0:1 getchainparams` succeeds and prints the same
+as without the option (not tested).
 
 `-signetchallenge` and `-signetseednode` work on `pqsignet` as they do on signet (F3a). Another
 challenge gives a separate network with another message start, the same genesis block, the same
@@ -1128,9 +1131,11 @@ A node on `pqsignet` (in the test, one given a 1-of-2 challenge of its own with
   `-signet`.
 * refuses a block without a signature, and a block signed by a key that is not in the challenge:
   `submitblock` answers `bad-signet-blksig`.
-* refuses block 1 of the default signet with `bad-signet-blksig` too, because the signature is
-  checked before the previous block is looked up; a node of the default signet answers the same for
-  block 1 of a `pqsignet` network. `submitheader` with the header of either block is refused by the
+* refuses block 1 of the default signet with `bad-signet-blksig` too; a node of the default signet
+  answers the same for block 1 of a `pqsignet` network. `submitblock` looks the previous block up
+  first, but only to complete the block's witness commitment when it knows that block, and goes on
+  without it. Block processing then checks the signature in the checks that need no previous block,
+  before it looks the previous block up again, so the missing previous block is never reported. `submitheader` with the header of either block is refused by the
   node of the other network with "Must submit previous header (<hash>) first", where `<hash>` is
   the genesis block of the network the header belongs to.
 * ends a v1 connection with a node of the default signet at the first message, in either direction.
@@ -1276,14 +1281,14 @@ the README have not been run (see Not provided).
 |---|---|---|---|
 | F1 | The name is `pqsignet`, chosen with `-chain=pqsignet` only. It has the data folder `pqsignet/`, the P2P port 39333, the RPC port 39332 and its own genesis block. | A genesis block, message start, folder and ports of its own keep a `pqsignet` node from joining, or writing into the data of, any other network, the default signet included. Without a `-pqsignet` option the parsing of the chain options does not change. | About 12 files of Bitcoin Core get one more case for the new network, and each is a possible conflict when the fork moves to a new release. |
 | F2 | `pq` is always active on `pqsignet`. | The network exists so that P2MR outputs and SLH-DSA signatures can be used on a chain shared with others. A new chain has no users who would have to signal. | None for existing networks: it is a new chain, and ending it costs only its server. |
-| F2a | `pqsunset` is never active on `pqsignet`. | In Phase A the wallet pays no address of an older type, so the faucet could not pay the addresses that coins are moved from, and Phase B freezes every coin outside P2MR. A public chain with the deployment would stop being usable for the tests it exists for. A later release can start the deployment with signalling by the block signer. | The phases of Part 4 cannot be seen on the public chain until then. |
+| F2a | `pqsunset` is never active on `pqsignet`. | In Phase A the wallet pays no address of an older type, so the faucet could not pay the addresses that coins are moved from, and Phase B freezes every coin outside P2MR: a public chain with the deployment would stop being usable for the tests it exists for. A later release can start the deployment with signalling by the block signer. | The phases of Part 4 cannot be seen on the public chain until then. |
 | F3 | A block is signed by one of two keys, one kept on the network's server and one offline as a spare. The private keys are not in this repository. | If the server's key is lost, the spare can sign blocks without a new release. | Whoever gets a key can make blocks and reorganise the test chain. No money is at risk. |
 | F3a | `-signetchallenge` and `-signetseednode` work on `pqsignet` as on signet. | Another challenge gives a private network with the `pq` rules active, which tests use. | None. |
 | F4 | 10-minute blocks and every other consensus number as on signet. | Tools and users that know signet need nothing new, and the network behaves like the others in time. | A confirmation takes about 10 minutes. |
 | F5 | The address prefix `tb` and BIP 32 coin type 1, as on every Bitcoin test network. | Wallets, libraries and the faucet already handle test network addresses and keys; a new prefix would need a change in each. | An address does not say which test network it belongs to. |
 | F6 | The seed is `seed.pqsignet.magneton.io`, compiled into the node, and the faucet is `faucet.pqsignet.magneton.io`, named in `contrib/pqsignet/README.md`. Their DNS records have not been set up yet. | A node finds its first peers without an option, and visitors find the faucet under a name that says what it is. | Changing the seed's name needs a new release. |
-| F7 | The faucet is one Python file without dependencies. It pays 0.01 per claim, once per address and once per client address in 24 hours, to every address type the node accepts. | One file that uses only the standard library can be read in full before it runs on the server and needs nothing installed beyond Python. Paying the older address types lets a visitor try the move to P2MR that the network exists for. | A patient script with many client addresses can drain it slowly; every block pays its reward to the wallet the faucet pays from. |
-| F8 | Not part of this network: a block explorer, released binaries, a DNS seeder program, a `pqsignet` chain type in the kernel library and a style of its own in the graphical interface. | The network can be used without them, by building this fork and using the node's RPCs; each can be added later without a change to the chain. | Visitors look up their transactions with their own node. See Not provided. |
+| F7 | The faucet is one Python file without dependencies. It pays 0.01 BTC per claim, once per address and once per client address in 24 hours, to every address type the node accepts. | One file that uses only the standard library can be read in full before it runs on the server and needs nothing installed beyond Python. Paying the older address types lets a visitor try the move to P2MR that the network exists for. | A patient script with many client addresses can drain it slowly; every block pays its reward to the wallet the faucet pays from. |
+| F8 | Not part of this network: a block explorer, released binaries, a DNS seeder program, a `pqsignet` chain type in the kernel library and a style of its own in the graphical interface. | The network will be usable without them, by building this fork and using the node's RPCs; each can be added later without a change to the chain. | Visitors look up their transactions with their own node. See Not provided. |
 | F9 | One Linux server, planned with 2 cores, 4 GB of memory, 40 GB of disk and a public IPv4 address, runs the node, the block signer and the faucet. The faucet runs as a user of its own, pays from a wallet without the signing key and reaches the node under an RPC name limited to the methods it uses. | A signet needs one block signer, and the faucet pays from the block rewards, so one machine holds all three. The faucet reads requests from the internet, so a fault in it must not lead to the signing key. | While the server is down no blocks are made and the faucet does not answer; the spare key can sign blocks on another machine. |
 
 ### Not provided
@@ -1293,7 +1298,7 @@ the README have not been run (see Not provided).
   hardening options, the restart rules and `systemd-notify` are not tested. `miner.sh` with the two
   wallets, the faucet under its restricted RPC name and the `rpcauth` line made as the README makes
   it are run by the tests, on one machine without systemd.
-* A block explorer, released binaries (the network is used by building this fork) and a DNS
+* A block explorer, released binaries (the network is meant to be used by building this fork) and a DNS
   seeder program.
 * A `pqsignet` chain type in the kernel library: `btck_chain_parameters_create` offers the five
   upstream networks only.
@@ -1302,6 +1307,11 @@ the README have not been run (see Not provided).
 * A message start that tells a custom `pqsignet` network from a custom signet: both are taken
   from the challenge alone, so a signet and a `pqsignet` node given the same `-signetchallenge`
   have the same message start (not tested). Their genesis blocks differ.
+* A clear `loadtxoutset` error on a node given its own `-signetchallenge`. Its message start is not
+  one the code recognizes, so a snapshot made for a recognized network, `pqsignet` included, fails
+  at a lookup of the node's own network that finds nothing (`src/node/utxo_snapshot.h`, unmodified
+  upstream code, which does the same on a custom signet in v32.1; not tested). Part 1 item 8 holds
+  for the five upstream networks.
 * Support in external signers beyond the name: a signer is called with `--chain pqsignet`, and
   whether it accepts that name depends on the signer (not tested).
 

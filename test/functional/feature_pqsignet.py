@@ -355,7 +355,8 @@ class PQSignetTest(BitcoinTestFramework):
         self.log.info("Neither accepts a block or header of the other")
         tip0, tip2 = node0.getbestblockhash(), node2.getbestblockhash()
         pqsignet_block_1 = node0.getblock(node0.getblockhash(1), 0)
-        # The signature is checked before the previous block is looked up.
+        # submitblock goes on without the previous block, and block processing checks the signature,
+        # which needs no previous block, before it would report the previous block missing.
         assert_equal(node0.submitblock(SIGNET_BLOCK_1), "bad-signet-blksig")
         assert_equal(node2.submitblock(pqsignet_block_1), "bad-signet-blksig")
         assert_raises_rpc_error(-25, f"Must submit previous header ({SIGNET_GENESIS_HASH}) first", node0.submitheader, SIGNET_BLOCK_1[0:160])

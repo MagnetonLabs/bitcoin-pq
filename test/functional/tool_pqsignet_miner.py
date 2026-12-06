@@ -103,7 +103,7 @@ class PQSignetMinerTest(BitcoinTestFramework):
         assert_equal(len(rewards), 1)
         assert_equal(faucet.getaddressinfo(rewards.pop())["ismine"], True)
         # The miner dates these blocks in the past, more than a new wallet looks back, so they
-        # are found by the rescan of README part 2 step 4.
+        # are found by the rescan of README part 2 step 5.
         faucet.rescanblockchain()
         assert_equal(faucet.getbalances()["mine"]["immature"], count * SUBSIDY)
         assert_equal(set(signer.getbalances()["mine"].values()), {0})
