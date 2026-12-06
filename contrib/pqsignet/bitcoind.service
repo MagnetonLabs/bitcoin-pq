@@ -1,0 +1,61 @@
+# The node of a pqsignet server. See contrib/pqsignet/README.md.
+#
+# Install as /etc/systemd/system/bitcoind-pq.service. The user and group
+# bitcoin-pq must exist (README, part 2). No key and no password is stored
+# here: the RPC cookie is made by the node in /var/lib/bitcoin-pq/pqsignet/.
+
+[Unit]
+Description=Bitcoin node on pqsignet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# P2P on every interface, RPC on this machine only.
+ExecStart=/opt/bitcoin-pq/bin/bitcoind -chain=pqsignet \
+                                       -pid=/run/bitcoin-pq/bitcoind.pid \
+                                       -datadir=/var/lib/bitcoin-pq \
+                                       -bind=0.0.0.0:39333 \
+                                       -wallet=signer \
+                                       -rpcbind=127.0.0.1 \
+                                       -rpcallowip=127.0.0.1 \
+                                       -startupnotify='systemd-notify --ready' \
+                                       -shutdownnotify='systemd-notify --stopping'
+
+# Process management
+####################
+
+Type=notify
+NotifyAccess=all
+PIDFile=/run/bitcoin-pq/bitcoind.pid
+
+Restart=on-failure
+TimeoutStartSec=infinity
+TimeoutStopSec=600
+
+# Directory creation and permissions
+####################################
+
+User=bitcoin-pq
+Group=bitcoin-pq
+
+# /run/bitcoin-pq
+RuntimeDirectory=bitcoin-pq
+RuntimeDirectoryMode=0710
+
+# /var/lib/bitcoin-pq
+StateDirectory=bitcoin-pq
+StateDirectoryMode=0710
+
+# Hardening measures
+####################
+
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+# The coin faucet of a pqsignet server. See contrib/pqsignet/README.md.
+#
+# Install as /etc/systemd/system/faucet-pq.service. It listens on
+# 127.0.0.1:8080 only; put a reverse proxy in front of it that appends the
+# client address to X-Forwarded-For (--behind-proxy trusts the last entry).
+# The wallet named by --wallet pays; no key is in this file.
+
+[Unit]
+Description=Coin faucet for pqsignet
+After=bitcoind-pq.service
+Requires=bitcoind-pq.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/bitcoin-pq/contrib/pqsignet/faucet.py \
+          "--rpc-cli=/opt/bitcoin-pq/bin/bitcoin-cli -chain=pqsignet -datadir=/var/lib/bitcoin-pq" \
+          --wallet=signer \
+          --listen=127.0.0.1:8080 \
+          --amount=0.01 \
+          --state=/var/lib/bitcoin-pq/faucet-state.json \
+          --behind-proxy
+
+Restart=on-failure
+RestartSec=10
+
+User=bitcoin-pq
+Group=bitcoin-pq
+StateDirectory=bitcoin-pq
+StateDirectoryMode=0710
+
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

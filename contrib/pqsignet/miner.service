@@ -1,0 +1,33 @@
+# The block signer of a pqsignet server. See contrib/pqsignet/README.md.
+#
+# Install as /etc/systemd/system/miner-pq.service. The wallet named in
+# WALLET must exist on the node and hold the block-signing key. The key is
+# not in this file.
+
+[Unit]
+Description=Block signer for pqsignet
+After=bitcoind-pq.service
+Requires=bitcoind-pq.service
+
+[Service]
+Environment="BITCOIN_CLI=/opt/bitcoin-pq/bin/bitcoin-cli -chain=pqsignet -datadir=/var/lib/bitcoin-pq"
+Environment=WALLET=signer
+ExecStart=/opt/bitcoin-pq/contrib/pqsignet/miner.sh
+
+Restart=on-failure
+RestartSec=30
+
+User=bitcoin-pq
+Group=bitcoin-pq
+StateDirectory=bitcoin-pq
+StateDirectoryMode=0710
+
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+PrivateDevices=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
