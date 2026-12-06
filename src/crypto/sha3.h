@@ -37,4 +37,44 @@ public:
     SHA3_256& Reset();
 };
 
+/**
+ * An extendable-output function of FIPS 202 (Section 6.2) on the Keccak-f[1600] sponge: absorb
+ * any number of bytes with Write, then read any number of output bytes with Squeeze. Output read
+ * in several calls is the same as output read in one. Write may not be called after Squeeze.
+ */
+class SHAKE
+{
+private:
+    uint64_t m_state[25] = {0};
+    //! Sponge rate in bytes, a multiple of 8.
+    unsigned m_rate;
+    //! Position in the rate part of the state, in bytes.
+    unsigned m_pos = 0;
+    bool m_squeezing = false;
+
+protected:
+    explicit SHAKE(unsigned rate);
+
+public:
+    SHAKE& Write(std::span<const unsigned char> data);
+    SHAKE& Squeeze(std::span<unsigned char> output);
+    SHAKE& Reset();
+};
+
+//! SHAKE128 (FIPS 202): capacity 256 bits, rate 168 bytes.
+class SHAKE128 : public SHAKE
+{
+public:
+    static constexpr unsigned RATE = 168;
+    SHAKE128() : SHAKE(RATE) {}
+};
+
+//! SHAKE256 (FIPS 202): capacity 512 bits, rate 136 bytes.
+class SHAKE256 : public SHAKE
+{
+public:
+    static constexpr unsigned RATE = 136;
+    SHAKE256() : SHAKE(RATE) {}
+};
+
 #endif // BITCOIN_CRYPTO_SHA3_H
