@@ -5,6 +5,7 @@
 #ifndef BITCOIN_SCRIPT_DESCRIPTOR_H
 #define BITCOIN_SCRIPT_DESCRIPTOR_H
 
+#include <attributes.h>
 #include <common/types.h>
 #include <outputtype.h>
 #include <pqkey.h>
@@ -38,6 +39,8 @@ private:
     ExtPubKeyMap m_last_hardened_xpubs;
     /** Map key expression index -> map of (key derivation index -> SLH-DSA public key) */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> m_slhdsa_pubkeys;
+    /** Map key expression index -> map of (key derivation index -> ML-DSA public key) */
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, MLDSAPubKey>> m_mldsa_pubkeys;
 
 public:
     /** Cache a parent xpub
@@ -103,6 +106,14 @@ public:
     bool GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, SLHDSAPubKey& pubkey) const;
     /** Retrieve all cached SLH-DSA public keys */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> GetCachedSLHDSAPubKeys() const;
+
+    /** Cache an ML-DSA public key made at an index. As SLH-DSA keys, such keys cannot be derived
+     *  from public data, so a descriptor without private keys expands them from this cache only. */
+    void CacheMLDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const MLDSAPubKey& pubkey);
+    /** Retrieve a cached ML-DSA public key made at an index */
+    bool GetCachedMLDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, MLDSAPubKey& pubkey) const;
+    /** Retrieve all cached ML-DSA public keys (1,312 bytes each, so not as a copy) */
+    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, MLDSAPubKey>>& GetCachedMLDSAPubKeys() const LIFETIMEBOUND { return m_mldsa_pubkeys; }
 
     /** Combine another DescriptorCache into this one.
      * Returns a cache containing the items from the other cache unknown to current cache

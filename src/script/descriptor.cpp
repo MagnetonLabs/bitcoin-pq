@@ -589,6 +589,176 @@ public:
     bool CanSelfExpand() const final { return false; }
 };
 
+/** The SHA256 of an ML-DSA public key, by which it is found in FlatSigningProvider::mldsa_pubkeys. */
+uint256 MLDSAKeyHandle(const MLDSAPubKey& pubkey)
+{
+    uint256 hash;
+    CSHA256().Write(pubkey.Bytes().data(), pubkey.Bytes().size()).Finalize(hash.begin());
+    return hash;
+}
+
+/** The form in which an ML-DSA public key passes through the functions that were written for
+ *  secp256k1 keys: a byte in front of the SHA256 of the key, which MLDSADescriptor looks up in
+ *  FlatSigningProvider::mldsa_pubkeys. It is not a point on the curve, and nothing may use it as
+ *  one or put it among the public keys of a signing provider. */
+CPubKey MLDSAAsCPubKey(const MLDSAPubKey& pubkey, FlatSigningProvider& out)
+{
+    const uint256 handle{MLDSAKeyHandle(pubkey)};
+    out.mldsa_pubkeys.emplace(handle, pubkey);
+    unsigned char full[CPubKey::COMPRESSED_SIZE] = {0x02};
+    std::ranges::copy(handle, full + 1);
+    return CPubKey{std::span<const unsigned char>{full}};
+}
+
+/** A fixed ML-DSA public key in mldsa(), with the key origin if one was given. */
+class MLDSAConstPubkeyProvider final : public PubkeyProvider
+{
+    MLDSAPubKey m_pubkey;
+    std::optional<KeyOriginInfo> m_origin;
+
+public:
+    MLDSAConstPubkeyProvider(uint32_t exp_index, const MLDSAPubKey& pubkey, std::optional<KeyOriginInfo> origin) : PubkeyProvider(exp_index), m_pubkey(pubkey), m_origin(std::move(origin)) {}
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider&, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (m_origin) out.mldsa_origins.emplace(m_pubkey, *m_origin);
+        return MLDSAAsCPubKey(m_pubkey, out);
+    }
+    bool IsRange() const override { return false; }
+    size_t GetSize() const override { return MLDSAPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override { return (m_origin ? SLHOriginString(*m_origin) : "") + HexStr(m_pubkey.Bytes()); }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        // There is no text form for an ML-DSA private key.
+        ret = ToString(StringType::PUBLIC);
+        return false;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        MLDSAKey key;
+        if (arg.GetMLDSAKey(m_pubkey, key)) out.mldsa_keys.emplace(m_pubkey, std::move(key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        MLDSAKey key;
+        return arg.GetMLDSAKey(m_pubkey, key);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<MLDSAConstPubkeyProvider>(m_expr_index, m_pubkey, m_origin);
+    }
+    bool CanSelfExpand() const final { return true; }
+};
+
+/** ML-DSA keys in mldsa() that are made from hardened children of a BIP 32 key, the node: the same
+ *  as SLHDerivedPubkeyProvider, with the derivation of MLDSAKey. No public key of the node, or
+ *  extended public key of it or above it, is ever shown. */
+class MLDSADerivedPubkeyProvider final : public PubkeyProvider
+{
+    //! The identifier of the public key of the node.
+    CKeyID m_node_id;
+    //! The chain code of the node.
+    ChainCode m_chaincode;
+    //! The key origin of the node.
+    KeyOriginInfo m_origin;
+    //! The hardened child number for a single key; nothing for a range of them (*h).
+    std::optional<uint32_t> m_index;
+
+    uint32_t ChildNumber(int pos) const { return m_index ? *m_index : (static_cast<uint32_t>(pos) | 0x80000000U); }
+    uint32_t CacheIndex(int pos) const { return m_index ? 0 : static_cast<uint32_t>(pos); }
+    std::string StepString() const { return m_index ? FormatHDKeypath(KeyPath{*m_index}) : "/*h"; }
+
+    std::optional<MLDSAKey> DeriveKey(int pos, const SigningProvider& arg) const
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid() || node.GetPubKey().GetID() != m_node_id) return std::nullopt;
+        CKey child;
+        ChainCode child_chaincode;
+        if (!node.Derive(child, child_chaincode, ChildNumber(pos), m_chaincode)) return std::nullopt;
+        MLDSAKey key{MLDSAKey::FromBIP32Child(child)};
+        if (!key.IsValid()) return std::nullopt;
+        return key;
+    }
+
+public:
+    MLDSADerivedPubkeyProvider(uint32_t exp_index, const CKeyID& node_id, const ChainCode& chaincode, KeyOriginInfo origin, std::optional<uint32_t> index) : PubkeyProvider(exp_index), m_node_id(node_id), m_chaincode(chaincode), m_origin(std::move(origin)), m_index(index)
+    {
+        Assert(!m_index || (*m_index >> 31));
+    }
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider& arg, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (pos < 0) return std::nullopt;
+        MLDSAPubKey pubkey;
+        if (read_cache) {
+            if (!read_cache->GetCachedMLDSAPubKey(m_expr_index, CacheIndex(pos), pubkey)) return std::nullopt;
+        } else {
+            const auto key{DeriveKey(pos, arg)};
+            if (!key) return std::nullopt;
+            pubkey = key->GetPubKey();
+        }
+        if (write_cache) write_cache->CacheMLDSAPubKey(m_expr_index, CacheIndex(pos), pubkey);
+        KeyOriginInfo info{m_origin};
+        info.path.push_back(ChildNumber(pos));
+        out.mldsa_origins.emplace(pubkey, std::move(info));
+        return MLDSAAsCPubKey(pubkey, out);
+    }
+    bool IsRange() const override { return !m_index; }
+    size_t GetSize() const override { return MLDSAPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override
+    {
+        return SLHOriginString(m_origin) + HexStr(m_node_id) + ":" + HexStr(m_chaincode) + StepString();
+    }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid()) {
+            ret = ToString(StringType::PUBLIC);
+            return false;
+        }
+        CExtKey extkey;
+        extkey.nDepth = static_cast<unsigned char>(std::min<size_t>(m_origin.path.size(), 255));
+        extkey.fingerprint = {};
+        extkey.nChild = m_origin.path.empty() ? 0 : m_origin.path.back();
+        extkey.chaincode = m_chaincode;
+        extkey.key = node;
+        ret = SLHOriginString(m_origin) + EncodeExtKey(extkey) + StepString();
+        return true;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        if (pos < 0) return;
+        auto key{DeriveKey(pos, arg)};
+        if (!key) return;
+        const MLDSAPubKey pubkey{key->GetPubKey()};
+        out.mldsa_keys.emplace(pubkey, std::move(*key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        CKey node;
+        return arg.GetKey(m_node_id, node);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<MLDSADerivedPubkeyProvider>(m_expr_index, m_node_id, m_chaincode, m_origin, m_index);
+    }
+    bool CanSelfExpand() const final { return false; }
+};
+
 enum class DeriveType {
     NON_RANGED,
     UNHARDENED_RANGED,
@@ -1458,6 +1628,39 @@ public:
     }
 };
 
+/** A parsed mldsa(KEY) descriptor: a leaf of mr() that an ML-DSA-44 signature satisfies. */
+class MLDSADescriptor final : public DescriptorImpl
+{
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>& keys, std::span<const CScript>, FlatSigningProvider& out) const override
+    {
+        // The key stands for an ML-DSA public key in out, see MLDSAAsCPubKey.
+        const uint256 handle{std::span<const unsigned char>{keys[0].begin() + 1, keys[0].end()}};
+        const MLDSAPubKey& pubkey{out.mldsa_pubkeys.at(handle)};
+        return Vector(CScript() << std::vector<unsigned char>(pubkey.Bytes().begin(), pubkey.Bytes().end()) << OP_CHECKMLDSA);
+    }
+public:
+    MLDSADescriptor(std::unique_ptr<PubkeyProvider> prov) : DescriptorImpl(Vector(std::move(prov)), "mldsa") {}
+    bool IsSingleType() const final { return true; }
+
+    //! OP_PUSHDATA2 with its two bytes of length, the key, the opcode.
+    std::optional<int64_t> ScriptSize() const override { return 3 + MLDSA_PUBKEY_SIZE + 1; }
+
+    std::optional<int64_t> MaxSatSize(bool) const override
+    {
+        // The signature with a hash type byte.
+        const int64_t sig_size{MLDSA_SIGNATURE_SIZE + 1};
+        return GetSizeOfCompactSize(sig_size) + sig_size;
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override { return 1; }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        return std::make_unique<MLDSADescriptor>(m_pubkey_args.at(0)->Clone());
+    }
+};
+
 /** A parsed pkh(P) descriptor. */
 class PKHDescriptor final : public DescriptorImpl
 {
@@ -1825,6 +2028,14 @@ public:
 class MRDescriptor final : public DescriptorImpl
 {
     std::vector<int> m_depths;
+
+    //! The kind of a leaf: pk(), slh() or mldsa().
+    static common::P2MRLeaf LeafKind(const DescriptorImpl& leaf)
+    {
+        if (dynamic_cast<const SLHDescriptor*>(&leaf)) return common::P2MRLeaf::SLHDSA;
+        if (dynamic_cast<const MLDSADescriptor*>(&leaf)) return common::P2MRLeaf::MLDSA;
+        return common::P2MRLeaf::SCHNORR;
+    }
 protected:
     std::vector<CScript> MakeScripts(const std::vector<CPubKey>&, std::span<const CScript> scripts, FlatSigningProvider& out) const override
     {
@@ -1886,8 +2097,7 @@ public:
     {
         std::optional<int64_t> max_size;
         for (size_t pos = 0; pos < m_depths.size(); ++pos) {
-            const bool slhdsa{dynamic_cast<const SLHDescriptor*>(m_subdescriptor_args[pos].get()) != nullptr};
-            if (kind && slhdsa != (*kind == common::P2MRLeaf::SLHDSA)) continue;
+            if (kind && LeafKind(*m_subdescriptor_args[pos]) != *kind) continue;
             const auto sat_size{m_subdescriptor_args[pos]->MaxSatSize(use_max_sig)};
             const auto script_size{m_subdescriptor_args[pos]->ScriptSize()};
             if (!sat_size || !script_size) return {};
@@ -3230,8 +3440,10 @@ bool OnOnePath(const MRKeyPlace& pk, const MRKeyPlace& slh)
  *    from those children. The key before that last step is the node;
  *  - KEYID:CHAINCODE and one hardened step or *h, the same without the private key: the HASH160
  *    of the public key of the node and its chain code, in hex. This form needs a key origin.
- *  An extended public key is refused. */
-std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<const char> sp, FlatSigningProvider& out, MRKeyPlace& place, std::string& error)
+ *  An extended public key is refused. With mldsa set, the same for the key in mldsa(): the fixed
+ *  key is an ML-DSA-44 public key (2,624 hex characters) and the keys are made as MLDSAKey makes
+ *  them. */
+std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<const char> sp, FlatSigningProvider& out, MRKeyPlace& place, std::string& error, bool mldsa = false)
 {
     if (sp.empty()) {
         error = "no key provided";
@@ -3246,13 +3458,14 @@ std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<c
         return nullptr;
     }
 
-    if (str.size() == 2 * SLHDSAPubKey::SIZE && IsHex(str)) {
+    if (str.size() == 2 * (mldsa ? MLDSAPubKey::SIZE : SLHDSAPubKey::SIZE) && IsHex(str)) {
         if (split.size() > 1) {
             error = "a fixed key has no key path";
             return nullptr;
         }
         const auto bytes{ParseHex(str)};
         if (origin) place.origins.push_back(*origin);
+        if (mldsa) return std::make_unique<MLDSAConstPubkeyProvider>(key_exp_index++, MLDSAPubKey{std::span<const uint8_t, MLDSAPubKey::SIZE>{bytes}}, std::move(origin));
         return std::make_unique<SLHConstPubkeyProvider>(key_exp_index++, SLHDSAPubKey{std::span<const uint8_t, SLHDSAPubKey::SIZE>{bytes}}, std::move(origin));
     }
 
@@ -3343,6 +3556,7 @@ std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<c
         from_node.fingerprint = node_id.fingerprint();
         place.origins.push_back(std::move(from_node));
     }
+    if (mldsa) return std::make_unique<MLDSADerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
     return std::make_unique<SLHDerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
 }
 
@@ -3374,9 +3588,9 @@ void AddMRPathKeys(std::span<const char> key, MRKeyPlace& place)
     }
 }
 
-/** Parse a leaf of mr(): pk(KEY) with an x-only key as in tr(), or slh(KEY). */
+/** Parse a leaf of mr(): pk(KEY) with an x-only key as in tr(), slh(KEY) or mldsa(KEY). */
 // NOLINTNEXTLINE(misc-no-recursion)
-std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::vector<MRKeyPlace>& pk_places, std::vector<MRKeyPlace>& slh_places, std::string& error)
+std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::vector<MRKeyPlace>& pk_places, std::vector<MRKeyPlace>& slh_places, std::vector<MRKeyPlace>& mldsa_places, std::string& error)
 {
     using namespace script;
     if (Func("pk", expr)) {
@@ -3420,6 +3634,14 @@ std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<c
         }
         return std::make_unique<SLHDescriptor>(std::move(provider));
     }
+    if (Func("mldsa", expr)) {
+        auto provider{ParseSLHKey(key_exp_index, expr, out, mldsa_places.emplace_back(), error, /*mldsa=*/true)};
+        if (!provider) {
+            error = strprintf("mldsa(): %s", error);
+            return nullptr;
+        }
+        return std::make_unique<MLDSADescriptor>(std::move(provider));
+    }
     error = "mr(): only pk() and slh() are allowed as leaves";
     return nullptr;
 }
@@ -3431,7 +3653,7 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
     using namespace script;
     std::vector<std::unique_ptr<DescriptorImpl>> leaves;
     std::vector<int> depths;
-    std::vector<MRKeyPlace> pk_places, slh_places;
+    std::vector<MRKeyPlace> pk_places, slh_places, mldsa_places;
     /** The path from the top of the tree to the leaf that is being read: false for a left
      *  branch, true for a right one. */
     std::vector<bool> branches;
@@ -3443,7 +3665,7 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
                 return nullptr;
             }
         }
-        auto leaf{ParseMRLeaf(key_exp_index, Expr(expr), out, pk_places, slh_places, error)};
+        auto leaf{ParseMRLeaf(key_exp_index, Expr(expr), out, pk_places, slh_places, mldsa_places, error)};
         if (!leaf) return nullptr;
         leaves.push_back(std::move(leaf));
         depths.push_back(branches.size());
@@ -3492,6 +3714,12 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
                 return nullptr;
             }
         }
+        for (const MRKeyPlace& mldsa : mldsa_places) {
+            if (OnOnePath(pk, mldsa)) {
+                error = "mr(): the key in pk() must not be above, at or below the node of the mldsa() keys";
+                return nullptr;
+            }
+        }
     }
     return std::make_unique<MRDescriptor>(std::move(leaves), std::move(depths));
 }
@@ -3499,6 +3727,14 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
 /** A leaf of a P2MR script tree as pk() or slh(), or nullptr if it is neither. */
 std::unique_ptr<DescriptorImpl> InferMRLeaf(std::span<const unsigned char> script, const SigningProvider& provider)
 {
+    // <1,312 bytes> OP_CHECKMLDSA, the key pushed with OP_PUSHDATA2 as mldsa() writes it.
+    if (script.size() == 3 + MLDSAPubKey::SIZE + 1 && script[0] == OP_PUSHDATA2 && script[1] == (MLDSAPubKey::SIZE & 0xff) &&
+        script[2] == (MLDSAPubKey::SIZE >> 8) && script.back() == OP_CHECKMLDSA) {
+        const MLDSAPubKey pubkey{script.subspan(3).first<MLDSAPubKey::SIZE>()};
+        std::optional<KeyOriginInfo> origin;
+        if (KeyOriginInfo info; provider.GetMLDSAKeyOrigin(pubkey, info)) origin = std::move(info);
+        return std::make_unique<MLDSADescriptor>(std::make_unique<MLDSAConstPubkeyProvider>(0, pubkey, std::move(origin)));
+    }
     if (script.size() != 34 || script[0] != 32) return nullptr;
     const auto key{script.subspan(1, 32)};
     if (script[33] == OP_CHECKSIG) {
@@ -3874,6 +4110,19 @@ DescriptorCache DescriptorCache::MergeAndDiff(const DescriptorCache& other)
             diff.CacheSLHDSAPubKey(key_exp_pos, der_index, other_pubkey);
         }
     }
+    for (const auto& [key_exp_pos, pubkeys] : other.m_mldsa_pubkeys) {
+        for (const auto& [der_index, other_pubkey] : pubkeys) {
+            MLDSAPubKey pubkey;
+            if (GetCachedMLDSAPubKey(key_exp_pos, der_index, pubkey)) {
+                if (pubkey != other_pubkey) {
+                    throw std::runtime_error(std::string(__func__) + ": New cached ML-DSA public key does not match already cached ML-DSA public key");
+                }
+                continue;
+            }
+            CacheMLDSAPubKey(key_exp_pos, der_index, other_pubkey);
+            diff.CacheMLDSAPubKey(key_exp_pos, der_index, other_pubkey);
+        }
+    }
     return diff;
 }
 
@@ -3895,6 +4144,21 @@ bool DescriptorCache::GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_i
 std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> DescriptorCache::GetCachedSLHDSAPubKeys() const
 {
     return m_slhdsa_pubkeys;
+}
+
+void DescriptorCache::CacheMLDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const MLDSAPubKey& pubkey)
+{
+    m_mldsa_pubkeys[key_exp_pos][der_index] = pubkey;
+}
+
+bool DescriptorCache::GetCachedMLDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, MLDSAPubKey& pubkey) const
+{
+    const auto key_exp_it{m_mldsa_pubkeys.find(key_exp_pos)};
+    if (key_exp_it == m_mldsa_pubkeys.end()) return false;
+    const auto der_it{key_exp_it->second.find(der_index)};
+    if (der_it == key_exp_it->second.end()) return false;
+    pubkey = der_it->second;
+    return true;
 }
 
 ExtPubKeyMap DescriptorCache::GetCachedParentExtPubKeys() const

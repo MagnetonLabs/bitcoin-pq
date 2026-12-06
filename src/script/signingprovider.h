@@ -203,6 +203,8 @@ public:
     virtual bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const { return false; }
     virtual bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const { return false; }
     virtual bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const { return false; }
+    virtual bool GetMLDSAKey(const MLDSAPubKey& pubkey, MLDSAKey& key) const { return false; }
+    virtual bool GetMLDSAKeyOrigin(const MLDSAPubKey& pubkey, KeyOriginInfo& info) const { return false; }
     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
     /** Keep a MuSig2 secret nonce until the partial signature is made. Returns false if this
@@ -256,6 +258,8 @@ public:
     bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
     bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
     bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
+    bool GetMLDSAKey(const MLDSAPubKey& pubkey, MLDSAKey& key) const override;
+    bool GetMLDSAKeyOrigin(const MLDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     bool SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -275,6 +279,11 @@ struct FlatSigningProvider final : public SigningProvider
     std::map<uint256, P2MRSpendData> mr_trees; /** Map from Merkle root to the P2MR script tree */
     std::map<SLHDSAPubKey, SLHDSAKey> slh_keys;
     std::map<SLHDSAPubKey, KeyOriginInfo> slh_origins;
+    /** ML-DSA public keys by their SHA256: how an mldsa() key reaches the descriptor that writes
+     *  its leaf script, since a key of 1,312 bytes does not pass as a CPubKey. */
+    std::map<uint256, MLDSAPubKey> mldsa_pubkeys;
+    std::map<MLDSAPubKey, MLDSAKey> mldsa_keys;
+    std::map<MLDSAPubKey, KeyOriginInfo> mldsa_origins;
 
     bool GetCScript(const CScriptID& scriptid, CScript& script) const override;
     bool GetPubKey(const CKeyID& keyid, CPubKey& pubkey) const override;
@@ -286,6 +295,8 @@ struct FlatSigningProvider final : public SigningProvider
     bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
     bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
     bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
+    bool GetMLDSAKey(const MLDSAPubKey& pubkey, MLDSAKey& key) const override;
+    bool GetMLDSAKeyOrigin(const MLDSAPubKey& pubkey, KeyOriginInfo& info) const override;
     std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const override;
     std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const override;
     bool SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const override;
@@ -387,6 +398,8 @@ public:
     bool GetP2MRSpendData(const uint256& merkle_root, P2MRSpendData& spenddata) const override;
     bool GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& key) const override;
     bool GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const override;
+    bool GetMLDSAKey(const MLDSAPubKey& pubkey, MLDSAKey& key) const override;
+    bool GetMLDSAKeyOrigin(const MLDSAPubKey& pubkey, KeyOriginInfo& info) const override;
 };
 
 #endif // BITCOIN_SCRIPT_SIGNINGPROVIDER_H
