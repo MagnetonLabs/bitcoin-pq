@@ -38,15 +38,17 @@ PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const Consensus::P
     // Where the deployment can never be active, which is the default on every network, the answer
     // needs neither the version bits cache nor its lock.
     if (!DeploymentEnabled(params, Consensus::DEPLOYMENT_PQ_SUNSET)) return PQSunsetPhase::NONE;
+    // The genesis block is in no phase. A node checks it when it starts and again when it
+    // reindexes, so a rule for it would have to agree in both; with no phase, it does.
+    if (pindexPrev == nullptr) return PQSunsetPhase::NONE;
     if (!DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache) ||
         !DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET, versionbitscache)) {
         return PQSunsetPhase::NONE;
     }
-    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
-    // The first block for which pqsunset is active. Only an always active deployment is active for
-    // the genesis block, and for one of those it is block 0.
-    const int active_since{pindexPrev == nullptr ? 0 : *Assert(versionbitscache.Info(*pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET).active_since)};
-    const int64_t blocks_active{int64_t{height} - active_since};
+    const int64_t height{int64_t{pindexPrev->nHeight} + 1};
+    // The first block for which pqsunset is active (0 for an always active deployment).
+    const int active_since{*Assert(versionbitscache.Info(*pindexPrev, params, Consensus::DEPLOYMENT_PQ_SUNSET).active_since)};
+    const int64_t blocks_active{height - active_since};
     if (blocks_active >= int64_t{params.pq_sunset_phase_a_delay} + params.pq_sunset_phase_b_delay) return PQSunsetPhase::B;
     if (blocks_active >= params.pq_sunset_phase_a_delay) return PQSunsetPhase::A;
     return PQSunsetPhase::NONE;

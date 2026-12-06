@@ -111,7 +111,7 @@ FEE = 10_000
 
 class PQSunsetTest(BitcoinTestFramework):
     def set_test_params(self):
-        self.num_nodes = 5
+        self.num_nodes = 6
         self.setup_clean_chain = True
         # The coins of the test are P2MR outputs spent through an OP_TRUE leaf, which the mempool
         # accepts only with -acceptnonstdtxn. The sunset rules apply with it as without it.
@@ -122,6 +122,7 @@ class PQSunsetTest(BitcoinTestFramework):
             phase_b,
             ["-acceptnonstdtxn=1"],
             phase_b + [PQ_OFF],
+            [PQSUNSET_ON, "-pqsunsetphasea=0", f"-pqsunsetphaseb={PHASE_B_DELAY}"],
         ]
 
     def setup_network(self):
@@ -144,6 +145,7 @@ class PQSunsetTest(BitcoinTestFramework):
         self.test_mempool_and_mining()
         self.test_template_while_signalled()
         self.test_phase_b()
+        self.test_genesis_outside_phases()
 
     def build_block(self, node, txs=(), *, coinbase_script=None, parent=None):
         """A block on top of the tip of node, or of parent, with a witness commitment. Its coinbase
@@ -390,6 +392,19 @@ class PQSunsetTest(BitcoinTestFramework):
         mempool = node_off.getrawmempool()
         assert legacy_tx.txid_hex in mempool
         assert child in mempool
+
+    def test_genesis_outside_phases(self):
+        self.log.info("The genesis block is in no phase: with a Phase A delay of 0, -reindex accepts the chain again")
+        node = self.nodes[5]
+        descriptor = descsum_create(f"raw({self.tree.scriptPubKey.hex()})")
+        # Block 1 is the first block of Phase A.
+        block = self.build_block(node, coinbase_script=CScript([OP_TRUE]))
+        assert_equal(node.submitblock(block.serialize().hex()), REJECT_REASON)
+        self.generatetodescriptor(node, 5, descriptor, sync_fun=self.no_op)
+        tip = node.getbestblockhash()
+        self.restart_node(5, extra_args=self.extra_args[5] + ["-reindex"])
+        self.wait_until(lambda: node.getbestblockhash() == tip)
+        assert_equal(node.getblockcount(), 5)
 
     def test_template_while_signalled(self):
         self.log.info("While pqsunset is started or locked in, getblocktemplate lists !pqsunset in vbavailable")

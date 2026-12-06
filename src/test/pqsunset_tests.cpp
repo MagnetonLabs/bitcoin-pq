@@ -42,6 +42,7 @@
 #include <chrono>
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -314,10 +315,50 @@ BOOST_AUTO_TEST_CASE(pqsunset_phase_heights)
     const auto expected{Expected(40, 10, 15)};
     BOOST_CHECK_EQUAL_COLLECTIONS(phases.begin(), phases.end(), expected.begin(), expected.end());
 
-    // Delays of 0: Phase B from the genesis block.
+    // Delays of 0: the genesis block is outside every phase, and Phase B starts at block 1.
     const auto phases_zero{Phases(*RegTest({"-vbparams=pqsunset:-1:9223372036854775807", "-pqsunsetphasea=0", "-pqsunsetphaseb=0"}), 3)};
-    const auto expected_zero{Expected(3, 0, 0)};
+    const auto expected_zero{Expected(3, 1, 1)};
     BOOST_CHECK_EQUAL_COLLECTIONS(phases_zero.begin(), phases_zero.end(), expected_zero.begin(), expected_zero.end());
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_genesis_outside_phases)
+{
+    // The genesis block is in no phase, so a node checks it the same way when it starts and when it
+    // reindexes. With a Phase A delay of 0, block 1 is the first block of Phase A.
+    const auto params{RegTest({"-vbparams=pqsunset:-1:9223372036854775807", "-pqsunsetphasea=0", "-pqsunsetphaseb=5"})};
+    VersionBitsCache cache;
+    BOOST_CHECK_EQUAL(GetPQSunsetPhase(nullptr, params->GetConsensus(), cache), PQSunsetPhase::NONE);
+    const auto phases{Phases(*params, 10)};
+    const auto expected{Expected(10, 1, 5)};
+    BOOST_CHECK_EQUAL_COLLECTIONS(phases.begin(), phases.end(), expected.begin(), expected.end());
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_phase_at_largest_height)
+{
+    // The height of the block after the largest one an int holds does not overflow: that block is
+    // in Phase B, not before Phase A.
+    const auto params{RegTest({"-vbparams=pqsunset:-1:9223372036854775807", "-pqsunsetphasea=0", "-pqsunsetphaseb=0"})};
+    CBlockIndex parent;
+    parent.nHeight = std::numeric_limits<int>::max();
+    VersionBitsCache cache;
+    BOOST_CHECK_EQUAL(GetPQSunsetPhase(&parent, params->GetConsensus(), cache), PQSunsetPhase::B);
+}
+
+BOOST_AUTO_TEST_CASE(pqsunset_kernel_options_refuse_negative_delays)
+{
+    // Callers of the kernel library set the delays without the checks of the command line.
+    for (const bool phase_a : {true, false}) {
+        CChainParams::RegTestOptions options;
+        (phase_a ? options.pq_sunset_phase_a_delay : options.pq_sunset_phase_b_delay) = -1;
+        BOOST_CHECK_EXCEPTION(CChainParams::RegTest(options), std::runtime_error,
+                              HasReason{"The pqsunset phase delays must not be negative."});
+    }
+    CChainParams::RegTestOptions options;
+    options.pq_sunset_phase_a_delay = 0;
+    options.pq_sunset_phase_b_delay = 0;
+    const auto params{CChainParams::RegTest(options)};
+    BOOST_CHECK_EQUAL(params->GetConsensus().pq_sunset_phase_a_delay, 0);
+    BOOST_CHECK_EQUAL(params->GetConsensus().pq_sunset_phase_b_delay, 0);
 }
 
 BOOST_AUTO_TEST_CASE(pqsunset_needs_pq)

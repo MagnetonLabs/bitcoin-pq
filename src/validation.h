@@ -1416,7 +1416,7 @@ bool DeploymentEnabled(const ChainstateManager& chainman, DEP dep)
 }
 
 /** The phase of the sunset rules (BIP 361) for the block after pindexPrev. NONE unless both the pq
- *  and the pqsunset deployments are active for that block. Where pqsunset can never be active, the
+ *  and the pqsunset deployments are active for that block, and NONE for the genesis block. Where pqsunset can never be active, the
  *  answer is NONE after one comparison, without the version bits cache. */
 PQSunsetPhase GetPQSunsetPhase(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
 

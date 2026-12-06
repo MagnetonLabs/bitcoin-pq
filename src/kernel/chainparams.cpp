@@ -705,6 +705,9 @@ public:
         m_assumed_chain_state_size = 0;
 
         ApplyDeploymentOptions(opts.dep_opts);
+        if (opts.pq_sunset_phase_a_delay.value_or(0) < 0 || opts.pq_sunset_phase_b_delay.value_or(0) < 0) {
+            throw std::runtime_error("The pqsunset phase delays must not be negative.");
+        }
         if (opts.pq_sunset_phase_a_delay) consensus.pq_sunset_phase_a_delay = *opts.pq_sunset_phase_a_delay;
         if (opts.pq_sunset_phase_b_delay) consensus.pq_sunset_phase_b_delay = *opts.pq_sunset_phase_b_delay;
 
