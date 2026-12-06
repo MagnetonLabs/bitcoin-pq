@@ -963,10 +963,12 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     } else {
         MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf});
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
-        if (!sig_complete && p2mr) {
+        const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
+        // In Phase B of pqsunset a witness of the Schnorr leaf is refused, so a Schnorr signature in
+        // the PSBT does not complete the input.
+        if (!sig_complete && p2mr && !(options.pq_sunset && other_leaf == P2MRLeaf::SCHNORR)) {
             // A signature for the leaf of the other kind that is in the PSBT completes the input
             // as well: whoever made that signature chose the leaf. None is made here.
-            const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
             MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
         }

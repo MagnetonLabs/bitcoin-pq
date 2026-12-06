@@ -259,6 +259,17 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.mine(PHASE_B - 2 - node.getblockcount())
         assert_equal(len(self.frozen.listunspent()), 4)
 
+        self.log.info("A PSBT that spends a P2MR coin gets a Schnorr signature, not finalized, before Phase B")
+        # A coin of the wallet "mr", which spends nothing in part 2, so that the coin is still there in Phase B.
+        coin = [coin for coin in self.mr.listunspent() if is_p2mr(coin["address"]) and coin["amount"] >= 2][0]
+        # The fee rate pays for the larger witness of the SLH-DSA leaf as well.
+        funded = self.mr.walletcreatefundedpsbt([{"txid": coin["txid"], "vout": coin["vout"]}], [{self.mr.getnewaddress(): Decimal("1")}], 0, {"fee_rate": 50})
+        partial = self.mr.walletprocesspsbt(psbt=funded["psbt"], finalize=False)
+        assert not partial["complete"]
+        (signature,) = node.decodepsbt(partial["psbt"])["inputs"][0]["taproot_script_path_sigs"]
+        assert_equal(len(bytes.fromhex(signature["sig"])), SCHNORR_SIGNATURE_SIZE)
+        self.schnorr_partial = partial["psbt"]
+
         self.log.info("A spend of the P2WPKH coin into P2MR is in the mempool when the next block is the last of Phase A")
         self.destination = self.mr.getnewaddress()
         self.pending = self.frozen.send(outputs=[{self.destination: Decimal("1")}], inputs=[self.legacy], add_inputs=False)["txid"]
@@ -339,6 +350,13 @@ class WalletPQSunsetTest(BitcoinTestFramework):
             assert_equal(len(bytes.fromhex(node.decoderawtransaction(hex_tx)["vin"][0]["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
             assert node.testmempoolaccept([hex_tx])[0]["allowed"]
         assert signed["complete"] and processed["complete"]
+
+        self.log.info("walletprocesspsbt completes the PSBT with the Schnorr signature through the SLH-DSA leaf")
+        processed = self.mr.walletprocesspsbt(self.schnorr_partial)
+        final_witness = node.decodepsbt(processed["psbt"])["inputs"][0].get("final_scriptwitness", [])
+        assert processed["complete"], f"final witness element sizes {[len(element) // 2 for element in final_witness]}"
+        assert_equal(len(bytes.fromhex(node.decoderawtransaction(processed["hex"])["vin"][0]["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
+        assert node.testmempoolaccept([processed["hex"]])[0]["allowed"]
 
     def test_migratetop2mr_in_phase_b(self):
         self.log.info("migratetop2mr fails while a coin outside P2MR remains")

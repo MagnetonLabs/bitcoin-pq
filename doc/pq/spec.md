@@ -513,7 +513,8 @@ The signature and the key origin of a Schnorr leaf are in the fields that Taproo
   It never signs through the other kind in its place. An input is complete as soon as there is
   a signature for a leaf of either kind. With both, the finalizer takes the witness of the kind
   it is set to: `finalizepsbt` the smaller one, the Schnorr leaf, and `walletprocesspsbt` the
-  one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, Part 4).
+  one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, and a Schnorr signature alone
+  does not complete the input there, Part 4).
 * The default hash type of a P2MR input is `SIGHASH_DEFAULT`.
 * No field has a public key above an SLH-DSA key: a key origin is a fingerprint and a path.
 
@@ -874,8 +875,11 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   ECDSA or Schnorr signature, a P2MR input through its Schnorr leaf included, the error "ECDSA and
   Schnorr signatures are no longer accepted"; `walletprocesspsbt` answers `"complete": false`
   and returns no `hex`. An input that already holds a valid witness of the Schnorr leaf of a P2MR
-  output is not signed again: it keeps that witness and is not complete. The commands that sign
-  and send (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`) make no such transaction.
+  output is not signed again: it keeps that witness and is not complete. A Schnorr signature that
+  a PSBT holds for a P2MR input, not yet made into a witness, stays in the PSBT and does not
+  complete the input: `walletprocesspsbt` signs the input through the SLH-DSA leaf, if the wallet
+  can, and makes the witness of that leaf. The commands that sign and send (`sendtoaddress`,
+  `sendmany`, `send`, `sendall`, `bumpfee`) make no such transaction.
 
 Each wallet command that makes, funds or signs a transaction (`sendtoaddress`, `sendmany`, `send`,
 `sendall`, `bumpfee`, `psbtbumpfee`, `fundrawtransaction`, `walletcreatefundedpsbt`,
@@ -980,4 +984,4 @@ refuses it (see Known limits).
 | Where `pqsunset` can never be active, the node gives the wallet the phase while another thread holds `cs_main` | `src/test/pqsunset_tests.cpp` |
 | The wallet in Phase A, below the RPCs: the functions that make new addresses for every caller, the graphical interface included, refuse a P2WPKH address for receiving and for change, and a P2MR address in a wallet without P2MR descriptors, with the errors of the RPCs; with P2MR descriptors they give P2MR addresses | `src/wallet/test/wallet_tests.cpp` |
 | The wallet in Phase A: before it, a payment to P2WPKH and change of the type of `-changetype`; in it, payments to P2WPKH and P2TR refused by `sendtoaddress`, `sendmany`, `sendall`, `send`, `walletcreatefundedpsbt`, `fundrawtransaction` and `psbtbumpfee`, and a P2WPKH change address; P2MR change with `-changetype=bech32` and `change_type` `bech32`, after `bumpfee` too; an `OP_RETURN` output; addresses of each type; a wallet without P2MR descriptors before and after `createwalletdescriptor "p2mr"`; `migratetop2mr`; a node without `pqsunset` pays P2WPKH at the same height | `test/functional/wallet_pqsunset.py` |
-| The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; `sendtoaddress` signs through the SLH-DSA leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SLH-DSA leaf; `migratetop2mr` fails; `sendall` leaves the coin | `test/functional/wallet_pqsunset.py` |
+| The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; `sendtoaddress` signs through the SLH-DSA leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SLH-DSA leaf; `walletprocesspsbt` completes through the SLH-DSA leaf a PSBT that got a Schnorr signature, not finalized, before Phase B, and the mempool accepts it; `migratetop2mr` fails; `sendall` leaves the coin | `test/functional/wallet_pqsunset.py` |

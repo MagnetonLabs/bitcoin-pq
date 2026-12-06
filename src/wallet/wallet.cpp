@@ -2312,6 +2312,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
+    options.pq_sunset = pq_sunset;
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {

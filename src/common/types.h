@@ -66,6 +66,12 @@ struct PSBTFillOptions {
      * for a leaf of the other kind.
      */
     P2MRLeaf p2mr_leaf{P2MRLeaf::SCHNORR};
+
+    /**
+     * Whether the next block is in Phase B of pqsunset. If so, an input that spends a P2MR output
+     * is never completed through the Schnorr leaf, also not with a signature already in the PSBT.
+     */
+    bool pq_sunset{false};
 };
 
 } // namespace common
