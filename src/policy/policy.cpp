@@ -264,7 +264,7 @@ TxValidationState ValidateInputsStandardness(const CTransaction& tx, const CCoin
     return state;
 }
 
-bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool mldsa_active)
 {
     if (tx.IsCoinBase())
         return true; // Coinbases are skipped
@@ -373,6 +373,8 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
                 // Leaf version 0xc0 (aka Tapscript, see BIP 342)
                 for (const auto& item : stack) {
                     if (item.size() == SLHDSA_SIGNATURE_SIZE || item.size() == SLHDSA_SIGNATURE_SIZE + 1) continue;
+                    // OP_CHECKMLDSA signatures, only while the pqmldsa deployment is active.
+                    if (mldsa_active && (item.size() == MLDSA_SIGNATURE_SIZE || item.size() == MLDSA_SIGNATURE_SIZE + 1)) continue;
                     if (item.size() > MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE) return false;
                 }
             }

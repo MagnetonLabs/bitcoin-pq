@@ -101,6 +101,7 @@ const std::map<std::string, script_verify_flag_name> FLAG_NAMES = {
     {std::string("P2MR"), SCRIPT_VERIFY_P2MR},
     {std::string("SLHDSA"), SCRIPT_VERIFY_SLHDSA},
     {std::string("PQ_SUNSET"), SCRIPT_VERIFY_PQ_SUNSET},
+    {std::string("MLDSA"), SCRIPT_VERIFY_MLDSA},
 };
 
 std::vector<script_verify_flags> AllFlags()

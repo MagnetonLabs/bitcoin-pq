@@ -104,6 +104,9 @@ void CChainParams::ApplyDeploymentOptions(const DeploymentOptions& opts)
         if (deployment_pos == Consensus::DEPLOYMENT_PQ_SUNSET && m_chain_type != ChainType::REGTEST) {
             throw std::runtime_error("The pqsunset deployment can only be changed on regtest.");
         }
+        if (deployment_pos == Consensus::DEPLOYMENT_PQ_MLDSA && m_chain_type != ChainType::REGTEST) {
+            throw std::runtime_error("The pqmldsa deployment can only be changed on regtest.");
+        }
         consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
         consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
         consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
@@ -157,6 +160,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // Experimental ML-DSA-44 signature opcode: never active.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -301,6 +311,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // Experimental ML-DSA-44 signature opcode: never active.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -422,6 +439,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // Experimental ML-DSA-44 signature opcode: never active.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].threshold = 1512;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -587,6 +611,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
+        // Experimental ML-DSA-44 signature opcode: never active.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].threshold = 1815;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].period = 2016;
 
         ApplyDeploymentOptions(options.dep_opts);
 
@@ -691,6 +722,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 108;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 144;
+        // Experimental ML-DSA-44 signature opcode: never active, regtest included. Use -vbparams=pqmldsa:... to change that.
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].bit = 2;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].min_activation_height = 0; // No activation delay
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].threshold = 108;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_MLDSA].period = 144;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};

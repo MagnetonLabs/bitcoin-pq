@@ -262,6 +262,13 @@ OP_CHECKSLHDSA = OP_SUBSTR
 # Key version in the signature message of OP_CHECKSLHDSA
 SLHDSA_KEY_VERSION = 2
 
+# Experimental ML-DSA-44 signature check (the pqmldsa deployment, never active by default): the opcode
+# that is OP_LEFT elsewhere, defined only in P2MR leaves
+OP_CHECKMLDSA = OP_LEFT
+
+# Key version in the signature message of OP_CHECKMLDSA
+MLDSA_KEY_VERSION = 3
+
 OP_INVALIDOPCODE = CScriptOp(0xff)
 
 OPCODE_NAMES.update({

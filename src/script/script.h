@@ -214,6 +214,10 @@ enum opcodetype
     // Everywhere else this byte is OP_SUBSTR, or OP_SUCCESS127 in a Taproot leaf.
     OP_CHECKSLHDSA = OP_SUBSTR,
 
+    // ML-DSA-44 signature check, defined only in P2MR leaves while SCRIPT_VERIFY_MLDSA is set (an
+    // experiment, off by default). Everywhere else this byte is OP_LEFT, or OP_SUCCESS128 in a Taproot leaf.
+    OP_CHECKMLDSA = OP_LEFT,
+
     OP_INVALIDOPCODE = 0xff,
 };
 

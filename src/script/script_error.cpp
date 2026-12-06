@@ -125,6 +125,12 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Invalid SLH-DSA signature";
         case SCRIPT_ERR_SIG_SUNSET:
             return "ECDSA and Schnorr signatures are no longer accepted";
+        case SCRIPT_ERR_MLDSA_SIG_SIZE:
+            return "Invalid ML-DSA signature size";
+        case SCRIPT_ERR_MLDSA_SIG_HASHTYPE:
+            return "Invalid ML-DSA signature hash type";
+        case SCRIPT_ERR_MLDSA_SIG:
+            return "Invalid ML-DSA signature";
         case SCRIPT_ERR_OP_CODESEPARATOR:
             return "Using OP_CODESEPARATOR in non-witness script";
         case SCRIPT_ERR_SIG_FINDANDDELETE:
