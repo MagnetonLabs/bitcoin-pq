@@ -509,6 +509,47 @@ def shrincs_verify(message, signature, ctx, pubkey):
     return fxmss_pubkey_from_sig(leaf_index, leaf_height, fxmss_signature, message_digest, pk_seed) == sf_root
 
 
+# Domain separation tag for keys that a wallet derives from a BIP 32 child key.
+DERIVATION_TAG = b"bitcoin-pq SHRINCS"
+# One-time keys of the tree a wallet's key has (DEFAULT_STRUCTURE): one at each depth 1 to 255, and a second at 255.
+WALLET_ONE_TIME_KEYS = FXMSS_HEIGHT + 1
+
+
+def derive_from_bip32_child(secret):
+    """Derive a wallet's SHRINCS key pair from the 32-byte private key of a hardened BIP 32 child.
+
+    The first 48 bytes of HMAC-SHA512(key=DERIVATION_TAG, data=secret) are the seed of
+    shrincs_keygen, with the tree DEFAULT_STRUCTURE. Returns (secret key, public key)."""
+    if len(secret) != 32:
+        raise ValueError("the child private key must be 32 bytes")
+    seed = hmac.new(DERIVATION_TAG, bytes(secret), hashlib.sha512).digest()[:SEED_SIZE]
+    return shrincs_keygen(seed, DEFAULT_STRUCTURE)
+
+
+def wallet_signature_size(index):
+    """Size of the signature a wallet's key makes with one-time key index (None: stateless)."""
+    if index is None or index >= WALLET_ONE_TIME_KEYS:
+        return SHRINCS_SL_SIGNATURE_SIZE
+    return stateful_signature_size(min(index + 1, FXMSS_HEIGHT))
+
+
+def wallet_one_time_index(sig):
+    """The one-time key a stateful signature of a wallet's key was made with, read from its bytes
+    (a hash type byte may follow). None for a stateless signature or other bytes. Not verified."""
+    if len(sig) == 0 or sig[0] == FXMSS_HEIGHT:
+        return None
+    depth = FXMSS_HEIGHT - sig[0]
+    if len(sig) not in (stateful_signature_size(depth), stateful_signature_size(depth) + 1):
+        return None
+    size = leaf_index_size(depth)
+    leaf_index = int.from_bytes(sig[1 + N:1 + N + size], 'big')
+    if leaf_index == 1:
+        return depth - 1
+    if leaf_index == 0 and depth == FXMSS_HEIGHT:
+        return FXMSS_HEIGHT
+    return None
+
+
 class Signer:
     """A signer for one key pair that keeps the counter of the stateful path.
 
@@ -594,3 +635,24 @@ class TestFrameworkSHRINCS(unittest.TestCase):
         # Three one-time keys: at depths 1, 2 and 2.
         self.assertEqual([len(signer.sign(b"m")) for _ in range(3)], [548, 564, 564])
         self.assertIsNone(signer.state_ctr)
+
+    def test_derive_from_bip32_child(self):
+        # The same vectors as src/test/shrincskey_tests.cpp.
+        for secret, pk in [
+            ("01" * 32, "f5c149344cdab852a3892586aca834ef18d4656e03aa48cfbb6fb513a731af2e526a0b44716781d7a43ab494d1f26495"),
+            ("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140", "26a2cc1c7ba816c8c4787841019ef479234ce280e25f3317825283b468bef4180bdd7b2dab298980735d91bd98ed2169"),
+            ("2b483c8355cdc225f3672038c93a23f0d4638ef7f1d9175e25f3d335443c132c", "cbc304bd7993281eed3cf92d900cb9720e8b936aa2c20dc50b1aaf875117810542f30d948aa02e4ba875f4e1aa2f233e"),
+        ]:
+            seckey, pubkey = derive_from_bip32_child(bytes.fromhex(secret))
+            self.assertEqual(pubkey.hex(), pk)
+            self.assertEqual(shrincs_pubkey_from_seckey(seckey), pubkey)
+        with self.assertRaises(ValueError):
+            derive_from_bip32_child(bytes(31))
+        seckey, pubkey = derive_from_bip32_child(bytes([1] * 32))
+        msg = bytes(range(32))
+        for index in (0, 1, 7, 8, 254, 255, 256, None):
+            sig = shrincs_sign(msg, b"", seckey, index if index is not None and index < WALLET_ONE_TIME_KEYS else None)
+            self.assertEqual(len(sig), wallet_signature_size(index))
+            expected = index if index is not None and index < WALLET_ONE_TIME_KEYS else None
+            self.assertEqual(wallet_one_time_index(sig), expected)
+            self.assertEqual(wallet_one_time_index(sig + b"\x01"), expected)
