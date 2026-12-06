@@ -153,3 +153,66 @@ SHA3_256& SHA3_256::Reset()
     std::fill(std::begin(m_state), std::end(m_state), 0);
     return *this;
 }
+
+SHAKE::SHAKE(unsigned rate) : m_rate{rate}
+{
+    assert(rate % 8 == 0 && rate < sizeof(m_state));
+}
+
+SHAKE& SHAKE::Write(std::span<const unsigned char> data)
+{
+    assert(!m_squeezing);
+    while (!data.empty()) {
+        if (m_pos % 8 == 0 && data.size() >= 8) {
+            // A whole lane. The rate is a multiple of 8, so the lane lies inside it.
+            m_state[m_pos / 8] ^= ReadLE64(data.data());
+            m_pos += 8;
+            data = data.subspan(8);
+        } else {
+            m_state[m_pos / 8] ^= uint64_t{data[0]} << (8 * (m_pos % 8));
+            ++m_pos;
+            data = data.subspan(1);
+        }
+        if (m_pos == m_rate) {
+            KeccakF(m_state);
+            m_pos = 0;
+        }
+    }
+    return *this;
+}
+
+SHAKE& SHAKE::Squeeze(std::span<unsigned char> output)
+{
+    if (!m_squeezing) {
+        // Domain separation bits 1111 for SHAKE, then the pad10*1 rule (FIPS 202, Sections 5.1 and 6.2).
+        m_state[m_pos / 8] ^= uint64_t{0x1f} << (8 * (m_pos % 8));
+        m_state[(m_rate - 1) / 8] ^= uint64_t{0x80} << (8 * ((m_rate - 1) % 8));
+        KeccakF(m_state);
+        m_pos = 0;
+        m_squeezing = true;
+    }
+    while (!output.empty()) {
+        if (m_pos == m_rate) {
+            KeccakF(m_state);
+            m_pos = 0;
+        }
+        if (m_pos % 8 == 0 && output.size() >= 8) {
+            WriteLE64(output.data(), m_state[m_pos / 8]);
+            m_pos += 8;
+            output = output.subspan(8);
+        } else {
+            output[0] = static_cast<unsigned char>(m_state[m_pos / 8] >> (8 * (m_pos % 8)));
+            ++m_pos;
+            output = output.subspan(1);
+        }
+    }
+    return *this;
+}
+
+SHAKE& SHAKE::Reset()
+{
+    m_pos = 0;
+    m_squeezing = false;
+    std::fill(std::begin(m_state), std::end(m_state), 0);
+    return *this;
+}
