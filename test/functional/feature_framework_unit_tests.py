@@ -23,6 +23,7 @@ TEST_FRAMEWORK_MODULES = [
     "crypto.ellswift",
     "extendedkey",
     "key",
+    "mldsa",
     "messages",
     "crypto.muhash",
     "crypto.poly1305",

@@ -67,6 +67,7 @@ add_executable(test_bitcoin
   miner_tests.cpp
   miniminer_tests.cpp
   miniscript_tests.cpp
+  mldsa_tests.cpp
   minisketch_tests.cpp
   multisig_tests.cpp
   bip328_tests.cpp
@@ -161,6 +162,10 @@ target_json_data_sources(test_bitcoin
   data/key_io_valid.json
   data/script_tests.json
   data/sighash.json
+  data/mldsa_44_edge.json
+  data/mldsa_44_keygen.json
+  data/mldsa_44_siggen.json
+  data/mldsa_44_sigver.json
   data/slhdsa_sha2_128s_keygen.json
   data/slhdsa_sha2_128s_siggen.json
   data/slhdsa_sha2_128s_sigver.json
