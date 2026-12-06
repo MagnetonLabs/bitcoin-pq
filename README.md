@@ -6,7 +6,11 @@ post-quantum signature support as a soft-fork-style extension. It keeps the
 existing chain, transaction history and supply rules unchanged.
 
 - The post-quantum rules are **experimental** and are **not active on mainnet,
-  testnet or signet**. They are only active on regtest.
+  testnet or signet**. They are active on regtest and on the pqsignet test
+  network.
+- [contrib/pqsignet/README.md](contrib/pqsignet/README.md) describes pqsignet, a
+  test network with the post-quantum rules active from block 1. It is not online
+  yet.
 - The fork also has the sunset rules of BIP 361 for regtest, off by default; their
   Phase B is a freeze of ECDSA and Schnorr spends, without the rescue protocol of
   the BIP.
