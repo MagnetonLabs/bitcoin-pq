@@ -48,6 +48,8 @@ Other options
 
 The --debug and --quiet options are available to control how noisy the signet miner's output is. Note that the --debug, --quiet and --cli parameters must all appear before the subcommand (generate, calibrate, etc) if used.
 
+The --chain option, which must also appear before the subcommand, names the chain bitcoin-cli is called for: with the default, signet, the miner passes -signet, and with any other name, such as pqsignet, it passes -chain=<name>.
+
 Instead of specifying --ongoing, you can specify --max-blocks=N to mine N blocks and stop.
 
 The --set-block-time option is available to manually move timestamps forward or backward (subject to the rules that blocktime must be greater than mediantime, and dates can't be more than two hours in the future). It can only be used when mining a single block (ie, not when using --ongoing or --max-blocks greater than 1).

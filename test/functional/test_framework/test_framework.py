@@ -981,7 +981,10 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         Create an empty blockchain and num_nodes wallets.
         Useful if a test case wants complete control over initialization."""
         for i in range(self.num_nodes):
-            initialize_datadir(self.options.tmpdir, i, self.chain, self.disable_autoconnect)
+            # A node can be on another chain than the test's, given as "chain" in extra_init.
+            # This needs setup_clean_chain = True: the cached path (_initialize_chain) ignores it.
+            chain = self.extra_init[i].get("chain", self.chain) if self.extra_init else self.chain
+            initialize_datadir(self.options.tmpdir, i, chain, self.disable_autoconnect)
 
     def skip_if_no_py3_zmq(self):
         """Attempt to import the zmq package and skip the test if the import fails."""

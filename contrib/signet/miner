@@ -527,8 +527,8 @@ def do_calibrate(args):
     print("nbits=%08x for %ds average mining time" % (target_to_nbits(want_targ), want_time))
     return 0
 
-def bitcoin_cli(basecmd, args, **kwargs):
-    cmd = basecmd + ["-signet"] + args
+def bitcoin_cli(basecmd, chain, args, **kwargs):
+    cmd = basecmd + (["-signet"] if chain == "signet" else [f"-chain={chain}"]) + args
     logging.debug("Calling bitcoin-cli: %r", cmd)
     out = subprocess.run(cmd, stdout=subprocess.PIPE, **kwargs, check=True).stdout
     if isinstance(out, bytes):
@@ -538,6 +538,7 @@ def bitcoin_cli(basecmd, args, **kwargs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", default="bitcoin-cli", type=str, help="bitcoin-cli command")
+    parser.add_argument("--chain", default="signet", type=str, help="Chain to pass to bitcoin-cli (default=signet)")
     parser.add_argument("--debug", action="store_true", help="Print debugging info")
     parser.add_argument("--quiet", action="store_true", help="Only print warnings/errors")
 
@@ -582,7 +583,7 @@ def main():
 
     args = parser.parse_args(sys.argv[1:])
 
-    args.bcli = lambda *a, input=b"", **kwargs: bitcoin_cli(shlex.split(args.cli), list(a), input=input, **kwargs)
+    args.bcli = lambda *a, input=b"", **kwargs: bitcoin_cli(shlex.split(args.cli), args.chain, list(a), input=input, **kwargs)
 
     if hasattr(args, "address") and hasattr(args, "descriptor"):
         args.derived_addresses = {}

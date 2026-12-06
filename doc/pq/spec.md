@@ -1098,6 +1098,40 @@ testnet4 and regtest the two options are ignored, as in v32.1.
 `getblockchaininfo` and `getmininginfo` give `signet_challenge`, and `getblocktemplate` gives it and
 must be called with the `signet` rule, as on signet. Their `chain` field is `pqsignet`.
 
+### What a node accepts and refuses
+
+A node on `pqsignet` (in the test, one given a 1-of-2 challenge of its own with
+`-signetchallenge`, of the same shape as the network's challenge):
+
+* accepts a block whose coinbase carries a signature by either key of a 1-of-2 challenge, the
+  second key alone included. `contrib/signet/miner --chain=pqsignet` makes such blocks; with
+  `--chain` other than `signet` the tool calls `bitcoin-cli` with `-chain=<name>` instead of
+  `-signet`.
+* refuses a block without a signature, and a block signed by a key that is not in the challenge:
+  `submitblock` answers `bad-signet-blksig`.
+* refuses block 1 of the default signet with `bad-signet-blksig` too, because the signature is
+  checked before the previous block is looked up; a node of the default signet answers the same for
+  block 1 of a `pqsignet` network. `submitheader` with the header of either block is refused by the
+  node of the other network with "Must submit previous header (<hash>) first", where `<hash>` is
+  the genesis block of the network the header belongs to.
+* ends a v1 connection with a node of the default signet at the first message, in either direction.
+  The receiving node logs "Header error: Wrong MessageStart <message start> received" with the
+  message start of the other network, and neither node keeps the other as a peer.
+* completes neither the v2 (BIP 324) handshake nor the version handshake over a v2 connection with
+  a node of the default signet, in either direction. While the connection is open both nodes list
+  the peer with transport `detecting`, version 0 and no user agent, and neither chain changes. A
+  node ends the connection after `-peertimeout` (60 seconds by default) and logs "V2 handshake
+  timeout, disconnecting peer=<id>". It ends earlier when the bytes it receives after the other
+  node's public key reach 4,111 without the garbage terminator it expects (BIP 324 allows up to
+  4,095 bytes of garbage, of a random length, and a 16-byte terminator); the node then logs "V2
+  transport error: missing garbage terminator, peer=<id>".
+* reads the `[pqsignet]` section of the config file and not the `[signet]` section, and keeps its
+  data in `pqsignet/`. A `signet/` folder in the same data directory stays unchanged, file for file.
+* lets a wallet move coins from `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses to a
+  `tb1z...` P2MR address with `createwalletdescriptor "p2mr"` and `migratetop2mr {"dry_run":
+  false}`, and with `-p2mrspend=slhdsa` spend a migrated coin through the SLH-DSA leaf, with a
+  7,856-byte signature in the witness.
+
 ### Decisions
 
 | # | Decision | Reason | Cost |
@@ -1130,3 +1164,4 @@ must be called with the `signet` rule, as on signet. Their `chain` field is `pqs
 | What | Where |
 |---|---|
 | The name and `-chain=pqsignet`, no `-pqsignet` option, the `[pqsignet]` section of the config file; the genesis block and its hash, the challenge, the message start and the network it maps to, the ports and the data folder; the consensus numbers, address and key prefixes, headers-sync parameters and the absence of fixed seeds, snapshots, minimum chain work, assumed-valid block and transaction statistics; `pq` active and `pqsunset` not, for block 1 and block 1,000; `pq` and `pqsunset` never active on main, testnet3, testnet4 and signet up to two periods with every block signalling; `-vbparams` for both deployments, the two phase options and the parameters of a caller refused; another challenge gives another message start with `pq` active, and `-signetseednode` replaces the seeds; the two signet options leave main unchanged; a block signed by either key of a 1-of-2 challenge is valid, unsigned, signed by a third key, changed after signing or checked against the default challenge it is not; a snapshot made for `pqsignet` is refused on main with the error that names both networks, and one made for another challenge with the error for an unrecognized network | `src/test/pqsignet_tests.cpp` |
+| A signed chain of 110 blocks made with `contrib/signet/miner --chain=pqsignet` and followed by a second node, with a 1-of-2 challenge made in the test; a block signed by the second key alone accepted; an unsigned block and a block signed by a third key refused with `bad-signet-blksig`; `chain` and `signet_challenge` in `getblockchaininfo`, `getmininginfo` and `getblocktemplate`; `pq` active and `pqsunset` not in `getdeploymentinfo`; `-vbparams=pq:...` refused at startup; coins on the four older address types moved to P2MR by `migratetop2mr` and one spent with an SLH-DSA signature; a default signet node disconnected at the first message over v1, and over v2 left without a handshake until `-peertimeout` ends the connection, in both directions; neither network accepting the other's block 1 or its header; the `[pqsignet]` section read and `[signet]` not; `pqsignet/` used and `signet/` in the same data directory unchanged | `test/functional/feature_pqsignet.py` |
