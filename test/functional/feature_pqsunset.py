@@ -116,10 +116,11 @@ class PQSunsetTest(BitcoinTestFramework):
         # The coins of the test are P2MR outputs spent through an OP_TRUE leaf, which the mempool
         # accepts only with -acceptnonstdtxn. The sunset rules apply with it as without it.
         phase_b = [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B - PHASE_A}", "-acceptnonstdtxn=1"]
+        # Nodes 0 and 2 cross the phase boundaries and log why the mempool removes transactions there.
         self.extra_args = [
-            [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}", "-acceptnonstdtxn=1"],
+            [PQSUNSET_ON, f"-pqsunsetphasea={PHASE_A}", f"-pqsunsetphaseb={PHASE_B_DELAY}", "-acceptnonstdtxn=1", "-debug=validation"],
             ["-acceptnonstdtxn=1"],
-            phase_b,
+            phase_b + ["-debug=validation"],
             ["-acceptnonstdtxn=1"],
             phase_b + [PQ_OFF],
             [PQSUNSET_ON, "-pqsunsetphasea=0", f"-pqsunsetphaseb={PHASE_B_DELAY}"],
@@ -321,8 +322,9 @@ class PQSunsetTest(BitcoinTestFramework):
         for txid in (legacy_tx.txid_hex, child, kept_tx.txid_hex):
             assert txid in mempool
 
-        self.log.info("A block that makes the next block Phase A removes it and its descendants from the mempool")
-        block_hash = self.generateblock(node, p2mr_descriptor, [], sync_fun=self.no_op)["hash"]
+        self.log.info("A block that makes the next block Phase A removes it and its descendants from the mempool, with the reason reorg")
+        with node.assert_debug_log(self.removed_for_reorg(node, [legacy_tx.txid_hex, child])):
+            block_hash = self.generateblock(node, p2mr_descriptor, [], sync_fun=self.no_op)["hash"]
         self.submit_to_both(block_hash)
         assert_equal(node.getblockcount(), PHASE_A - 1)
         mempool = node.getrawmempool()
@@ -392,6 +394,10 @@ class PQSunsetTest(BitcoinTestFramework):
         mempool = node_off.getrawmempool()
         assert legacy_tx.txid_hex in mempool
         assert child in mempool
+
+    def removed_for_reorg(self, node, txids):
+        """The log lines of the removal of mempool transactions with the reason reorg."""
+        return [f"TransactionRemovedFromMempool: txid={txid} wtxid={node.getmempoolentry(txid)['wtxid']} reason=reorg" for txid in txids]
 
     def test_genesis_outside_phases(self):
         self.log.info("The genesis block is in no phase: with a Phase A delay of 0, -reindex accepts the chain again")
@@ -573,8 +579,11 @@ class PQSunsetTest(BitcoinTestFramework):
         while node.getblockcount() < COINBASE_MATURITY:
             self.accept(self.build_block(node))
         self.accept(self.build_block(node, [fund(1, not_pq)]))
-        while node.getblockcount() < PHASE_A - 1:
+        while node.getblockcount() < PHASE_A - 2:
             self.accept(self.build_block(node))
+        # A P2WPKH coin for the spend in the last block before Phase B.
+        last_coin = self.spend_coinbase_to(5, [CTxOut(COIN, key_to_p2wpkh_script(self.pubkey)), self.tree.scriptPubKey])
+        self.accept(self.build_block(node, [last_coin]))
         self.accept(self.build_block(node, [fund(2, pq)]))
         assert_equal(node.getblockcount(), PHASE_A)
         while node.getblockcount() < PHASE_B - 2:
@@ -588,10 +597,15 @@ class PQSunsetTest(BitcoinTestFramework):
             node.sendrawtransaction(tx.serialize().hex())
         assert_equal(set(node.getrawmempool()), {p2wpkh.txid_hex, slhdsa_spend.txid_hex})
 
-        self.log.info("A block that makes the next block the first one of Phase B empties the mempool")
-        block_hash = self.generateblock(node, p2mr_descriptor, [], sync_fun=self.no_op)["hash"]
+        self.log.info("A block that makes the next block the first one of Phase B empties the mempool, with the reason reorg")
+        self.log.info("- the last block before Phase B holds a spend with an ECDSA signature")
+        last_spend = self.spend_p2wpkh(node, last_coin)
+        self.last_spend_txid = node.decoderawtransaction(last_spend)["txid"]
+        with node.assert_debug_log(self.removed_for_reorg(node, [p2wpkh.txid_hex, slhdsa_spend.txid_hex])):
+            block_hash = self.generateblock(node, p2mr_descriptor, [last_spend], sync_fun=self.no_op)["hash"]
         self.submit_to_both(block_hash)
         assert_equal(node.getblockcount(), PHASE_B - 1)
+        assert_equal(node.getblock(block_hash)["tx"][1:], [self.last_spend_txid])
         assert_equal(node.getrawmempool(), [])
         assert_equal(node.getblocktemplate({"rules": ["segwit", "pqsunset"]})["transactions"], [])
         assert "PQ_SUNSET" not in node.getdeploymentinfo()["script_flags"]
@@ -630,15 +644,15 @@ class PQSunsetTest(BitcoinTestFramework):
             n.invalidateblock(n.getblockhash(PHASE_B - 2))
             assert_equal(n.getblockcount(), PHASE_B - 3)
         fork = node.getbestblockhash()
-        self.log.info("- the spends of the disconnected block return to the mempool, which keeps what it had")
-        assert_equal(set(node.getrawmempool()), {txs[name].txid_hex for name in kept} | {in_mempool.txid_hex})
+        self.log.info("- the spends of the disconnected blocks return to the mempool, which keeps what it had")
+        assert_equal(set(node.getrawmempool()), {txs[name].txid_hex for name in kept} | {in_mempool.txid_hex, self.last_spend_txid})
         self.log.info("- the P2WPKH spend is mined two blocks before Phase B")
         returning = self.spend_coinbase_to(4, [self.tree.scriptPubKey])
         self.accept(self.build_block(node, [p2wpkh, returning]))
         assert_equal(node.getblockcount(), PHASE_B - 2)
         self.log.info("- and the mempool accepts a P2PKH spend for the next block")
         node.sendrawtransaction(hexes["P2PKH"])
-        assert_equal(set(node.getrawmempool()), {txs[name].txid_hex for name in kept} | {in_mempool.txid_hex, txs["P2PKH"].txid_hex})
+        assert_equal(set(node.getrawmempool()), {txs[name].txid_hex for name in kept} | {in_mempool.txid_hex, txs["P2PKH"].txid_hex, self.last_spend_txid})
 
         self.log.info("After a reorg into Phase B, the mempool is emptied and only valid transactions of disconnected blocks return")
         first = self.build_block(node, parent=fork, coinbase_script=CScript([OP_RETURN, b"competing"]))

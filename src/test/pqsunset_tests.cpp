@@ -366,6 +366,7 @@ BOOST_AUTO_TEST_CASE(pqsunset_needs_pq)
     // With pq off, the sunset rules never apply (E5).
     const auto params{RegTest({"-vbparams=pqsunset:-1:9223372036854775807", "-vbparams=pq:-2:9223372036854775807", "-pqsunsetphasea=10", "-pqsunsetphaseb=5"})};
     BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
+    BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime == Consensus::BIP9Deployment::ALWAYS_ACTIVE);
     const auto phases{Phases(*params, 40)};
     const auto expected{Expected(40, 40, 40)};
     BOOST_CHECK_EQUAL_COLLECTIONS(phases.begin(), phases.end(), expected.begin(), expected.end());
@@ -548,13 +549,14 @@ BOOST_AUTO_TEST_CASE(pqsunset_flag_fails_signatures)
     // Witness v0 scripts.
     CheckSunsetFails("P2WPKH", SignedSpend("wpkh(" + A + ")"));
     CheckSunsetFails("P2WSH 1-of-2 OP_CHECKMULTISIG", SignedSpend("wsh(multi(1," + A + "," + PB + "))"));
-    CheckSunsetFails("P2WSH OP_CHECKSIGVERIFY", SignedSpend("wsh(and_v(v:pk(" + A + "),pk(" + B + ")))"));
-    CheckSunsetFails("P2WSH OP_CHECKMULTISIGVERIFY", SignedSpend("wsh(and_v(v:multi(1," + A + "," + PB + "),pk(" + C + ")))"));
+    // The VERIFY scripts end in OP_1, so the opcode under test checks the only signature.
+    CheckSunsetFails("P2WSH OP_CHECKSIGVERIFY", SignedSpend("wsh(and_v(v:pk(" + A + "),1))"));
+    CheckSunsetFails("P2WSH OP_CHECKMULTISIGVERIFY", SignedSpend("wsh(and_v(v:multi(1," + A + "," + PB + "),1))"));
 
     // Taproot: the key path, and tapscript.
     CheckSunsetFails("P2TR key path", SignedSpend("tr(" + A + ")"));
     CheckSunsetFails("P2TR script path OP_CHECKSIG", SignedSpend("tr(" + NUMS + ",pk(" + A + "))"));
-    CheckSunsetFails("P2TR script path OP_CHECKSIGVERIFY", SignedSpend("tr(" + NUMS + ",and_v(v:pk(" + A + "),pk(" + B + ")))"));
+    CheckSunsetFails("P2TR script path OP_CHECKSIGVERIFY", SignedSpend("tr(" + NUMS + ",and_v(v:pk(" + A + "),1))"));
     // `<XA> OP_CHECKSIG <B> OP_CHECKSIGADD 1 OP_NUMEQUAL` with an empty signature for XA, which is
     // allowed, and a signature for B, which OP_CHECKSIGADD checks.
     const Spend checksigadd{SignedSpend("tr(" + NUMS + ",multi_a(1," + XA + "," + B + "))")};

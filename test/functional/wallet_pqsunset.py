@@ -260,10 +260,10 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         assert_equal(len(self.frozen.listunspent()), 4)
 
         self.log.info("A PSBT that spends a P2MR coin gets a Schnorr signature, not finalized, before Phase B")
-        # A coin of the wallet "mr", which spends nothing in part 2, so that the coin is still there in Phase B.
+        # A coin of the wallet "mr", locked so that its other payments leave it for Phase B.
         coin = [coin for coin in self.mr.listunspent() if is_p2mr(coin["address"]) and coin["amount"] >= 2][0]
         # The fee rate pays for the larger witness of the SLH-DSA leaf as well.
-        funded = self.mr.walletcreatefundedpsbt([{"txid": coin["txid"], "vout": coin["vout"]}], [{self.mr.getnewaddress(): Decimal("1")}], 0, {"fee_rate": 50})
+        funded = self.mr.walletcreatefundedpsbt([{"txid": coin["txid"], "vout": coin["vout"]}], [{self.mr.getnewaddress(): Decimal("1")}], 0, {"fee_rate": 50, "lockUnspents": True})
         partial = self.mr.walletprocesspsbt(psbt=funded["psbt"], finalize=False)
         assert not partial["complete"]
         (signature,) = node.decodepsbt(partial["psbt"])["inputs"][0]["taproot_script_path_sigs"]
@@ -275,7 +275,15 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.pending = self.frozen.send(outputs=[{self.destination: Decimal("1")}], inputs=[self.legacy], add_inputs=False)["txid"]
         assert_equal(node.getrawmempool(), [self.pending])
 
-        self.log.info("A block without it makes the next block the first of Phase B: the mempool is emptied")
+        self.log.info("A payment from P2MR coins then still signs through the Schnorr leaf and pays for that leaf")
+        self.p2mr_pending = self.mr.sendtoaddress(address=self.destination, amount=Decimal("1"), fee_rate=FEE_RATE)
+        tx = self.mr.gettransaction(txid=self.p2mr_pending, verbose=True)
+        for txin in tx["decoded"]["vin"]:
+            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SCHNORR_SIGNATURE_SIZE)
+        assert -tx["fee"] * COIN <= FEE_RATE * (tx["decoded"]["vsize"] + 1), (tx["fee"], tx["decoded"]["vsize"])
+        assert_equal(set(node.getrawmempool()), {self.pending, self.p2mr_pending})
+
+        self.log.info("A block without them makes the next block the first of Phase B: the mempool is emptied")
         self.generateblock(node, self.miner_address, [], sync_fun=self.no_op)
         assert_equal(node.getblockcount(), PHASE_B - 1)
         assert_equal(node.getrawmempool(), [])
@@ -289,12 +297,24 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         for txin in tx["decoded"]["vin"]:
             assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
 
-        self.log.info("Its fee is at least the fee rate times its size, and it is mined in the first block of Phase B")
+        self.log.info("Its fee is at least the fee rate times its size")
         entry = node.getmempoolentry(txid)
         assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
+
+        self.log.info("bumpfee replaces the dropped payment from P2MR coins with one through the SLH-DSA leaf")
+        bumped = self.mr.bumpfee(self.p2mr_pending, {"fee_rate": 2 * FEE_RATE})["txid"]
+        tx = self.mr.gettransaction(txid=bumped, verbose=True)
+        for txin in tx["decoded"]["vin"]:
+            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
+        entry = node.getmempoolentry(bumped)
+        assert entry["fees"]["base"] * COIN >= 2 * FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
+
+        self.log.info("Both are mined in the first block of Phase B")
         self.mine()
         assert_equal(node.getblockcount(), PHASE_B)
         assert_equal(self.frozen.gettransaction(txid)["confirmations"], 1)
+        assert_equal(self.mr.gettransaction(bumped)["confirmations"], 1)
+
 
     def test_frozen_coin_in_phase_b(self):
         node = self.nodes[0]
