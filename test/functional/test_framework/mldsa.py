@@ -12,6 +12,7 @@ come from Python's hashlib. Only the ML-DSA-44 parameter set and the pure
 WARNING: This code is slow and not constant time. Do not use for anything but tests."""
 
 import hashlib
+import hmac
 import json
 import os
 import unittest
@@ -525,6 +526,20 @@ def _formatted(m, ctx):
 
 def keygen(seed):
     """ML-DSA.KeyGen (Algorithm 1) with the 32 random bytes xi given. Returns (pk, sk)."""
+    return keygen_internal(seed)
+
+
+DERIVATION_TAG = b"bitcoin-pq ML-DSA-44"
+
+
+def derive_from_bip32_child(secret):
+    """Derive an ML-DSA-44 key pair from the 32-byte private key of a hardened BIP 32 child.
+
+    The first 32 bytes of HMAC-SHA512(key=DERIVATION_TAG, data=secret) are the seed xi of
+    ML-DSA.KeyGen_internal. Returns (pk, sk) as keygen_internal does."""
+    if len(secret) != 32:
+        raise ValueError("the child private key must be 32 bytes")
+    seed = hmac.new(DERIVATION_TAG, bytes(secret), hashlib.sha512).digest()[:32]
     return keygen_internal(seed)
 
 

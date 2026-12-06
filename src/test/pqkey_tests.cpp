@@ -4,6 +4,7 @@
 
 #include <pqkey.h>
 
+#include <crypto/mldsa.h>
 #include <crypto/sha256.h>
 #include <crypto/slhdsa.h>
 #include <key.h>
@@ -154,6 +155,129 @@ BOOST_AUTO_TEST_CASE(pubkey_bytes_order_and_serialization)
     BOOST_CHECK(stream.empty());
     // A short stream is an error.
     DataStream truncated{std::span{high}.first(31)};
+    BOOST_CHECK_THROW(truncated >> read, std::ios_base::failure);
+}
+
+//! SHA-256 of an ML-DSA public key, in hex: the vectors below name a key of 1,312 bytes by it.
+std::string MLDSAKeyDigest(const MLDSAPubKey& pubkey)
+{
+    uint256 digest;
+    CSHA256().Write(pubkey.Bytes().data(), pubkey.Bytes().size()).Finalize(digest.begin());
+    return HexStr(digest);
+}
+
+BOOST_AUTO_TEST_CASE(mldsa_derivation_vectors)
+{
+    // Computed by derive_from_bip32_child in test/functional/test_framework/mldsa.py: the SHA-256
+    // of the 1,312-byte public key, and its first 16 bytes.
+    const std::vector<std::tuple<std::string, std::string, std::string>> vectors{
+        {ONES, "a6e9d9a03bd5a0936f5b18163b01e8adbf47f02f9cae4f92d369e8b65fc52ee7", "c304f6f3f0ff110eecc7448765aa1b58"},
+        {LARGEST, "1463238e3f12de933ce65e2f17cb4b028695cd3f9615e3c85d5df739182410d8", "3d0f1f44e5aaa7855e647722b5f0a9e8"},
+        {HASHED, "c9393b70bebcb1e0abf479b773e9d324179b941df02b02498271d04dfd6a0a4e", "acc32c012672e644bc2c06425bbe8a2d"},
+    };
+    for (const auto& [secret, digest, first] : vectors) {
+        const MLDSAKey key{MLDSAKey::FromBIP32Child(Child(secret))};
+        BOOST_REQUIRE(key.IsValid());
+        const MLDSAPubKey pubkey{key.GetPubKey()};
+        BOOST_CHECK_EQUAL(pubkey.Bytes().size(), mldsa::PUBLIC_KEY_SIZE);
+        BOOST_CHECK_EQUAL(MLDSAKeyDigest(pubkey), digest);
+        BOOST_CHECK_EQUAL(HexStr(pubkey.Bytes().first(16)), first);
+    }
+    BOOST_CHECK_EQUAL(MLDSA_DERIVATION_TAG, "bitcoin-pq ML-DSA-44");
+    // The seed of the first vector, HMAC-SHA512(tag, 01 x 32)[0:32]: key generation from it gives
+    // the same public key.
+    const auto seed{ParseHex("f2629e5cce8396e92fcc80ec6f259c543edbf7c7dc767193403a45690954cb64")};
+    std::array<uint8_t, mldsa::SECRET_KEY_SIZE> sk;
+    std::array<uint8_t, mldsa::PUBLIC_KEY_SIZE> pk;
+    mldsa::KeyGenInternal(std::span<const uint8_t, mldsa::SEED_SIZE>{seed}, sk, pk);
+    BOOST_CHECK(std::ranges::equal(pk, MLDSAKey::FromBIP32Child(Child(ONES)).GetPubKey().Bytes()));
+}
+
+BOOST_AUTO_TEST_CASE(mldsa_sign_and_verify)
+{
+    const MLDSAKey key{MLDSAKey::FromBIP32Child(Child(ONES))};
+    const MLDSAPubKey pubkey{key.GetPubKey()};
+    const uint256 sighash{CountingHash()};
+
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(key.Sign(sighash, sig));
+    BOOST_CHECK_EQUAL(sig.size(), mldsa::SIGNATURE_SIZE);
+    // What consensus checks: FIPS 204 ML-DSA.Verify with an empty context string.
+    BOOST_CHECK(mldsa::Verify(sighash, sig, pubkey.Bytes()));
+    BOOST_CHECK(!mldsa::Verify(uint256::ONE, sig, pubkey.Bytes()));
+    BOOST_CHECK(!mldsa::Verify(sighash, sig, MLDSAKey::FromBIP32Child(Child(HASHED)).GetPubKey().Bytes()));
+
+    // The deterministic variant: the signature that the Python implementation makes for the same
+    // key and message (its SHA-256, and its first bytes).
+    uint256 digest;
+    CSHA256().Write(sig.data(), sig.size()).Finalize(digest.begin());
+    BOOST_CHECK_EQUAL(HexStr(digest), "9bdb177c637d4d0a3175314ada69d4d32a18f6ddb06d171b3340c3bf4b34a3a5");
+    BOOST_CHECK_EQUAL(HexStr(std::span{sig}.first(16)), "806d734660498d46efa7a2b2f8546a3b");
+
+    // Signing replaces what the vector held.
+    std::vector<unsigned char> again(3, 0x55);
+    BOOST_REQUIRE(key.Sign(sighash, again));
+    BOOST_CHECK(again == sig);
+}
+
+BOOST_AUTO_TEST_CASE(mldsa_children_differ)
+{
+    std::set<MLDSAPubKey> pubkeys;
+    for (const auto& secret : {ONES, LARGEST, HASHED}) {
+        const CKey child{Child(secret)};
+        const MLDSAPubKey pubkey{MLDSAKey::FromBIP32Child(child).GetPubKey()};
+        BOOST_CHECK(pubkey == MLDSAKey::FromBIP32Child(child).GetPubKey());
+        // Not the SLH-DSA key of the same child.
+        BOOST_CHECK(!std::ranges::equal(pubkey.Bytes().first(SLHDSAPubKey::SIZE), SLHDSAKey::FromBIP32Child(child).GetPubKey().Bytes()));
+        pubkeys.insert(pubkey);
+    }
+    BOOST_CHECK_EQUAL(pubkeys.size(), 3U);
+}
+
+BOOST_AUTO_TEST_CASE(mldsa_invalid_keys)
+{
+    const MLDSAKey none;
+    BOOST_CHECK(!none.IsValid());
+    std::vector<unsigned char> sig(5, 0x55);
+    BOOST_CHECK(!none.Sign(CountingHash(), sig));
+    BOOST_CHECK(sig == std::vector<unsigned char>(5, 0x55));
+
+    BOOST_CHECK(!MLDSAKey::FromBIP32Child(CKey{}).IsValid());
+
+    // A copy signs as the original does, and outlives it.
+    std::vector<unsigned char> expected, got;
+    MLDSAKey copy;
+    {
+        const MLDSAKey key{MLDSAKey::FromBIP32Child(Child(HASHED))};
+        BOOST_REQUIRE(key.Sign(CountingHash(), expected));
+        copy = key;
+    }
+    BOOST_REQUIRE(copy.IsValid());
+    BOOST_CHECK(copy.GetPubKey() == MLDSAKey::FromBIP32Child(Child(HASHED)).GetPubKey());
+    BOOST_REQUIRE(copy.Sign(CountingHash(), got));
+    BOOST_CHECK(got == expected);
+}
+
+BOOST_AUTO_TEST_CASE(mldsa_pubkey_serialization)
+{
+    std::array<uint8_t, MLDSAPubKey::SIZE> low{}, high{};
+    low[MLDSAPubKey::SIZE - 1] = 1;
+    high[0] = 1;
+    const MLDSAPubKey a{low}, b{high};
+    BOOST_CHECK(a < b);
+    BOOST_CHECK(a != b);
+    const std::array<uint8_t, MLDSAPubKey::SIZE> zero{};
+    BOOST_CHECK(MLDSAPubKey{} == MLDSAPubKey{zero});
+
+    // 1,312 bytes, without a length.
+    DataStream stream;
+    stream << b;
+    BOOST_CHECK_EQUAL(stream.size(), MLDSAPubKey::SIZE);
+    MLDSAPubKey read;
+    stream >> read;
+    BOOST_CHECK(read == b);
+    BOOST_CHECK(stream.empty());
+    DataStream truncated{std::span{high}.first(MLDSAPubKey::SIZE - 1)};
     BOOST_CHECK_THROW(truncated >> read, std::ios_base::failure);
 }
 
