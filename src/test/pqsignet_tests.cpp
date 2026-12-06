@@ -151,7 +151,7 @@ BOOST_FIXTURE_TEST_SUITE(pqsignet_tests, BasicTestingSetup)
 //! (a) The name of the network, how it is chosen and its config file section.
 BOOST_AUTO_TEST_CASE(pqsignet_name)
 {
-    BOOST_CHECK(ChainTypeFromString("pqsignet") == ChainType::PQSIGNET);
+    BOOST_REQUIRE(ChainTypeFromString("pqsignet") == ChainType::PQSIGNET);
     BOOST_CHECK_EQUAL(ChainTypeToString(ChainType::PQSIGNET), "pqsignet");
     BOOST_CHECK_EQUAL(ChainTypeToString(*ChainTypeFromString("pqsignet")), "pqsignet");
 
@@ -169,13 +169,19 @@ BOOST_AUTO_TEST_CASE(pqsignet_name)
     BOOST_CHECK(!no_flag.ParseParameters(flag_argv.size(), flag_argv.data(), error));
     BOOST_CHECK_EQUAL(error, "Invalid parameter -pqsignet");
 
-    // The config file section is [pqsignet]; [signet] does not apply to it.
-    ConfigArgsManager config;
-    config.AddArg("-port", "", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::OPTIONS);
-    BOOST_REQUIRE(config.ReadConfigString("[signet]\nport=1\n[pqsignet]\nport=2\n"));
-    BOOST_CHECK(config.GetUnrecognizedSections().empty());
-    config.SelectConfigNetwork("pqsignet");
-    BOOST_CHECK_EQUAL(config.GetArg("-port", ""), "2");
+    // The config file section is [pqsignet]; [signet] does not apply to it. -dbcache is set in
+    // [signet] only, and is seen by signet but not by pqsignet.
+    const std::string conf{"[signet]\nport=1\ndbcache=5\n[pqsignet]\nport=2\n"};
+    for (const std::string network : {"pqsignet", "signet"}) {
+        ConfigArgsManager config;
+        config.AddArg("-port", "", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::OPTIONS);
+        config.AddArg("-dbcache", "", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+        BOOST_REQUIRE(config.ReadConfigString(conf));
+        BOOST_CHECK(config.GetUnrecognizedSections().empty());
+        config.SelectConfigNetwork(network);
+        BOOST_CHECK_EQUAL(config.GetArg("-port", ""), network == "pqsignet" ? "2" : "1");
+        BOOST_CHECK_EQUAL(config.GetArg("-dbcache", "none"), network == "pqsignet" ? "none" : "5");
+    }
 }
 
 //! (b) The default parameters.

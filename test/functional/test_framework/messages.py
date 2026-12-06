@@ -93,6 +93,8 @@ MAGIC_BYTES = {
     "testnet4": b"\x1c\x16\x3f\x28",
     "regtest": b"\xfa\xbf\xb5\xda",
     "signet": b"\x0a\x03\xcf\x40",
+    # The public pqsignet network. A node given its own -signetchallenge has another value.
+    "pqsignet": b"\x12\xc7\xa0\x18",
 }
 
 def sha256(s):

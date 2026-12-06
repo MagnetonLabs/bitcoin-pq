@@ -347,7 +347,7 @@ BOOST_AUTO_TEST_CASE(pqsunset_phase_at_largest_height)
 
 BOOST_AUTO_TEST_CASE(pqsunset_kernel_options_refuse_negative_delays)
 {
-    // Callers of the kernel library set the delays without the checks of the command line.
+    // A C++ caller of CChainParams::RegTest sets the delays without the checks of the command line.
     for (const bool phase_a : {true, false}) {
         CChainParams::RegTestOptions options;
         (phase_a ? options.pq_sunset_phase_a_delay : options.pq_sunset_phase_b_delay) = -1;

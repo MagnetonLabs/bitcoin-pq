@@ -12,6 +12,7 @@ them is spent through the SLH-DSA leaf.
 
 import hashlib
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ from pathlib import Path
 
 from test_framework.descriptors import descsum_create
 from test_framework.key import ECKey
-from test_framework.messages import CTransaction, from_binary, hash256, ser_string
+from test_framework.messages import MAGIC_BYTES, CTransaction, from_binary, hash256, ser_string, tx_from_hex
 from test_framework.psbt import PSBT, PSBT_GLOBAL_UNSIGNED_TX, PSBT_IN_FINAL_SCRIPTSIG
 from test_framework.script import (
     CScript,
@@ -44,8 +45,12 @@ from test_framework.wallet_util import bytes_to_wif
 # The genesis block of pqsignet: 2026-12-06 00:00:00 UTC.
 GENESIS_TIME = 1796515200
 GENESIS_HASH = "000002cdde96f6f31755c916c475f267d3ded6a8d6fab24099e1d2a9f941d58a"
-# Every block gets an explicit time, and the nodes run on a fixed clock, so that the test does the
-# same whatever today's date is.
+# The challenge of the public network, and so its message start.
+PUBLIC_CHALLENGE = "512102579770a70cf684e72bf32d7ba571d82bf049b47af58fec6e79dec0f5d22cdda12103839a255e1529474140392c77fac444dc997043b11ce7b99115607c703d7ce75552ae"
+# Every block gets an explicit time, and the nodes run on a fixed clock. contrib/signet/miner still
+# reads the host clock: it waits with a block dated more than 1 h 55 min after it. The last block
+# here is dated about 20 minutes after the genesis time, so the test needs a host clock later than
+# 2026-12-05 22:30 UTC; from then on the date does not matter.
 BLOCK_SPACING = 10
 MOCKTIME = GENESIS_TIME + 3600
 ADDRESS_TYPES = ["legacy", "p2sh-segwit", "bech32", "bech32m"]
@@ -54,6 +59,9 @@ V1 = "-v2transport=0"
 V2 = "-v2transport=1"
 # The -peertimeout of node 2 in the v2 case (the default is 60 s).
 V2_PEER_TIMEOUT = 5
+# The fallback fee that contrib/pqsignet/README.md and bitcoind.service give the node.
+README_FALLBACK_FEE = "-fallbackfee=0.0001"
+NO_FEE_ERROR = "Fee estimation failed. Fallbackfee is disabled. Wait a few blocks or enable -fallbackfee."
 
 # Block 1 of the default signet (from feature_signet.py).
 SIGNET_BLOCK_1 = "00000020f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000f575c83235984e7dc4afc1f30944c170462e84437ab6f2d52e16878a79e4678bd1914d5fae77031eccf4070001010000000001010000000000000000000000000000000000000000000000000000000000000000ffffffff025151feffffff0200f2052a010000001600149243f727dd5343293eb83174324019ec16c2630f0000000000000000776a24aa21a9ede2f61c3f71d1defd3fa999dfa36953755c690689799962b48bebd836974e8cf94c4fecc7daa2490047304402205e423a8754336ca99dbe16509b877ef1bf98d008836c725005b3c787c41ebe46022047246e4467ad7cc7f1ad98662afcaf14c115e0095a227c7b05c5182591c23e7e01000120000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -93,8 +101,9 @@ class PQSignetTest(BitcoinTestFramework):
         self.pqsignet_args = ["-prune=550", f"-signetchallenge={self.challenge.hex()}", f"-mocktime={MOCKTIME}"]
         self.signet_args = ["-prune=550"]
         # Nodes 0 and 2 start on v1 transport for the v1 case of the cross-network test, and are
-        # restarted on v2 transport for its v2 case. Node 1 takes the framework's default.
-        self.extra_args = [self.pqsignet_args + [V1], self.pqsignet_args, self.signet_args + [V1]]
+        # restarted on v2 transport for its v2 case. Node 1 takes the framework's default, and
+        # starts without a fallback fee, as a node started without the README's options.
+        self.extra_args = [self.pqsignet_args + [V1], self.pqsignet_args + ["-fallbackfee=0"], self.signet_args + [V1]]
         # Node 2 is on the default signet.
         self.extra_init = [{}, {}, {"chain": "signet"}]
 
@@ -152,6 +161,7 @@ class PQSignetTest(BitcoinTestFramework):
         self.test_bad_blocks()
         self.test_migration()
         self.test_slhdsa_spend()
+        self.test_pq_rules_in_blocks()
         self.test_other_network()
         self.test_other_network_v2()
         self.test_data_folders()
@@ -245,8 +255,25 @@ class PQSignetTest(BitcoinTestFramework):
         assert_equal({coin["address"]: coin["amount"] for coin in wallet.listunspent()}, payments)
         assert not any(address.startswith("tb1z") for address in payments)
 
-        self.log.info("migratetop2mr moves them to a P2MR address")
+        self.log.info("Without a fallback fee migratetop2mr fails: the chain has no fee estimate")
         wallet.createwalletdescriptor("p2mr")
+        assert_raises_rpc_error(-4, NO_FEE_ERROR, wallet.migratetop2mr, {"dry_run": False})
+
+        self.log.info("The wallet's descriptors use coin type 1")
+        for descriptor in wallet.listdescriptors()["descriptors"]:
+            if "range" in descriptor:
+                origins = re.findall(r"\[[0-9a-f]{8}/([0-9]+)h/([0-9]+)h/", descriptor["desc"])
+                assert origins and all(coin_type == "1" for _, coin_type in origins), descriptor["desc"]
+
+        self.log.info("-vbparams cannot change the pq deployment on pqsignet")
+        self.stop_node(1)
+        node1.assert_start_raises_init_error(self.extra_args[1] + ["-vbparams=pq:0:1"], "Error: The pq deployment can only be changed on regtest.")
+
+        self.log.info("With the README's fallback fee migratetop2mr moves them to a P2MR address")
+        # -p2mrspend=slhdsa is for test_slhdsa_spend; it does not change how older coins are spent.
+        self.start_node(1, [arg for arg in self.extra_args[1] if arg != "-fallbackfee=0"] + [README_FALLBACK_FEE, "-p2mrspend=slhdsa"])
+        self.connect_nodes(1, 0, peer_advertises_v2=node0.use_v2transport)
+        wallet = node1.get_wallet_rpc(self.default_wallet_name)
         result = wallet.migratetop2mr({"dry_run": False})
         assert_equal((result["dry_run"], result["remaining"], result["complete"]), (False, 0, True))
         assert_equal(sum(t["inputs"] for t in result["transactions"]), 4)
@@ -263,13 +290,7 @@ class PQSignetTest(BitcoinTestFramework):
 
     def test_slhdsa_spend(self):
         node0, node1, _ = self.nodes
-        self.log.info("-vbparams cannot change the pq deployment on pqsignet")
-        self.stop_node(1)
-        node1.assert_start_raises_init_error(self.extra_args[1] + ["-vbparams=pq:0:1"], "Error: The pq deployment can only be changed on regtest.")
-
         self.log.info("With -p2mrspend=slhdsa a migrated coin is spent through the SLH-DSA leaf")
-        self.start_node(1, self.extra_args[1] + ["-p2mrspend=slhdsa"])
-        self.connect_nodes(1, 0, peer_advertises_v2=node0.use_v2transport)
         wallet = node1.get_wallet_rpc(self.default_wallet_name)
         txid = wallet.sendtoaddress(node0.get_wallet_rpc(self.default_wallet_name).getnewaddress(), 1)
         self.sync_mempools(self.nodes[0:2])
@@ -281,9 +302,47 @@ class PQSignetTest(BitcoinTestFramework):
         for vin in tx["vin"]:
             assert_equal(len(bytes.fromhex(vin["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
 
+    def signed_block(self, transactions):
+        """A block on node 0's tip with these transactions, signed by key 1, through the miner's PSBT path."""
+        node0 = self.nodes[0]
+        wallet = node0.get_wallet_rpc(self.default_wallet_name)
+        template = node0.getblocktemplate({"rules": ["signet", "segwit"]})
+        template["curtime"] = block_time(template["height"])
+        template["transactions"] = [{"data": tx.serialize().hex()} for tx in transactions]
+        unsigned = self.miner(node0, ["genpsbt", f"--address={wallet.getnewaddress()}"], input=json.dumps(template))
+        signed = wallet.walletprocesspsbt(psbt=unsigned, sign=True, sighashtype="ALL")
+        assert_equal(signed["complete"], True)
+        return self.miner(node0, ["solvepsbt", self.grind_cmd(node0)], input=signed["psbt"])
+
+    def test_pq_rules_in_blocks(self):
+        node0, node1, _ = self.nodes
+        self.log.info("A signed block with a P2MR spend whose SLH-DSA signature is wrong is refused by consensus")
+        wallet = node1.get_wallet_rpc(self.default_wallet_name)
+        coin = next(coin for coin in wallet.listunspent() if coin["address"].startswith("tb1z"))
+        res = wallet.send(outputs=[{node0.get_wallet_rpc(self.default_wallet_name).getnewaddress(): 0.5}],
+                          options={"inputs": [{"txid": coin["txid"], "vout": coin["vout"]}], "add_inputs": False, "add_to_wallet": False})
+        valid = tx_from_hex(res["hex"])
+        assert_equal(len(valid.vin), 1)
+        assert_equal(len(valid.wit.vtxinwit[0].scriptWitness.stack[0]), SLHDSA_SIGNATURE_SIZE)
+        invalid = tx_from_hex(res["hex"])
+        signature = bytearray(invalid.wit.vtxinwit[0].scriptWitness.stack[0])
+        signature[100] ^= 1
+        invalid.wit.vtxinwit[0].scriptWitness.stack[0] = bytes(signature)
+        tip, height = node0.getbestblockhash(), node0.getblockcount() + 1
+        assert_equal(node0.submitblock(self.signed_block([invalid])), "block-script-verify-flag-failed (Invalid SLH-DSA signature)")
+        assert_equal(node0.getbestblockhash(), tip)
+
+        self.log.info("The same block with the valid spend is accepted")
+        assert_equal(node0.submitblock(self.signed_block([valid])), None)
+        assert_equal(node0.getblockcount(), height)
+        assert valid.txid_hex in node0.getblock(node0.getbestblockhash())["tx"]
+        self.sync_blocks(self.nodes[0:2])
+
     def test_other_network(self):
         node0, node1, node2 = self.nodes
         magic = hash256(ser_string(self.challenge))[0:4].hex()
+        # The framework's table has the message start of the public network.
+        assert_equal(hash256(ser_string(bytes.fromhex(PUBLIC_CHALLENGE)))[0:4], MAGIC_BYTES["pqsignet"])
         self.log.info("Over v1 a node of the default signet and a pqsignet node disconnect at the first message")
         assert not node0.use_v2transport and not node2.use_v2transport
         for source, target, expected in ((node2, node0, SIGNET_MESSAGE_START), (node0, node2, magic)):
@@ -310,11 +369,12 @@ class PQSignetTest(BitcoinTestFramework):
         self.restart_node(0, self.pqsignet_args + [V2])
         self.restart_node(2, self.signet_args + [V2, f"-peertimeout={V2_PEER_TIMEOUT}"])
         tips = (node0.getchaintips(), node2.getchaintips())
-        # Both directions, and again until one connection has ended by the timeout, 3 at most.
+        # Both directions, and again until one connection has ended by the timeout, 6 at most. Each
+        # connection ends early, by the garbage limit, about once in 20.
         endings = [self.v2_connection(source, target) for source, target in ((node2, node0), (node0, node2))]
-        if "timeout" not in endings:
-            endings.append(self.v2_connection(node2, node0))
-        assert "timeout" in endings, f"No v2 connection ended by the timeout of node 2 in 3: {endings}"
+        while "timeout" not in endings and len(endings) < 6:
+            endings.append(self.v2_connection(*((node2, node0) if len(endings) % 2 == 0 else (node0, node2))))
+        assert "timeout" in endings, f"No v2 connection ended by the timeout of node 2 in {len(endings)}: {endings}"
         assert_equal((node0.getchaintips(), node2.getchaintips()), tips)
 
     def v2_connection(self, source, target):
