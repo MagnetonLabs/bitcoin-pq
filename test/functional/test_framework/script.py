@@ -262,6 +262,13 @@ OP_CHECKSLHDSA = OP_SUBSTR
 # Key version in the signature message of OP_CHECKSLHDSA
 SLHDSA_KEY_VERSION = 2
 
+# SHRINCS signature check, defined only in P2MR leaves while the pqshrincs deployment is active:
+# the opcode that is OP_RIGHT elsewhere
+OP_CHECKSHRINCS = OP_RIGHT
+
+# Key version in the signature message of OP_CHECKSHRINCS
+SHRINCS_KEY_VERSION = 4
+
 OP_INVALIDOPCODE = CScriptOp(0xff)
 
 OPCODE_NAMES.update({

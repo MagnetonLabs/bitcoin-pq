@@ -107,6 +107,7 @@ BASE_SCRIPTS = [
     'feature_p2mr.py',
     'feature_pqsunset.py',
     'feature_pq_sig.py',
+    'feature_pqcompare_shrincs.py',
     'feature_block.py',
     'mempool_ephemeral_dust.py',
     'wallet_conflicts.py',
