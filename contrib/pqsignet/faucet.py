@@ -11,7 +11,8 @@ GET /status reports the chain, the block height, the balance and the claims
 inside the window.
 
 The server handles one request at a time, so it is meant to sit behind a
-reverse proxy (see --behind-proxy). Test coins have no value.
+reverse proxy (see --behind-proxy). Test coins have no value. It needs a POSIX
+system (it uses SIGALRM and fcntl).
 """
 
 import argparse
@@ -31,9 +32,19 @@ import sys
 import tempfile
 import time
 
+try:
+    import fcntl
+except ImportError:  # not a POSIX system; main() says so
+    fcntl = None
+
 ADDRESS_RE = re.compile(r"^[A-Za-z0-9]{14,100}$")
 AMOUNT_RE = re.compile(r"^[0-9]+(\.[0-9]{1,8})?$")
 TXID_RE = re.compile(r"^[0-9a-f]{64}$")
+# What bitcoin-cli prints first when the node answered with an RPC error (src/bitcoin-cli.cpp, ParseError).
+RPC_ERROR_RE = re.compile(r"^error code: (-?[0-9]{1,9})$")
+RPC_MISC_ERROR = -1  # a generic exception in the node: it may have acted before it was raised
+LISTEN_RE = re.compile(r"^(?:\[([0-9A-Fa-f:.]+)\]|([0-9.]+)):([0-9]{1,5})$")
+MAX_TIME = 2**32  # timestamps in the state file are seconds since 1970, below this
 MAX_BODY = 4096
 SOCKET_TIMEOUT = 10
 RPC_TIMEOUT = 60
@@ -41,12 +52,18 @@ REQUEST_DEADLINE = 10  # seconds for the whole request, headers and body
 MAX_LOG_LINE = 200
 
 
+def printable(text, limit=MAX_LOG_LINE):
+    """Text for the log: control characters and backslashes escaped, at most `limit` characters."""
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\\]", lambda m: "\\x%02x" % ord(m.group()), text)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 class RpcError(Exception):
-    """The node refused or could not be reached: nothing was done."""
+    """The call gave no result. Whether the node acted is not known."""
 
 
-class RpcUnknown(RpcError):
-    """The outcome is not known (timeout, output that was not understood)."""
+class RpcRefused(RpcError):
+    """The node answered with an RPC error: it did not act."""
 
 
 class State:
@@ -60,25 +77,52 @@ class State:
         self.window = window
         self.addresses = {}
         self.ips = {}
+        self._lock()
         if os.path.exists(path):
             self._load()
         else:
             self.save()  # fail now, not at the first claim, if the path is unusable
 
+    def _lock(self):
+        """Hold a lock on <state>.lock for the life of the process: one faucet per state file."""
+        lock_path = self.path + ".lock"
+        try:
+            self.lock_file = open(lock_path, "a")
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"another faucet uses the state file {self.path} (it holds {lock_path})")
+        except OSError as e:
+            raise SystemExit(f"cannot lock the state file {self.path} with {lock_path}: {e}")
+
+    @staticmethod
+    def _valid_time(v):
+        return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and (isinstance(v, int) or math.isfinite(v)) and 0 <= v < MAX_TIME)
+
+    @staticmethod
+    def _valid_client(k):
+        try:
+            if "/" in k:
+                ipaddress.ip_network(k)
+            else:
+                ipaddress.ip_address(k)
+            return True
+        except ValueError:
+            return False
+
     def _load(self):
         try:
             with open(self.path, encoding="utf8") as f:
                 data = json.load(f)
-            ok = isinstance(data, dict) and set(data) == {"addresses", "ips"}
-            if ok:
-                for part in (data["addresses"], data["ips"]):
-                    ok = ok and isinstance(part, dict) and all(
-                        isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
-                        for k, v in part.items())
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             raise SystemExit(f"cannot read the state file {self.path}: {e}")
+        ok = (isinstance(data, dict) and set(data) == {"addresses", "ips"}
+              and isinstance(data["addresses"], dict) and isinstance(data["ips"], dict)
+              and all(ADDRESS_RE.fullmatch(k) and self._valid_time(v) for k, v in data["addresses"].items())
+              and all(self._valid_client(k) and self._valid_time(v) for k, v in data["ips"].items()))
         if not ok:
-            raise SystemExit(f"the state file {self.path} is not a faucet state file")
+            raise SystemExit(f"the state file {self.path} is not a faucet state file (keys of the wrong shape, "
+                             f"or times that are not finite numbers from 0 to {MAX_TIME})")
         self.addresses = dict(data["addresses"])
         self.ips = dict(data["ips"])
 
@@ -102,6 +146,12 @@ class State:
             except OSError:
                 pass
             raise
+        # The new name is on disk only once the folder is: a claim must be durable before it is paid.
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
     def retry_after(self, address, ip_key, now):
         """Seconds until a claim is allowed again, or 0 if it is allowed now."""
@@ -126,24 +176,36 @@ class Node:
             raise SystemExit("--rpc-cli is empty")
 
     def call(self, *args, wallet=False):
+        """The output of the call, or RpcRefused if the node answered with an RPC error, or RpcError."""
         argv = list(self.cli)
         if wallet:
             argv.append(f"-rpcwallet={self.wallet}")
         argv.extend(str(a) for a in args)
         try:
-            res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=self.timeout, check=False)
         except subprocess.TimeoutExpired:
-            raise RpcUnknown(f"{args[0]} did not finish in {self.timeout} s")
+            raise RpcError(f"{args[0]} did not finish in {self.timeout} s")
         except (OSError, subprocess.SubprocessError) as e:
             raise RpcError(f"cannot run the rpc command: {e}")
+        stderr = res.stderr.decode("utf8", "replace").strip()
         if res.returncode < 0:
             # Killed by a signal (for example by the out-of-memory killer): it did not
             # exit by itself, and the node may already have acted.
-            raise RpcUnknown(f"{args[0]} was killed by signal {-res.returncode}")
+            raise RpcError(f"{args[0]} was killed by signal {-res.returncode}")
         if res.returncode != 0:
-            raise RpcError(f"{args[0]} failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
-        return res.stdout.strip()
+            # bitcoin-cli prints "error code: <code>" and exits with the code's absolute value
+            # only when the node itself answered with an error. Everything else (no connection,
+            # an answer that was lost or could not be read, -1 for a generic exception) leaves
+            # open whether the node acted.
+            m = RPC_ERROR_RE.match(stderr.split("\n", 1)[0])
+            if m and int(m.group(1)) != RPC_MISC_ERROR and abs(int(m.group(1))) % 256 == res.returncode:
+                raise RpcRefused(f"{args[0]} refused ({res.returncode}): {stderr}")
+            raise RpcError(f"{args[0]} failed ({res.returncode}): {stderr or res.stdout.decode('utf8', 'replace')}")
+        try:
+            return res.stdout.decode("utf8").strip()
+        except UnicodeDecodeError:
+            raise RpcError(f"{args[0]} printed something that is not text: {res.stdout[:100]!r}")
 
     def json_call(self, *args, wallet=False):
         try:
@@ -168,9 +230,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     timeout = SOCKET_TIMEOUT
 
     def log_message(self, format, *args):
-        line = (format % args)[:MAX_LOG_LINE]
-        line = re.sub(r"[\x00-\x1f\x7f-\x9f\\]", lambda m: "\\x%02x" % ord(m.group()), line)
-        sys.stderr.write("%s %s\n" % (self.address_string(), line))
+        sys.stderr.write("%s %s\n" % (self.address_string(), printable(format % args)))
         sys.stderr.flush()
 
     def handle_one_request(self):
@@ -266,7 +326,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             info = node.json_call("getblockchaininfo")
             balance = node.json_call("getbalance", wallet=True)
         except RpcError as e:
-            sys.stderr.write(f"status: {e}\n")
+            sys.stderr.write(f"status: {printable(str(e))}\n")
             return self._error(503, "the node is not available")
         now = time.time()
         self._send(200, {"chain": info["chain"], "blocks": info["blocks"], "balance": float(balance),
@@ -297,16 +357,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._error(411, "Content-Length is required")
         if not length.isascii() or not length.isdigit():
             return self._error(400, "bad Content-Length")
-        if len(length) > 5 or int(length) > MAX_BODY:
+        # Decided by the value: leading zeros do not count, and a string of many digits is not converted.
+        digits = length.lstrip("0") or "0"
+        if len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
             return self._error(413, f"the request is larger than {MAX_BODY} bytes")
-        length = int(length)
+        length = int(digits)
         raw = self.rfile.read(length)
         if len(raw) != length:
             return self._error(400, "the request body is incomplete")
         self._disarm()
         try:
             data = json.loads(raw.decode("utf8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._error(400, 'the body must be JSON like {"address": "..."}')
         if not isinstance(data, dict) or set(data) != {"address"} or not isinstance(data["address"], str):
             return self._error(400, 'the body must be JSON like {"address": "..."}')
@@ -323,7 +385,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             check = node.json_call("validateaddress", requested)
         except RpcError as e:
-            sys.stderr.write(f"claim: {e}\n")
+            sys.stderr.write(f"claim: {printable(str(e))}\n")
             return self._error(503, "the node is not available")
         if not isinstance(check, dict) or check.get("isvalid") is not True or not isinstance(check.get("address"), str):
             return self._error(400, "that is not an address of this network")
@@ -349,18 +411,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             txid = node.call("sendtoaddress", address, self.server.amount, wallet=True)
             if not TXID_RE.fullmatch(txid):
-                raise RpcUnknown(f"sendtoaddress returned {txid[:100]!r}")
-        except RpcUnknown as e:
-            # The coins may have been sent: keep the claim, so that nobody is paid twice.
-            sys.stderr.write(f"claim: outcome unknown, the claim is kept: {e}\n")
-            return self._error(503, "the faucet cannot pay right now, try again later")
-        except RpcError as e:
-            sys.stderr.write(f"claim: {e}\n")
+                raise RpcError(f"sendtoaddress returned {txid[:100]!r}")
+        except RpcRefused as e:
+            # The node answered with an error, so it sent nothing: the claim is undone.
+            sys.stderr.write(f"claim: {printable(str(e))}\n")
             self._undo(address, ip_key, old)
             try:
                 state.save()
             except OSError as e2:
                 sys.stderr.write(f"claim: cannot write the state file: {e2}\n")
+            return self._error(503, "the faucet cannot pay right now, try again later")
+        except RpcError as e:
+            # The coins may have been sent: keep the claim, so that nobody is paid twice.
+            sys.stderr.write(f"claim: outcome unknown, the claim is kept: {printable(str(e))}\n")
             return self._error(503, "the faucet cannot pay right now, try again later")
         self._send(200, {"txid": txid})
 
@@ -380,14 +443,17 @@ class FaucetServer(http.server.HTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self, listen, **kwargs):
-        host, sep, port = listen.rpartition(":")
-        if not sep or not port.isdigit() or int(port) > 65535:
-            raise SystemExit(f"--listen must look like host:port, not {listen!r}")
-        host = host.strip("[]") or "127.0.0.1"
+        m = LISTEN_RE.fullmatch(listen)
+        if not m or int(m.group(3)) > 65535:
+            raise SystemExit(f"--listen must look like 127.0.0.1:8080 or [::1]:8080, not {listen!r}")
+        host, port = m.group(1) or m.group(2), m.group(3)
         try:
-            self.address_family = socket.AF_INET6 if ipaddress.ip_address(host).version == 6 else socket.AF_INET
+            ip = ipaddress.ip_address(host)
         except ValueError:
             raise SystemExit(f"--listen needs an IP address, not {host!r}")
+        if (ip.version == 6) != bool(m.group(1)):
+            raise SystemExit(f"--listen must write an IPv6 address in brackets and an IPv4 address without, not {listen!r}")
+        self.address_family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
         for k, v in kwargs.items():
             setattr(self, k, v)
         super().__init__((host, int(port)), Handler)
@@ -398,7 +464,7 @@ def main():
     p.add_argument("--rpc-cli", required=True, help="the bitcoin-cli command, with the options that select the node")
     p.add_argument("--wallet", required=True, help="name of the wallet that pays")
     p.add_argument("--listen", default="127.0.0.1:8080", help="address:port to listen on (default 127.0.0.1:8080)")
-    p.add_argument("--amount", default="0.01", help="coins per claim (default 0.01)")
+    p.add_argument("--amount", default="0.01", help="BTC per claim (default 0.01)")
     p.add_argument("--state", required=True, help="file that records the claims")
     p.add_argument("--window", type=int, default=86400, help="seconds before an address or client may claim again")
     p.add_argument("--behind-proxy", action="store_true",
@@ -407,8 +473,12 @@ def main():
     p.add_argument("--allow-origin", default=None, help="one exact origin that may use the faucet from a web page")
     args = p.parse_args()
 
+    if fcntl is None or not hasattr(signal, "setitimer"):
+        raise SystemExit("faucet.py needs a POSIX system: it uses SIGALRM and fcntl")
     if not AMOUNT_RE.fullmatch(args.amount) or decimal.Decimal(args.amount) <= 0:
-        p.error("--amount must be a positive decimal number with at most 8 decimals")
+        p.error("--amount must be a positive number written as digits, with at most 8 decimals")
+    # Passed on in its plain form: bitcoin-cli reads the amount as a JSON number, which has no leading zeros.
+    args.amount = format(decimal.Decimal(args.amount), "f")
     if args.window <= 0 or args.rpc_timeout <= 0:
         p.error("--window and --rpc-timeout must be positive numbers of seconds")
     if args.allow_origin is not None and not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?", args.allow_origin):

@@ -1,9 +1,13 @@
 # The coin faucet of a pqsignet server. See contrib/pqsignet/README.md.
 #
-# Install as /etc/systemd/system/faucet-pq.service. It listens on
-# 127.0.0.1:8080 only; put a reverse proxy in front of it that appends the
-# client address to X-Forwarded-For (--behind-proxy trusts the last entry).
-# The wallet named by --wallet pays; no key is in this file.
+# Install as /etc/systemd/system/faucet-pq.service. It runs as a user of its
+# own, bitcoin-pq-faucet, which cannot enter the node's data folder (its
+# wallets and cookie). It reaches the node under the RPC name faucet, whose
+# password is in /etc/bitcoin-pq/faucet-cli.conf (readable by root and this
+# user only), and pays from the wallet faucet, which holds no signing key.
+# It listens on 127.0.0.1:8080 only; put a reverse proxy in front of it that
+# appends the client address to X-Forwarded-For (--behind-proxy trusts the
+# last entry).
 
 [Unit]
 Description=Coin faucet for pqsignet
@@ -12,20 +16,23 @@ Requires=bitcoind-pq.service
 
 [Service]
 ExecStart=/usr/bin/python3 /opt/bitcoin-pq/contrib/pqsignet/faucet.py \
-          "--rpc-cli=/opt/bitcoin-pq/bin/bitcoin-cli -chain=pqsignet -datadir=/var/lib/bitcoin-pq" \
-          --wallet=signer \
+          "--rpc-cli=/opt/bitcoin-pq/bin/bitcoin-cli -chain=pqsignet -conf=/etc/bitcoin-pq/faucet-cli.conf" \
+          --wallet=faucet \
           --listen=127.0.0.1:8080 \
           --amount=0.01 \
-          --state=/var/lib/bitcoin-pq/faucet-state.json \
+          --state=/var/lib/bitcoin-pq-faucet/state.json \
           --behind-proxy
 
 Restart=on-failure
 RestartSec=10
 
-User=bitcoin-pq
-Group=bitcoin-pq
-StateDirectory=bitcoin-pq
-StateDirectoryMode=0710
+User=bitcoin-pq-faucet
+Group=bitcoin-pq-faucet
+# /var/lib/bitcoin-pq-faucet, for the state file
+StateDirectory=bitcoin-pq-faucet
+StateDirectoryMode=0700
+# The node's folder stays out of reach even if its mode is changed by mistake.
+InaccessiblePaths=-/var/lib/bitcoin-pq
 
 PrivateTmp=true
 ProtectSystem=strict

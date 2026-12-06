@@ -2,7 +2,12 @@
 #
 # Install as /etc/systemd/system/bitcoind-pq.service. The user and group
 # bitcoin-pq must exist (README, part 2). No key and no password is stored
-# here: the RPC cookie is made by the node in /var/lib/bitcoin-pq/pqsignet/.
+# here: the RPC cookie is made by the node in /var/lib/bitcoin-pq/pqsignet/,
+# for the operator and the block signer. The faucet has an RPC name of its
+# own, whose rpcauth line is in /var/lib/bitcoin-pq/bitcoin.conf (README,
+# part 2, step 2); -rpcwhitelist lets it call only the four methods
+# faucet.py uses, and -rpcwhitelistdefault=0 leaves the cookie with full
+# access.
 
 [Unit]
 Description=Bitcoin node on pqsignet
@@ -10,14 +15,21 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# P2P on every interface, RPC on this machine only.
+# P2P on every interface, RPC on this machine only. The wallet signer holds
+# the block-signing key and no coins; the wallet faucet gets the block rewards
+# and pays the claims. A new chain has too few transactions for a fee
+# estimate, so the wallets need a fallback fee to send anything.
 ExecStart=/opt/bitcoin-pq/bin/bitcoind -chain=pqsignet \
                                        -pid=/run/bitcoin-pq/bitcoind.pid \
                                        -datadir=/var/lib/bitcoin-pq \
                                        -bind=0.0.0.0:39333 \
                                        -wallet=signer \
+                                       -wallet=faucet \
+                                       -fallbackfee=0.0001 \
                                        -rpcbind=127.0.0.1 \
                                        -rpcallowip=127.0.0.1 \
+                                       -rpcwhitelist=faucet:getblockchaininfo,getbalance,validateaddress,sendtoaddress \
+                                       -rpcwhitelistdefault=0 \
                                        -startupnotify='systemd-notify --ready' \
                                        -shutdownnotify='systemd-notify --stopping'
 
@@ -42,9 +54,10 @@ Group=bitcoin-pq
 RuntimeDirectory=bitcoin-pq
 RuntimeDirectoryMode=0710
 
-# /var/lib/bitcoin-pq
+# /var/lib/bitcoin-pq: only this user may enter it (the wallets, the cookie).
+# The block signer runs as the same user; the faucet does not.
 StateDirectory=bitcoin-pq
-StateDirectoryMode=0710
+StateDirectoryMode=0700
 
 # Hardening measures
 ####################

@@ -199,6 +199,7 @@ BASE_SCRIPTS = [
     'tool_utils.py',
     'tool_signet_miner.py',
     'tool_pqsignet_faucet.py',
+    'tool_pqsignet_miner.py',
     'wallet_txn_clone.py',
     'wallet_txn_clone.py --segwit',
     'rpc_getchaintips.py',

@@ -1156,56 +1156,112 @@ A node on `pqsignet` (in the test, one given a 1-of-2 challenge of its own with
 `contrib/pqsignet/` holds the faucet, the script that makes blocks and three systemd units for
 one server (F7, F9). [contrib/pqsignet/README.md](/contrib/pqsignet/README.md) gives the steps.
 
-The faucet, `faucet.py`, is one Python file that uses only the standard library. It reaches the
+A wallet on `pqsignet` needs a fallback fee or an explicit fee rate to send anything: a new chain
+has too few transactions for a fee estimate, and without either `sendtoaddress` and
+`migratetop2mr` fail with "Fee estimation failed. Fallbackfee is disabled. Wait a few blocks or
+enable -fallbackfee." `bitcoind.service` and part 1 of the README give the node
+`-fallbackfee=0.0001`.
+
+The faucet, `faucet.py`, is one Python file that uses only the standard library and needs a POSIX
+system (it uses `SIGALRM` and `fcntl`; elsewhere it refuses to start, not tested). It reaches the
 node only by running the `bitcoin-cli` command given with `--rpc-cli`, with a list of arguments
 and without a shell, and pays from the wallet given with `--wallet`. It serves one request at a
 time and is meant to run behind a reverse proxy.
 
 * `POST /claim` with the body `{"address": "<address>"}` and the content type `application/json`
-  pays `--amount` (0.01 by default) to the address with `sendtoaddress` and answers
-  `{"txid": "<txid>"}`. It pays an address of each of the types `legacy`, `p2sh-segwit`, `bech32`
-  and `bech32m`; a P2MR address is not tested.
-* `GET /status` answers `chain`, `blocks`, `balance` and `claims_24h`, the number of addresses that
-  claimed within the window.
+  pays `--amount` (0.01 BTC by default) to the address with `sendtoaddress` and answers
+  `{"txid": "<txid>"}`. It pays an address of each of the types `legacy`, `p2sh-segwit`,
+  `bech32`, `bech32m` and `p2mr`.
+* `GET /status` answers `chain`, `blocks`, `balance` (the answer of the wallet's `getbalance`)
+  and `claims_24h`, the number of addresses that claimed within the window.
 * An address can claim once in `--window` seconds (86,400 by default), and so can a client
   address. The address counts in the form `validateaddress` returns, so a bech32 address in upper
   case is the same address. An IPv6 client counts by its /64, and an IPv4 address written as an
   IPv4-mapped IPv6 address is the same client. With `--behind-proxy` the client address is the
   right-most entry of `X-Forwarded-For`, the one the proxy adds; without it the header is ignored.
-* The faucet answers with an error and pays nothing when the content type is not
-  `application/json` (415), `Content-Length` is missing (411), is not a number (400) or is above
-  4,096 (413, answered before the body is read, also for 1 MB), the body is not a JSON object with
-  only a string `address` (400), the address is not 14 to 100 letters and digits (400, "that is
-  not an address", before the node is asked), the node does not accept the address, an address of
-  another network for example (400), the address or the client has claimed within the window (429,
-  with `retry_after` in seconds), and, with `--behind-proxy`, when `X-Forwarded-For` is missing or
-  its last entry is not an IP address (400). Another method gets 405, another path 404.
-* When the node cannot pay, because the wallet is empty or not loaded, the answer is 503 and the
-  text of the node stays in the faucet's log.
-* A claim is written to the state file (`--state`) before the payment. It is undone when
-  `bitcoin-cli` exits with an error, so the same address and client can claim again. It is kept,
-  and the answer is 503, when the outcome is not known: `bitcoin-cli` did not finish in 60 seconds,
-  answered something that is not a txid, or was killed by a signal, so that an address is not paid
-  twice.
+* The faucet's own answers are JSON. It refuses these requests and pays nothing:
+
+  | Request | Answer |
+  |---|---|
+  | A content type other than `application/json` | 415 |
+  | No `Content-Length` | 411 |
+  | A `Content-Length` that is not a decimal number | 400 |
+  | A `Content-Length` above 4,096, by its value (leading zeros do not count) | 413, before the body is read, also for 1 MB |
+  | A body that is not a JSON object with only a string `address`, also one nested too deeply for the JSON decoder | 400 |
+  | An address that is not 14 to 100 letters and digits | 400, "that is not an address", before the node is asked |
+  | An address the node does not accept, an address of another network for example | 400 |
+  | An address or a client that claimed within the window | 429, with `retry_after` in seconds |
+  | With `--behind-proxy`, no `X-Forwarded-For` or a last entry that is not an IP address | 400 |
+  | `GET /claim`, `POST /status`, and `PUT`, `DELETE`, `PATCH`, `HEAD` or `OPTIONS` on either path | 405, except `OPTIONS /claim` with `--allow-origin`: 204 with the cross-origin headers |
+  | Another path | 404 |
+  | A method the faucet does not define, `TRACE` for example | 501 from Python's HTTP server, with an HTML body |
+
+  Python's HTTP server also makes the errors for a request line or headers it cannot read (400,
+  414, 431); those have an HTML body too.
+* It answers 503 and pays nothing when the node cannot be reached ("the node is not available"),
+  when the wallet cannot pay, because it is empty, not loaded or has no fee rate (the text of the
+  node stays in the faucet's log), and when the state file cannot be written (not tested).
+* A claim is written to the state file (`--state`) before the payment; the file is replaced
+  atomically, and the file and its folder are flushed to disk first (the flush is not tested). The
+  claim is undone, so that the same address and client can claim again, only when the node
+  answered `sendtoaddress` with an RPC error: `bitcoin-cli` printed `error code: <code>` on its
+  first line and exited with the code's absolute value, and the code is not -1, the code of a
+  generic exception, after which the node may have acted. In every other case the outcome is not
+  known, the claim is kept and the answer is 503, so that an address is not paid twice:
+  `bitcoin-cli` did not finish within `--rpc-timeout` (60 seconds by default, not tested; the test
+  uses 5), was killed by a signal, could not connect or lost the answer (exit status 1 without an
+  error code; the test also has the node pay before the answer is lost), reported error -1, or
+  printed something that is not a txid or not text.
 * A request that has not arrived completely after 10 seconds is cut off, so that a client that
   sends slowly, or nothing, cannot hold the faucet; the test shows that another request is then
   answered within 45 seconds.
-* The claims survive a restart. The faucet does not start with a state file that is not one of its
-  own, which it leaves unchanged, with an `--amount` that is not a positive decimal number, a
-  `--window` of 0 or a `--listen` that is not an address and port. Cross-origin headers are sent
-  only with `--allow-origin`, which takes one exact origin; a wildcard or a path is refused.
+* Text from a client or from `bitcoin-cli` reaches the log with control characters escaped and
+  cut to 200 characters.
+* The claims survive a restart. While the faucet runs it holds a lock on `<state>.lock`; a second
+  faucet given the same `--state` refuses to start ("another faucet uses the state file ...").
+  The faucet does not start with a state file that is not one of its own, which it leaves
+  unchanged: keys that are not addresses or client addresses, or times that are not finite numbers
+  from 0 to 2^32. It does not start with an `--amount` that is not a positive number written as
+  digits with at most 8 decimals, a `--window` or `--rpc-timeout` of 0, or a `--listen` that is
+  not an IPv4 address and port or an IPv6 address in brackets and port. It passes `--amount` to
+  `bitcoin-cli` in its plain form (`00.0200` as `0.0200`). Cross-origin headers are sent only
+  with `--allow-origin`, which takes one exact origin; a wildcard or a path is refused.
 
 The test runs the faucet against a node on regtest, and uses a mainnet `bc1...` address as the
 address of another network. Nothing in the faucet depends on the chain except the answers of the
 node.
 
-`miner.sh` runs `contrib/signet/miner --chain=pqsignet generate --min-nbits --ongoing` with the
-wallet `signer`, which holds the server's key, and has the block rewards paid to that wallet's
-first active ranged receive descriptor. `bitcoind.service` starts the node with `-chain=pqsignet`,
-P2P on `0.0.0.0:39333`, RPC on `127.0.0.1` only and the wallet `signer`; `miner.service` runs
-`miner.sh`; `faucet.service` runs the faucet on `127.0.0.1:8080` with `--behind-proxy`, paying
-0.01 from the wallet `signer`, so the faucet pays from the block rewards. None of these three units
-and none of the server steps of the README have been run (see Not provided).
+The server keeps the faucet away from the block-signing key. `bitcoind.service` starts the node
+with `-chain=pqsignet`, P2P on `0.0.0.0:39333`, RPC on `127.0.0.1` only, the fallback fee above,
+the wallets `signer` and `faucet`, and an RPC name `faucet` that `-rpcwhitelist` limits to the
+four methods `faucet.py` calls: `getblockchaininfo`, `getbalance`, `validateaddress` and
+`sendtoaddress`. With `-rpcwhitelistdefault=0` the cookie, which the operator and the block signer
+use, keeps full access. The node's folder has the mode 0700. The wallet `signer` is blank and
+holds only the block-signing descriptor; the wallet `faucet` gets the block rewards and pays the
+claims.
+
+`miner.sh` takes one new address from the wallet `faucet` at each start and runs
+`contrib/signet/miner --chain=pqsignet generate --address=<that address> --min-nbits --ongoing`
+with the wallet `signer`; `MINER_ARGS` replaces the last two options. Its settings are split at
+blanks: one with a quote or a backslash, or a wallet name or path with a blank, stops it with exit
+status 2. `miner.service` runs it as the node's user, with `Restart=always` because the miner can
+exit with status 0 after an error, and without a restart after exit status 2. `faucet.service` runs
+the faucet as the user `bitcoin-pq-faucet`, with a state folder of its own and the node's folder
+inaccessible, on `127.0.0.1:8080` with `--behind-proxy`, paying 0.01 BTC from the wallet `faucet`;
+the password of the RPC name is in a file that `bitcoin-cli` reads with `-conf`. A wallet made
+after the chain's first blocks does not look at blocks dated more than 4 hours before it was made,
+and the miner dates the first blocks of a chain up to 1,000 minutes back, so the README has the
+wallet `faucet` rescan the chain once after the first start.
+
+The tests show the faucet working end to end under such an RPC name, made with
+`share/rpcauth/rpcauth.py` and with the whitelist of `bitcoind.service`; that this name gets HTTP
+403 for `listdescriptors`, `stop`, `unloadwallet`, `dumptxoutset`, `walletprocesspsbt`, `sendall`,
+`createwallet`, `loadwallet` and `help`; and that its `sendtoaddress` on the wallet `signer` is
+refused by the node for lack of funds. They run `miner.sh` with the two wallets on a `pqsignet`
+node: the blocks are signed by the wallet `signer`, which stays without coins, and the wallet
+`faucet` counts every reward after the rescan, also when it was made at a height above its key
+pool. The systemd units, their users, folder modes and hardening options, and the server steps of
+the README have not been run (see Not provided).
 
 ### Decisions
 
@@ -1221,14 +1277,15 @@ and none of the server steps of the README have been run (see Not provided).
 | F6 | The seed is `seed.pqsignet.magneton.io`, compiled into the node, and the faucet is `faucet.pqsignet.magneton.io`, named in `contrib/pqsignet/README.md`. Their DNS records have not been set up yet. | A node finds its first peers without an option, and visitors find the faucet under a name that says what it is. | Changing the seed's name needs a new release. |
 | F7 | The faucet is one Python file without dependencies. It pays 0.01 per claim, once per address and once per client address in 24 hours, to every address type the node accepts. | One file that uses only the standard library can be read in full before it runs on the server and needs nothing installed beyond Python. Paying the older address types lets a visitor try the move to P2MR that the network exists for. | A patient script with many client addresses can drain it slowly; every block pays its reward to the wallet the faucet pays from. |
 | F8 | Not part of this network: a block explorer, released binaries, a DNS seeder program, a `pqsignet` chain type in the kernel library and a style of its own in the graphical interface. | The network can be used without them, by building this fork and using the node's RPCs; each can be added later without a change to the chain. | Visitors look up their transactions with their own node. See Not provided. |
-| F9 | One Linux server, planned with 2 cores, 4 GB of memory, 40 GB of disk and a public IPv4 address, runs the node, the block signer and the faucet. | A signet needs one block signer, and the faucet pays from the signer's wallet, so one machine holds all three. | While the server is down no blocks are made and the faucet does not answer; the spare key can sign blocks on another machine. |
+| F9 | One Linux server, planned with 2 cores, 4 GB of memory, 40 GB of disk and a public IPv4 address, runs the node, the block signer and the faucet. The faucet runs as a user of its own, pays from a wallet without the signing key and reaches the node under an RPC name limited to the methods it uses. | A signet needs one block signer, and the faucet pays from the block rewards, so one machine holds all three. The faucet reads requests from the internet, so a fault in it must not lead to the signing key. | While the server is down no blocks are made and the faucet does not answer; the spare key can sign blocks on another machine. |
 
 ### Not provided
 
-* A server (F9) and DNS records for the names of F6. The three systemd units, `miner.sh` and the
-  server steps of `contrib/pqsignet/README.md` have not been run anywhere. `miner.sh` has been
-  checked with `bash -n` and `shellcheck` only, and the way it has block rewards paid, to a
-  descriptor (`--descriptor` of `contrib/signet/miner`), is not run by any test.
+* A server (F9) and DNS records for the names of F6. The three systemd units and the server steps
+  of `contrib/pqsignet/README.md` have not been run on a server: the users, the folder modes, the
+  hardening options, the restart rules and `systemd-notify` are not tested. `miner.sh` with the two
+  wallets, the faucet under its restricted RPC name and the `rpcauth` line made as the README makes
+  it are run by the tests, on one machine without systemd.
 * A block explorer, released binaries (the network is used by building this fork) and a DNS
   seeder program.
 * A `pqsignet` chain type in the kernel library: `btck_chain_parameters_create` offers the five
@@ -1262,7 +1319,8 @@ and none of the server steps of the README have been run (see Not provided).
 | A v1 connection to and from a node of the default signet ended at the first message with the log line above; neither network's node accepts the other's block 1 (`bad-signet-blksig`) or its header ("Must submit previous header (<hash>) first"), and neither tip moves (`test_other_network`) | `test/functional/feature_pqsignet.py` |
 | A v2 connection to and from a node of the default signet: listed as `detecting`, version 0 and no user agent, no version handshake, ended by `-peertimeout` (5 seconds in the test) with "V2 handshake timeout", or earlier with "V2 transport error: missing garbage terminator"; one connection of at most three must end by the timeout; neither chain changes (`test_other_network_v2`) | `test/functional/feature_pqsignet.py` |
 | The data in `pqsignet/`, and a `signet/` folder copied into the same data directory before the first start unchanged, file for file (`test_data_folders`) | `test/functional/feature_pqsignet.py` |
-| The faucet on regtest: a claim pays 0.01 and answers the txid; `/status`; addresses refused (another network, not an address, text that `bitcoin-cli` would read as an option, spaces and line breaks, too short, too long, empty) without using a claim; requests refused (1 MB and 4,097-byte bodies by their `Content-Length`, no `Content-Length`, one that is not a number or has 5,000 digits, the wrong content type, bodies that are not `{"address": "<string>"}`, other methods and paths); a client that sends nothing holds the faucet only until the deadline | `test/functional/tool_pqsignet_faucet.py` |
-| The faucet's limits: a second claim by the same address or client refused with 429 and `retry_after`; a bech32 address in upper case is the same address; behind a proxy only the right-most `X-Forwarded-For` entry counts, a missing or unreadable one is refused, an IPv6 client counts by its /64 and an IPv4-mapped address as IPv4; without `--behind-proxy` the header is ignored; the window ends; the claims survive a restart | `test/functional/tool_pqsignet_faucet.py` |
-| The faucet's failures: a state file that cannot be read and bad options stop it at start; a client that sends a byte every 2 seconds is cut off; a payment whose outcome is not known (no answer within `--rpc-timeout`, an answer that is not a txid, `bitcoin-cli` killed) answered with 503 and the claim kept; an empty wallet answered with 503 without the node's text, and the claim made again after the wallet is funded; a wallet that is not loaded answered with 503 | `test/functional/tool_pqsignet_faucet.py` |
-| The faucet pays a `legacy`, a `p2sh-segwit`, a `bech32` and a `bech32m` address; cross-origin headers only with `--allow-origin`, which refuses a wildcard, a path and an empty value | `test/functional/tool_pqsignet_faucet.py` |
+| The faucet on regtest, under the restricted RPC name: a claim pays 0.01 BTC and answers the txid; `/status`, with the wallet's balance; addresses refused (another network, not an address, text that `bitcoin-cli` would read as an option, spaces and line breaks, too short, too long, empty) without using a claim; requests refused (1 MB and 4,097-byte bodies by their `Content-Length`, no `Content-Length`, one that is not a number or has 5,000 digits, while one with leading zeros counts by its value, the wrong content type, bodies that are not `{"address": "<string>"}`, one of them nested 2,048 deep, other methods and paths, `TRACE` with 501); a client that sends nothing holds the faucet only until the deadline | `test/functional/tool_pqsignet_faucet.py` |
+| The faucet's limits: a second claim by the same address or client refused with 429 and `retry_after`; a bech32 address in upper case is the same address; behind a proxy only the right-most `X-Forwarded-For` entry counts, a missing or unreadable one is refused, an IPv6 client counts by its /64 and an IPv4-mapped address as IPv4; without `--behind-proxy` the header is ignored; the window ends; the claims survive a restart, each limit checked on its own | `test/functional/tool_pqsignet_faucet.py` |
+| The faucet's failures: no fee estimate and no fallback fee answered with 503 and the claim undone, then paid after a restart with `-fallbackfee=0.0001`; a state file that cannot be read, has times that are infinite, not a number, negative or 400 digits long, or keys of the wrong shape, and bad options (amounts, `--listen` values `:0`, `[127.0.0.1:0`, `::1:0`) stop it at start; a second faucet on the same state file refuses to start; `--amount=00.0200` pays 0.02; a client that sends a byte every 2 seconds is cut off; a payment whose outcome is not known (no answer within `--rpc-timeout`, an answer that is not a txid or not text, `bitcoin-cli` killed, a failed connection, error -1, and a payment made by the node whose answer is lost) answered with 503 and the claim kept for the address and for the client; error -6 answered with 503 and the claim undone; an empty wallet answered with 503 without the node's text, and the claim made again after the wallet is funded; a wallet that is not loaded and a node that cannot be reached answered with 503; control characters from a client and from `bitcoin-cli` escaped in the log, and long text cut | `test/functional/tool_pqsignet_faucet.py` |
+| The faucet pays a `legacy`, a `p2sh-segwit`, a `bech32`, a `bech32m` and a `p2mr` address; cross-origin headers only with `--allow-origin` (the preflight answered with 204), which refuses a wildcard, a path and an empty value; the restricted RPC name refused (HTTP 403) for every other method tried, and its `sendtoaddress` on the coinless wallet `signer` refused for lack of funds | `test/functional/tool_pqsignet_faucet.py` |
+| `miner.sh` with the wallets `signer` (blank, the signing key only) and `faucet`: settings with a blank or a quote stop it with exit status 2 before anything is mined; a first start on a chain at height 0 and a second start with two wallets made above their key pool each pay one address of the faucet wallet, which counts every reward after `rescanblockchain`, while the signer wallet holds no coins | `test/functional/tool_pqsignet_miner.py` |
