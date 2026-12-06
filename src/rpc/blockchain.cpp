@@ -60,7 +60,6 @@
 #include <uint256.h>
 #include <undo.h>
 #include <univalue.h>
-#include <util/chaintype.h>
 #include <util/check.h>
 #include <util/expected.h>
 #include <util/fs.h>
@@ -1490,7 +1489,7 @@ RPCMethod getblockchaininfo()
             obj.pushKV("prune_target_size", chainman.m_blockman.GetPruneTarget());
         }
     }
-    if (chainman.GetParams().GetChainType() == ChainType::SIGNET) {
+    if (chainman.GetParams().GetConsensus().signet_blocks) {
         const std::vector<uint8_t>& signet_challenge =
             chainman.GetParams().GetConsensus().signet_challenge;
         obj.pushKV("signet_challenge", HexStr(signet_challenge));

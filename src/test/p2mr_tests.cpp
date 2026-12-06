@@ -607,6 +607,7 @@ BOOST_AUTO_TEST_CASE(pq_deployment_only_changeable_on_regtest)
             case ChainType::TESTNET: return CChainParams::TestNet(CChainParams::TestNetOptions{.dep_opts = pq_on});
             case ChainType::TESTNET4: return CChainParams::TestNet4(CChainParams::TestNetOptions{.dep_opts = pq_on});
             case ChainType::SIGNET: return CChainParams::SigNet(CChainParams::SigNetOptions{.dep_opts = pq_on});
+            case ChainType::PQSIGNET:
             case ChainType::REGTEST: break;
             }
             assert(false);

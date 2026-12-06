@@ -52,7 +52,6 @@
 #include <txmempool.h>
 #include <uint256.h>
 #include <univalue.h>
-#include <util/chaintype.h>
 #include <util/check.h>
 #include <util/signalinterrupt.h>
 #include <util/strencodings.h>
@@ -516,7 +515,7 @@ static RPCMethod getmininginfo()
     next.pushKV("target", GetTarget(next_index, chainman.GetConsensus().powLimit).GetHex());
     obj.pushKV("next", next);
 
-    if (chainman.GetParams().GetChainType() == ChainType::SIGNET) {
+    if (chainman.GetParams().GetConsensus().signet_blocks) {
         const std::vector<uint8_t>& signet_challenge =
             chainman.GetConsensus().signet_challenge;
         obj.pushKV("signet_challenge", HexStr(signet_challenge));

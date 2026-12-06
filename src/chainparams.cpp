@@ -28,7 +28,7 @@ using util::SplitString;
 //! @param[in] allow_pq  Whether -vbparams may change the pq and pqsunset deployments, and whether
 //!                      -pqsunsetphasea and -pqsunsetphaseb may be used. Their rules change which blocks
 //!                      are valid, so they can only be changed on regtest: anywhere else the node would
-//!                      leave its network.
+//!                      leave its network. On pqsignet the two are fixed too.
 static void HandleDeploymentArgs(const ArgsManager& args, CChainParams::DeploymentOptions& options, bool allow_pq)
 {
     for (const std::string& arg : args.GetArgs("-testactivationheight")) {
@@ -179,6 +179,11 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
         auto opts = CChainParams::SigNetOptions{};
         ReadSigNetArgs(args, opts);
         return CChainParams::SigNet(opts);
+    }
+    case ChainType::PQSIGNET: {
+        auto opts = CChainParams::SigNetOptions{};
+        ReadSigNetArgs(args, opts);
+        return CChainParams::PQSigNet(opts);
     }
     case ChainType::REGTEST: {
         auto opts = CChainParams::RegTestOptions{};

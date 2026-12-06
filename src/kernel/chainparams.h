@@ -174,6 +174,10 @@ public:
     static std::unique_ptr<const CChainParams> RegTest() { const RegTestOptions opts{}; return RegTest(opts); }
     static std::unique_ptr<const CChainParams> SigNet(const SigNetOptions& options);
     static std::unique_ptr<const CChainParams> SigNet() { const SigNetOptions opts{}; return SigNet(opts); }
+    //! The pqsignet test network: signet's rules, with the pq deployment always active. Takes the
+    //! same options as signet; another challenge gives a separate network.
+    static std::unique_ptr<const CChainParams> PQSigNet(const SigNetOptions& options);
+    static std::unique_ptr<const CChainParams> PQSigNet() { const SigNetOptions opts{}; return PQSigNet(opts); }
     static std::unique_ptr<const CChainParams> Main(const MainNetOptions& options);
     static std::unique_ptr<const CChainParams> Main() { const MainNetOptions opts{}; return Main(opts); }
     static std::unique_ptr<const CChainParams> TestNet(const TestNetOptions& options);

@@ -73,7 +73,8 @@ Numbers below were measured on the 18-core, 48 GB Mac this fork is developed on.
    name `witness_v2_p2mr`); do not add another without listing it there.
 4. **The `pq` deployment is never active on main, testnet3, testnet4 or signet,** and
    `-vbparams` cannot change it there. Changing that is the repository owner's decision, not
-   part of any other change.
+   part of any other change. On `pqsignet` the `pq` deployment is always active and `pqsunset`
+   is never active, and `-vbparams` is refused there too.
 5. **Change `doc/pq/spec.md` in the same pull request as the rule.**
 6. **Do not rename the client, the programs or the data directory.**
 

@@ -15,6 +15,7 @@ the supply schedule, is unchanged.
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
 | 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only, off by default | Implemented: Phase A, and Phase B as a freeze only, without the rescue protocol of the BIP |
+| 5 | The `pqsignet` test network: a signet ([BIP 325](https://github.com/bitcoin/bips/blob/master/bip-0325.mediawiki)) on which the rules of Parts 1 to 3 are active from block 1. Not from a BIP. | Implemented: the chain parameters. No public node is online yet. |
 
 ## Deployment
 
@@ -24,6 +25,7 @@ The rules are one version bits deployment named `pq` (bit 3).
 |---|---|
 | main, testnet3, testnet4, signet | Never active |
 | regtest | Always active. Override with `-vbparams=pq:<start>:<timeout>`; `-vbparams=pq:-2:9223372036854775807` turns the rules off. |
+| pqsignet | Always active (Part 5). |
 
 `-vbparams` cannot change the `pq` deployment on any other network: the node refuses to start
 ("The pq deployment can only be changed on regtest."). A node that enforced these rules where the
@@ -51,7 +53,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are seven differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are eight differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -129,6 +131,15 @@ There are seven differences from Bitcoin Core v32.1 that do not depend on the de
    `createwallet` is held in locked memory also when it is short; the key pair of a MuSig2
    partial signature is held in locked memory; and `AES256CBCEncrypt` documents that it does
    not support an empty input.
+8. The network `pqsignet` exists (Part 5). v32.1 refuses to start with `-chain=pqsignet`
+   ("Unknown chain pqsignet."), and warns that a `[pqsignet]` section of the config file is not
+   recognized. On the other networks the help texts name `pqsignet` as well: the allowed values
+   of `-chain`, the defaults of `-port`, `-rpcport` (also in `bitcoin-cli`) and `-bind`, the
+   descriptions of `-signetchallenge` and `-signetseednode`, and the `chain` field in the help of
+   `getblockchaininfo` and `getmininginfo`. `loadtxoutset` with a snapshot made for `pqsignet`
+   fails with "The network of the snapshot (pqsignet) does not match the network of this node
+   (<network>).", where v32.1 fails with "This snapshot has been created for an unrecognized
+   network. This could be a custom signet, a new testnet or possibly caused by data corruption."
 
 ## Part 1: P2MR
 
@@ -245,7 +256,7 @@ next block, in which the rules do not apply yet, and a new submission of the sam
 rejected as non-standard until the rules apply again.
 
 The `pq` deployment cannot be changed outside regtest by `-vbparams`, and the chain parameters of
-the other four networks cannot be built with it changed by any other caller either.
+the other five networks cannot be built with it changed by any other caller either.
 
 ### Tests
 
@@ -686,7 +697,7 @@ The sunset rules are a second version bits deployment named `pqsunset` (bit 4).
 
 | Network | State |
 |---|---|
-| main, testnet3, testnet4, signet | Never active |
+| main, testnet3, testnet4, signet, pqsignet | Never active |
 | regtest | Never active. Turn on with `-vbparams=pqsunset:<start>:<timeout>`; `-vbparams=pqsunset:-1:9223372036854775807` makes it active from the genesis block. Signalling uses periods of 144 blocks and a threshold of 108. |
 
 `-vbparams` cannot change the `pqsunset` deployment on any other network, and `-pqsunsetphasea`
@@ -952,8 +963,8 @@ refuses it (see Known limits).
 
 ### Not provided
 
-* Activation outside regtest. On main, testnet3, testnet4 and signet the deployment is never
-  active, and nothing can change that (Deployment above).
+* Activation outside regtest. On main, testnet3, testnet4, signet and pqsignet the deployment is
+  never active, and nothing can change that (Deployment above).
 * An Hourglass rule for P2PK. BIP 361 says that it is compatible with an "Hourglass" style BIP for
   spending P2PK coins, which its authors support because no rescue protocol is known for P2PK.
   Here P2PK coins freeze in Phase B like the others.
@@ -1029,7 +1040,7 @@ refuses it (see Known limits).
 
 | What | Where |
 |---|---|
-| The deployment: never active by default on all five networks; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the genesis block in no phase and block 1 in Phase A or Phase B with delays of 0; the block after the largest height an int holds; the values of the two options, and a negative delay from a caller of the kernel library | `src/test/pqsunset_tests.cpp` |
+| The deployment: never active by default on main, testnet3, testnet4, signet and regtest; refused outside regtest, through `-vbparams`, the two options and the parameters of a caller; the phase of each block when always active, when activated by signalling, with the default delays, with `pq` off and with `pq` active later; the genesis block in no phase and block 1 in Phase A or Phase B with delays of 0; the block after the largest height an int holds; the values of the two options, and a negative delay from a caller of the kernel library | `src/test/pqsunset_tests.cpp` |
 | The outputs that Phase A allows and refuses | `src/test/pqsunset_tests.cpp` |
 | The script rule of Phase B: spends of P2PK, P2PKH, bare and P2SH multisig, P2SH `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, P2WPKH, P2WSH multisig, `OP_CHECKSIGVERIFY` and `OP_CHECKMULTISIGVERIFY`, the P2TR key path, P2TR script paths with `OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and 1-of-2 `OP_CHECKSIGADD`, and a P2MR Schnorr leaf are valid without the rule and fail with it; a P2MR SLH-DSA leaf, a P2WSH hash lock, `<empty> <key> OP_CHECKSIG OP_NOT` (bare, P2WSH, tapscript), 0-of-1 `OP_CHECKMULTISIG` and a tapscript `OP_CHECKSIGADD` with an empty signature are valid with it; the error does not depend on an invalid or unknown public key, nor on which signature of `OP_CHECKMULTISIG` is not empty; a key path spend with an invalid signature fails with the error of the rule | `src/test/pqsunset_tests.cpp` |
 | No script vector of v32.1 changes without the rule, and adding the rule never makes an invalid spend valid | `src/test/transaction_tests.cpp`, `src/test/script_tests.cpp`, `src/test/txvalidationcache_tests.cpp`, the `script_flags` fuzz target |
@@ -1040,3 +1051,82 @@ refuses it (see Known limits).
 | The wallet in Phase A, below the RPCs: the functions that make new addresses for every caller, the graphical interface included, refuse a P2WPKH address for receiving and for change, and a P2MR address in a wallet without P2MR descriptors, with the errors of the RPCs; with P2MR descriptors they give P2MR addresses | `src/wallet/test/wallet_tests.cpp` |
 | The wallet in Phase A: before it, a payment to P2WPKH and change of the type of `-changetype`; in it, payments to P2WPKH and P2TR refused by `sendtoaddress`, `sendmany`, `sendall`, `send`, `walletcreatefundedpsbt`, `fundrawtransaction` and `psbtbumpfee`, and a P2WPKH change address; P2MR change with `-changetype=bech32` and `change_type` `bech32`, after `bumpfee` too; an `OP_RETURN` output; addresses of each type; a wallet without P2MR descriptors before and after `createwalletdescriptor "p2mr"`; `migratetop2mr`; a node without `pqsunset` pays P2WPKH at the same height | `test/functional/wallet_pqsunset.py` |
 | The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; a payment from P2MR coins when the next block is the last of Phase A signs through the Schnorr leaf and pays for that leaf, is dropped at the boundary, and `bumpfee` replaces it with one through the SLH-DSA leaf that pays at least the fee rate times its size and is mined; `sendtoaddress` signs through the SLH-DSA leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SLH-DSA leaf; `walletprocesspsbt` completes through the SLH-DSA leaf a PSBT that got a Schnorr signature, not finalized, before Phase B, and the mempool accepts it; `migratetop2mr` fails; `sendall` leaves the coin | `test/functional/wallet_pqsunset.py` |
+
+## Part 5: the pqsignet test network
+
+`pqsignet` is a sixth network, a signet as BIP 325 defines it: a block is valid only when its
+coinbase carries a solution that satisfies the network's challenge script, so only the holders of
+the challenge's keys can make blocks. It has its own genesis block, message start, data folder and
+ports, so that it cannot mix with another network. On it the `pq` deployment is always active, so
+P2MR outputs and SLH-DSA signatures can be used from block 1, by anyone who builds this fork.
+
+Everything in this part is this fork's decision. The decisions are listed with their reasons under
+Decisions (F1 to F5).
+
+### The network
+
+| | |
+|---|---|
+| Name | `pqsignet` |
+| Chosen with | `-chain=pqsignet`, on the command line or as `chain=pqsignet` in the config file. There is no `-pqsignet` option (F1). |
+| Config file section | `[pqsignet]`. A `[signet]` section does not apply to it. |
+| Data folder | `pqsignet/` in the data directory |
+| P2P port | 39333; the default onion port is 39334 |
+| RPC port | 39332 |
+| Genesis block | Time 1796515200 (2026-12-06 00:00:00 UTC), nonce 11012615, bits `0x1e0377ae`, version 1, 50 BTC to the coinbase of the other networks. The nonce is the lowest that meets the target. |
+| Genesis block hash | `000002cdde96f6f31755c916c475f267d3ded6a8d6fab24099e1d2a9f941d58a` |
+| Challenge | `512102579770a70cf684e72bf32d7ba571d82bf049b47af58fec6e79dec0f5d22cdda12103839a255e1529474140392c77fac444dc997043b11ce7b99115607c703d7ce75552ae`, that is `OP_1 <key 1> <key 2> OP_2 OP_CHECKMULTISIG`: a block needs a signature by either key (F3) |
+| Message start | `12c7a018`, the first four bytes of the double SHA-256 of the challenge with its length byte, as on signet |
+| Addresses | Bech32 prefix `tb`; the base58 and extended key prefixes of signet; BIP 32 coin type 1 (F5) |
+| Seeds | The DNS seed `seed.pqsignet.magneton.io`. No fixed seeds. |
+| `pq` deployment | Always active (F2) |
+| `pqsunset` deployment | Never active (F2a) |
+| Other consensus numbers | Those of signet (F4): a target of 10 minutes per block, a new difficulty every 2016 blocks, the proof-of-work limit and the subsidy of signet, and BIP 34, BIP 65, BIP 66, CSV and segwit from block 1 |
+| Not present | Assumeutxo snapshots, an assumed-valid block, a minimum chain work and transaction statistics for the progress estimate. The node assumes 1 GB of disk space for blocks and 1 GB for the chain state. |
+
+On `pqsignet`, `-vbparams=pq:...`, `-vbparams=pqsunset:...`, `-pqsunsetphasea` and
+`-pqsunsetphaseb` make the node refuse to start, with "The pq deployment can only be changed on
+regtest." or "The pqsunset deployment can only be changed on regtest.", as on the other networks
+outside regtest. The chain parameters cannot be built with either deployment changed by any other
+caller either.
+
+`-signetchallenge` and `-signetseednode` work on `pqsignet` as they do on signet (F3a). Another
+challenge gives a separate network with another message start, the same genesis block and the same
+deployments. Such a network has no seeds unless `-signetseednode` names some. On main, testnet3,
+testnet4 and regtest the two options are ignored, as in v32.1.
+
+`getblockchaininfo` and `getmininginfo` give `signet_challenge`, and `getblocktemplate` gives it and
+must be called with the `signet` rule, as on signet. Their `chain` field is `pqsignet`.
+
+### Decisions
+
+| # | Decision | Reason | Cost |
+|---|---|---|---|
+| F1 | The name is `pqsignet`, chosen with `-chain=pqsignet` only. It has the data folder `pqsignet/`, the P2P port 39333, the RPC port 39332 and its own genesis block. | A genesis block, message start, folder and ports of its own keep a `pqsignet` node from joining, or writing into the data of, any other network, the default signet included. Without a `-pqsignet` option the parsing of the chain options does not change. | About 12 files of Bitcoin Core get one more case for the new network, and each is a possible conflict when the fork moves to a new release. |
+| F2 | `pq` is always active on `pqsignet`. | The network exists so that P2MR outputs and SLH-DSA signatures can be used on a chain shared with others. A new chain has no users who would have to signal. | None for existing networks: it is a new chain, and ending it costs only its server. |
+| F2a | `pqsunset` is never active on `pqsignet`. | Phase B freezes every coin outside P2MR, faucet coins included, so a public chain with it would stop being usable for the tests it exists for. A later release can start the deployment with signalling by the block signer. | The phases of Part 4 cannot be seen on the public chain until then. |
+| F3 | A block is signed by one of two keys, one kept on the network's server and one offline as a spare. The private keys are not in this repository. | If the server's key is lost, the spare can sign blocks without a new release. | Whoever gets a key can make blocks and reorganise the test chain. No money is at risk. |
+| F3a | `-signetchallenge` and `-signetseednode` work on `pqsignet` as on signet. | Another challenge gives a private network with the `pq` rules active, which tests use. | None. |
+| F4 | 10-minute blocks and every other consensus number as on signet. | Tools and users that know signet need nothing new, and the network behaves like the others in time. | A confirmation takes about 10 minutes. |
+| F5 | The address prefix `tb` and BIP 32 coin type 1, as on every Bitcoin test network. | Wallets, libraries and the faucet already handle test network addresses and keys; a new prefix would need a change in each. | An address does not say which test network it belongs to. |
+
+### Not provided
+
+* A block explorer, released binaries (the network is used by building this fork) and a DNS
+  seeder program.
+* A `pqsignet` chain type in the kernel library: `btck_chain_parameters_create` offers the five
+  upstream networks only.
+* A network style of its own in the graphical interface. It uses the name `Bitcoin-Qt-pqsignet`
+  and the icon colours of signet.
+* A message start that tells a custom `pqsignet` network from a custom signet: both are taken
+  from the challenge alone, so a signet and a `pqsignet` node given the same `-signetchallenge`
+  have the same message start. Their genesis blocks differ, so neither accepts a header of the
+  other.
+* Support in external signers beyond the name: a signer is called with `--chain pqsignet`, and
+  whether it accepts that name depends on the signer.
+
+### Tests
+
+| What | Where |
+|---|---|
+| The name and `-chain=pqsignet`, no `-pqsignet` option, the `[pqsignet]` section of the config file; the genesis block and its hash, the challenge, the message start and the network it maps to, the ports and the data folder; the consensus numbers, address and key prefixes, headers-sync parameters and the absence of fixed seeds, snapshots, minimum chain work, assumed-valid block and transaction statistics; `pq` active and `pqsunset` not, for block 1 and block 1,000; `pq` and `pqsunset` never active on main, testnet3, testnet4 and signet up to two periods with every block signalling; `-vbparams` for both deployments, the two phase options and the parameters of a caller refused; another challenge gives another message start with `pq` active, and `-signetseednode` replaces the seeds; the two signet options leave main unchanged; a block signed by either key of a 1-of-2 challenge is valid, unsigned, signed by a third key, changed after signing or checked against the default challenge it is not; a snapshot made for `pqsignet` is refused on main with the error that names both networks, and one made for another challenge with the error for an unrecognized network | `src/test/pqsignet_tests.cpp` |
