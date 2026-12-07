@@ -2278,6 +2278,14 @@ util::Result<void> CWallet::LoadShrincsState()
     if (!state) return util::Error{util::ErrorString(state)};
     m_shrincs_state = std::move(*state);
     if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    {
+        // A state file put back on its own may give out one-time keys that this wallet's own
+        // transactions show as used. They are checked before anything can be signed.
+        LOCK(cs_wallet);
+        for (const auto& [_, wtx] : mapWallet) {
+            for (const auto& [_, tx] : wtx.GetTxs()) CheckShrincsSignatures(*tx);
+        }
+    }
     WalletLogPrintf("SHRINCS state: %s%s\n", m_shrincs_state->GetMode() == ShrincsState::Mode::STATEFUL ? "stateful" : "stateless-only: ", m_shrincs_state->StatelessReason());
     return {};
 }
