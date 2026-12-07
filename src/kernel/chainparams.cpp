@@ -160,7 +160,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
-        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        // OP_CHECKSHRINCS is not deployed on this network.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -311,7 +311,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
-        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        // OP_CHECKSHRINCS is not deployed on this network.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -439,7 +439,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1512;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
-        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        // OP_CHECKSHRINCS is not deployed on this network.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -575,7 +575,7 @@ protected:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 1815;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 2016;
-        // OP_CHECKSHRINCS is not deployed on either network. On regtest -vbparams=pqshrincs:... can change that.
+        // OP_CHECKSHRINCS is not deployed on signet. PQSigNetParams makes it always active.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -690,8 +690,8 @@ public:
 };
 
 /**
- * PQSigNet: a signet (BIP325) with its own challenge, genesis block and ports, on which the pq
- * deployment is always active and the pqsunset and pqshrincs deployments are never active.
+ * PQSigNet: a signet (BIP325) with its own challenge, genesis block and ports, on which the pq and
+ * pqshrincs deployments are always active and the pqsunset deployment is never active.
  */
 class PQSigNetParams : public SigNetBaseParams {
 public:
@@ -725,8 +725,10 @@ public:
         };
 
         SetSigNetCommon(ChainType::PQSIGNET, bin);
-        // The post-quantum rules are active from the first block after the genesis block.
+        // The post-quantum rules, OP_CHECKSHRINCS included, are active from the first block after the
+        // genesis block.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
 
         ApplyDeploymentOptions(options.dep_opts);
 
@@ -788,9 +790,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].threshold = 108;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].period = 144;
-        // OP_CHECKSHRINCS is never active. On regtest -vbparams=pqshrincs:... can change that.
+        // OP_CHECKSHRINCS is always active on regtest; it applies only while pq is active too. Use
+        // -vbparams=pqshrincs:... to override.
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit = 1;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].threshold = 108;
@@ -809,6 +812,14 @@ public:
         m_assumed_chain_state_size = 0;
 
         ApplyDeploymentOptions(opts.dep_opts);
+        // pqshrincs applies only while pq is active too. Unless pq is always active, pqshrincs is never
+        // active, unless -vbparams=pqshrincs:... says otherwise. So getdeploymentinfo and
+        // getblocktemplate never call it active while its rules wait for pq, and with pq off the node
+        // behaves as v32.1.
+        if (consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::ALWAYS_ACTIVE &&
+            !opts.dep_opts.version_bits_parameters.contains(Consensus::DEPLOYMENT_PQ_SHRINCS)) {
+            consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        }
         if (opts.pq_sunset_phase_a_delay.value_or(0) < 0 || opts.pq_sunset_phase_b_delay.value_or(0) < 0) {
             throw std::runtime_error("The pqsunset phase delays must not be negative.");
         }

@@ -203,8 +203,11 @@ std::unique_ptr<const CChainParams> RegTest(const std::vector<std::string>& args
 struct RegTestNodeSetup : public TestingSetup {
     RegTestNodeSetup() : TestingSetup{ChainType::REGTEST} {}
 };
-struct SHRINCSNodeSetup : public TestingSetup {
-    SHRINCSNodeSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-1:9223372036854775807"}}} {}
+struct SHRINCSOffNodeSetup : public TestingSetup {
+    SHRINCSOffNodeSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-2:9223372036854775807"}}} {}
+};
+struct WithoutPQNodeSetup : public TestingSetup {
+    WithoutPQNodeSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pq:-2:9223372036854775807"}}} {}
 };
 struct SHRINCSWithoutPQNodeSetup : public TestingSetup {
     SHRINCSWithoutPQNodeSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-1:9223372036854775807", "-vbparams=pq:-2:9223372036854775807"}}} {}
@@ -724,7 +727,7 @@ BOOST_AUTO_TEST_CASE(witness_standardness)
     BOOST_CHECK(!IsWitnessStandard(CTransaction{spend.tx}, coins));
 }
 
-BOOST_AUTO_TEST_CASE(deployment_never_active_by_default)
+BOOST_AUTO_TEST_CASE(deployment_defaults)
 {
     BOOST_CHECK_EQUAL(std::string{VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQ_SHRINCS].name}, "pqshrincs");
     for (const auto chain : ALL_CHAINS) {
@@ -733,8 +736,12 @@ BOOST_AUTO_TEST_CASE(deployment_never_active_by_default)
         const auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS]};
         BOOST_CHECK_EQUAL(deployment.bit, 1);
         BOOST_CHECK(deployment.bit < VERSIONBITS_NUM_BITS);
-        BOOST_CHECK_EQUAL(deployment.nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
-        BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS));
+        // Always active on regtest and pqsignet, where pq is always active too; never active on the
+        // four other networks.
+        const bool active{chain == ChainType::REGTEST || chain == ChainType::PQSIGNET};
+        BOOST_CHECK_EQUAL(deployment.nStartTime, active ? Consensus::BIP9Deployment::ALWAYS_ACTIVE : Consensus::BIP9Deployment::NEVER_ACTIVE);
+        BOOST_CHECK_EQUAL(DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS), active);
+        BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::ALWAYS_ACTIVE, active);
         // No other deployment of the network uses the bit.
         for (int pos{0}; pos < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++pos) {
             if (pos != Consensus::DEPLOYMENT_PQ_SHRINCS) BOOST_CHECK(consensus.vDeployments[pos].bit != deployment.bit);
@@ -767,11 +774,36 @@ BOOST_AUTO_TEST_CASE(deployment_only_changeable_on_regtest)
         }};
         BOOST_CHECK_EXCEPTION(create(), std::runtime_error, HasReason{"The pqshrincs deployment can only be changed on regtest."});
     }
-    const auto regtest{RegTest({"-vbparams=pqshrincs:-1:9223372036854775807"})};
-    BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
+    const auto regtest{RegTest({"-vbparams=pqshrincs:-2:9223372036854775807"})};
+    BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
     // The other post-quantum deployments are as they were.
     BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
     BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SUNSET].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
+}
+
+BOOST_AUTO_TEST_CASE(deployment_follows_pq)
+{
+    // On regtest pqshrincs is always active only while pq is always active. Otherwise it is never
+    // active, unless -vbparams=pqshrincs:... is given too: getdeploymentinfo and getblocktemplate
+    // then never call pqshrincs active while its rules wait for pq.
+    const auto start_time = [](const CChainParams& params) { return params.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime; };
+    constexpr int64_t ALWAYS{Consensus::BIP9Deployment::ALWAYS_ACTIVE}, NEVER{Consensus::BIP9Deployment::NEVER_ACTIVE};
+
+    // The default, and pq always active by -vbparams: unchanged.
+    BOOST_CHECK_EQUAL(start_time(*RegTest({})), ALWAYS);
+    BOOST_CHECK_EQUAL(start_time(*RegTest({"-vbparams=pq:-1:9223372036854775807"})), ALWAYS);
+
+    // pq off, scheduled, or scheduled to fail: pqshrincs never active.
+    for (const std::string pq : {"-vbparams=pq:-2:9223372036854775807", "-vbparams=pq:0:9223372036854775807", "-vbparams=pq:0:1"}) {
+        const auto params{RegTest({pq})};
+        BOOST_CHECK_MESSAGE(start_time(*params) == NEVER, pq);
+        BOOST_CHECK_MESSAGE(!DeploymentEnabled(params->GetConsensus(), Consensus::DEPLOYMENT_PQ_SHRINCS), pq);
+    }
+
+    // -vbparams=pqshrincs:... is kept as given: switched on with pq off, or scheduled with pq.
+    BOOST_CHECK_EQUAL(start_time(*RegTest({"-vbparams=pq:-2:9223372036854775807", "-vbparams=pqshrincs:-1:9223372036854775807"})), ALWAYS);
+    BOOST_CHECK_EQUAL(start_time(*RegTest({"-vbparams=pq:0:9223372036854775807", "-vbparams=pqshrincs:-1:9223372036854775807"})), ALWAYS);
+    BOOST_CHECK_EQUAL(start_time(*RegTest({"-vbparams=pq:0:9223372036854775807", "-vbparams=pqshrincs:0:9223372036854775807"})), 0);
 }
 
 BOOST_FIXTURE_TEST_CASE(block_flags_on_main, TestingSetup)
@@ -784,7 +816,18 @@ BOOST_FIXTURE_TEST_CASE(block_flags_on_main, TestingSetup)
     BOOST_CHECK((flags & SCRIPT_VERIFY_SHRINCS) == 0);
 }
 
-BOOST_FIXTURE_TEST_CASE(block_flags_without_deployment, RegTestNodeSetup)
+BOOST_FIXTURE_TEST_CASE(block_flags_by_default, RegTestNodeSetup)
+{
+    // On regtest the rule applies from block 1 without an option.
+    LOCK(cs_main);
+    const ChainstateManager& chainman{*m_node.chainman};
+    BOOST_CHECK_EQUAL(chainman.ActiveChain().Height(), 0);
+    const script_verify_flags flags{GetBlockScriptFlags(*chainman.ActiveChain().Tip(), chainman)};
+    BOOST_CHECK((flags & SCRIPT_VERIFY_P2MR) != 0);
+    BOOST_CHECK((flags & SCRIPT_VERIFY_SHRINCS) != 0);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_flags_with_deployment_off, SHRINCSOffNodeSetup)
 {
     LOCK(cs_main);
     const ChainstateManager& chainman{*m_node.chainman};
@@ -793,18 +836,21 @@ BOOST_FIXTURE_TEST_CASE(block_flags_without_deployment, RegTestNodeSetup)
     BOOST_CHECK((flags & SCRIPT_VERIFY_SHRINCS) == 0);
 }
 
-BOOST_FIXTURE_TEST_CASE(block_flags_with_deployment, SHRINCSNodeSetup)
+BOOST_FIXTURE_TEST_CASE(block_flags_need_pq, WithoutPQNodeSetup)
 {
+    // With pq off, pqshrincs is off too, and nothing is enforced.
     LOCK(cs_main);
     const ChainstateManager& chainman{*m_node.chainman};
+    BOOST_CHECK(!DeploymentEnabled(chainman, Consensus::DEPLOYMENT_PQ_SHRINCS));
     const script_verify_flags flags{GetBlockScriptFlags(*chainman.ActiveChain().Tip(), chainman)};
-    BOOST_CHECK((flags & SCRIPT_VERIFY_P2MR) != 0);
-    BOOST_CHECK((flags & SCRIPT_VERIFY_SHRINCS) != 0);
+    BOOST_CHECK((flags & SCRIPT_VERIFY_P2MR) == 0);
+    BOOST_CHECK((flags & SCRIPT_VERIFY_SHRINCS) == 0);
 }
 
-BOOST_FIXTURE_TEST_CASE(block_flags_need_pq, SHRINCSWithoutPQNodeSetup)
+BOOST_FIXTURE_TEST_CASE(block_flags_need_pq_when_switched_on, SHRINCSWithoutPQNodeSetup)
 {
-    // The rule applies only while the pq deployment is active too.
+    // The rule applies only while the pq deployment is active too: with pq off and pqshrincs switched
+    // on, nothing is enforced.
     LOCK(cs_main);
     const ChainstateManager& chainman{*m_node.chainman};
     const script_verify_flags flags{GetBlockScriptFlags(*chainman.ActiveChain().Tip(), chainman)};

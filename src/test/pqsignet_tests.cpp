@@ -252,7 +252,7 @@ BOOST_AUTO_TEST_CASE(pqsignet_default_params)
     BOOST_CHECK(!params->IsMockableChain());
 }
 
-//! (c) pq is active from block 1, pqsunset and pqshrincs are not.
+//! (c) pq and pqshrincs are active from block 1, pqsunset is not.
 BOOST_AUTO_TEST_CASE(pqsignet_deployments)
 {
     const MockChain mock{1001};
@@ -263,18 +263,18 @@ BOOST_AUTO_TEST_CASE(pqsignet_deployments)
     BOOST_CHECK(DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ));
     BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SUNSET));
     BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].bit, 1);
-    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
-    BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS));
+    BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime, Consensus::BIP9Deployment::ALWAYS_ACTIVE);
+    BOOST_CHECK(DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS));
     VersionBitsCache cache;
     for (const int height : {1, 1000}) {
         BOOST_CHECK(DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ, cache));
         BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SUNSET, cache));
-        BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SHRINCS, cache));
+        BOOST_CHECK(DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SHRINCS, cache));
         BOOST_CHECK(GetPQSunsetPhase(mock.Prev(height), consensus, cache) == PQSunsetPhase::NONE);
     }
 }
 
-//! (d) The pq deployment stays never active on the four other public networks.
+//! (d) The pq, pqsunset and pqshrincs deployments stay never active on the four other public networks.
 BOOST_AUTO_TEST_CASE(pqsignet_other_networks_unchanged)
 {
     // Every block signals every bit, so a deployment that could start would be active after two periods.
@@ -284,10 +284,12 @@ BOOST_AUTO_TEST_CASE(pqsignet_other_networks_unchanged)
         const auto& consensus{params->GetConsensus()};
         BOOST_CHECK(!consensus.signet_blocks || chain == ChainType::SIGNET);
         BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ));
+        BOOST_CHECK(!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQ_SHRINCS));
         VersionBitsCache cache;
         for (const int height : {0, 1, 2 * 2016 + 1}) {
             BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ, cache));
             BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SUNSET, cache));
+            BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(height), consensus, Consensus::DEPLOYMENT_PQ_SHRINCS, cache));
         }
         BOOST_CHECK(GetNetworkForMagic(params->MessageStart()) == chain);
     }
@@ -312,7 +314,7 @@ BOOST_AUTO_TEST_CASE(pqsignet_deployments_not_changeable)
     }
 }
 
-//! (f) Another challenge makes another network, with pq still active (F3a).
+//! (f) Another challenge makes another network, with pq and pqshrincs still active (F3a).
 BOOST_AUTO_TEST_CASE(pqsignet_other_challenge)
 {
     const MockChain mock{2};
@@ -327,6 +329,7 @@ BOOST_AUTO_TEST_CASE(pqsignet_other_challenge)
     VersionBitsCache cache;
     BOOST_CHECK(DeploymentActiveAfter(mock.Prev(1), consensus, Consensus::DEPLOYMENT_PQ, cache));
     BOOST_CHECK(!DeploymentActiveAfter(mock.Prev(1), consensus, Consensus::DEPLOYMENT_PQ_SUNSET, cache));
+    BOOST_CHECK(DeploymentActiveAfter(mock.Prev(1), consensus, Consensus::DEPLOYMENT_PQ_SHRINCS, cache));
 
     // Without a seed node, a network with another challenge has no seeds.
     BOOST_CHECK(ParamsFor(ChainType::PQSIGNET, {"-signetchallenge=51"})->DNSSeeds().empty());

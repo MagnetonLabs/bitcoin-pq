@@ -195,8 +195,9 @@ class PQSignetTest(BitcoinTestFramework):
             assert "!signet" in template["rules"]
             deployments = node.getdeploymentinfo(node.getblockhash(1))["deployments"]
             assert_equal(deployments["pq"]["active"], True)
+            assert_equal(deployments["pqshrincs"]["active"], True)
             assert "pqsunset" not in deployments
-            assert "pqshrincs" not in deployments
+            assert_equal(template["rules"][-2:], ["pq", "pqshrincs"])
         assert_equal(node0.getmempoolinfo()["maxmempool"], 100 * 1000 * 1000)
 
     def test_spare_key(self):
@@ -266,9 +267,10 @@ class PQSignetTest(BitcoinTestFramework):
                 origins = re.findall(r"\[[0-9a-f]{8}/([0-9]+)h/([0-9]+)h/", descriptor["desc"])
                 assert origins and all(coin_type == "1" for _, coin_type in origins), descriptor["desc"]
 
-        self.log.info("-vbparams cannot change the pq deployment on pqsignet")
+        self.log.info("-vbparams cannot change the pq and pqshrincs deployments on pqsignet")
         self.stop_node(1)
         node1.assert_start_raises_init_error(self.extra_args[1] + ["-vbparams=pq:0:1"], "Error: The pq deployment can only be changed on regtest.")
+        node1.assert_start_raises_init_error(self.extra_args[1] + ["-vbparams=pqshrincs:-2:9223372036854775807"], "Error: The pqshrincs deployment can only be changed on regtest.")
 
         self.log.info("With the README's fallback fee migratetop2mr moves them to a P2MR address")
         # -p2mrspend=slhdsa is for test_slhdsa_spend; it does not change how older coins are spent.

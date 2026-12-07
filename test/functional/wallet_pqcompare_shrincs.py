@@ -16,8 +16,8 @@ out of the transaction) and records, for each key and one-time key, the signatur
 Stateful signing is deterministic: the same one-time key and message give the same signature.
 Two different signatures of one one-time key are therefore a reuse.
 
-The pqshrincs deployment is switched on with -vbparams on every node; it is never active
-otherwise. The test keys are made here.
+The pqshrincs deployment is active on regtest by default; one part of the test switches it off
+on one node with -vbparams. The test keys are made here.
 
 If the environment variable PQCOMPARE_RESULTS names a file, the numbers of the mined wallet
 transactions are written to it.
@@ -60,7 +60,7 @@ from test_framework.util import (
     assert_raises_rpc_error,
 )
 
-SHRINCS_ON = "-vbparams=pqshrincs:-1:9223372036854775807"
+SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
 KEYPOOL = 4
 FEE_RATE = 10  # sat/vB
 STATELESS = 5777
@@ -253,7 +253,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
 
     def set_test_params(self):
         self.num_nodes = 2
-        self.base_args = [SHRINCS_ON, "-p2mrspend=shrincs", f"-keypool={KEYPOOL}", "-unsafesqlitesync=0"]
+        self.base_args = ["-p2mrspend=shrincs", f"-keypool={KEYPOOL}", "-unsafesqlitesync=0"]
         self.extra_args = [self.base_args, self.base_args]
 
     def skip_test_if_missing_module(self):
@@ -450,7 +450,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.mine()
         self.sync_blocks()
         dest = self.receiver.getnewaddress("", "p2mr")
-        off_args = [a for a in self.base_args if a != SHRINCS_ON]
+        off_args = self.base_args + [SHRINCS_OFF]
         self.restart_node(1, off_args + ["-wallet=off"])
         self.connect_nodes(0, 1)
         s.rebind(node)

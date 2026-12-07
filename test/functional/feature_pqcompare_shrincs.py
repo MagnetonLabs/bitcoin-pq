@@ -5,9 +5,10 @@
 """Test OP_CHECKSHRINCS, the SHRINCS signature check in Pay-to-Merkle-Root leaves, and
 measure the transactions that spend through it.
 
-Node 0 has the "pqshrincs" deployment switched on with -vbparams; it is never active
-otherwise, on regtest or anywhere else. Node 1 runs with the defaults. The nodes are
-not connected: node 1 is given the blocks of node 0, and accepts every one of them.
+Node 0 runs with the defaults: on regtest the "pqshrincs" deployment is always active.
+Node 1 has it switched off with -vbparams, and behaves as a node without the rule. The
+nodes are not connected: node 1 is given the blocks of node 0, and accepts every one of
+them.
 
 SHRINCS has a stateful path (small signatures, each from a one-time key) and a
 stateless path (5,777 bytes). The measured transactions are:
@@ -64,7 +65,7 @@ from test_framework.util import (
 )
 from test_framework.wallet import MiniWallet
 
-SHRINCS_ON = "-vbparams=pqshrincs:-1:9223372036854775807"
+SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
 AMOUNT = 1_000_000
 FEE_RATE = 10  # satoshis per virtual byte
 SEQUENCE = 0xfffffffd
@@ -91,8 +92,8 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.extra_args = [
-            ["-acceptnonstdtxn=0", SHRINCS_ON],
             ["-acceptnonstdtxn=0"],
+            ["-acceptnonstdtxn=0", SHRINCS_OFF],
         ]
 
     def setup_network(self):
@@ -228,7 +229,7 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal(old_node.getbestblockhash(), tip)
 
     def test_deployment(self):
-        self.log.info("The deployment is active on node 0 only, and only because -vbparams says so")
+        self.log.info("The deployment is active on node 0 by default, and off on node 1 because -vbparams says so")
         node, old_node = self.nodes
         info = node.getdeploymentinfo()
         assert_equal(info["deployments"]["pqshrincs"]["active"], True)
@@ -240,6 +241,17 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         assert "SHRINCS" not in old_info["script_flags"]
         assert "P2MR" in old_info["script_flags"]
         assert "pqsunset" not in info["deployments"]
+        # Listed as pq is: always active from the genesis block, without signalling.
+        assert_equal(info["deployments"]["pqshrincs"], info["deployments"]["pq"])
+        assert_equal(info["deployments"]["pqshrincs"]["bip9"]["status"], "active")
+        assert_equal(info["deployments"]["pqshrincs"]["height"], 0)
+        self.log.info("- getblocktemplate lists the rule pqshrincs on node 0, a rule a client may ignore, and not on node 1")
+        template = node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(template["rules"][-2:], ["pq", "pqshrincs"])
+        assert "pqshrincs" not in template["vbavailable"]
+        old_template = old_node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(old_template["rules"][-1], "pq")
+        assert "pqshrincs" not in old_template["vbavailable"]
 
     def test_payments(self):
         node = self.nodes[0]
@@ -410,6 +422,27 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         recovery = self.scenarios[-1]
         assert_equal((again["size"], again["weight"], again["vsize"]), (recovery["size"], recovery["weight"], recovery["vsize"]))
 
+    def test_pq_off(self):
+        self.log.info("With pq off, pqshrincs is off too, and the RPCs answer as Bitcoin Core v32.1")
+        self.restart_node(1, extra_args=["-acceptnonstdtxn=0", "-vbparams=pq:-2:9223372036854775807"])
+        info = self.nodes[1].getdeploymentinfo()
+        assert_equal(sorted(info["deployments"]), ["bip34", "bip65", "bip66", "csv", "segwit", "testdummy"])
+        assert not {"P2MR", "SLHDSA", "SHRINCS"} & set(info["script_flags"])
+        assert_equal(self.nodes[1].getblocktemplate({"rules": ["segwit"]})["rules"], ["csv", "!segwit", "taproot"])
+
+        self.log.info("With pq scheduled, or scheduled to fail, pqshrincs is never active unless scheduled too")
+        for pq in ["-vbparams=pq:0:9223372036854775807", "-vbparams=pq:0:1"]:
+            self.restart_node(1, extra_args=["-acceptnonstdtxn=0", pq])
+            info = self.nodes[1].getdeploymentinfo()
+            assert "pqshrincs" not in info["deployments"]
+            assert_equal(info["deployments"]["pq"]["active"], False)
+            assert not {"P2MR", "SLHDSA", "SHRINCS"} & set(info["script_flags"])
+            assert_equal(self.nodes[1].getblocktemplate({"rules": ["segwit"]})["rules"], ["csv", "!segwit", "taproot"])
+        self.restart_node(1, extra_args=["-acceptnonstdtxn=0", "-vbparams=pq:0:9223372036854775807", "-vbparams=pqshrincs:0:9223372036854775807"])
+        info = self.nodes[1].getdeploymentinfo()
+        assert_equal(info["deployments"]["pqshrincs"]["active"], False)
+        assert_equal(info["deployments"]["pqshrincs"]["bip9"]["start_time"], 0)
+
     def write_results(self):
         path = os.environ.get("PQCOMPARE_RESULTS")
         if not path:
@@ -437,6 +470,7 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
 
         assert_equal([row["name"] for row in self.scenarios], ["payment", "payment_later_2", "payment_later_5", "payment_later_10", "payment_later_255", "recovery"])
         assert_equal(self.nodes[0].getbestblockhash(), self.nodes[1].getbestblockhash())
+        self.test_pq_off()
         self.write_results()
 
 

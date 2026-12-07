@@ -15,11 +15,14 @@ the supply schedule, is unchanged.
 | 2 | Post-quantum signature opcode `OP_CHECKSLHDSA` (SLH-DSA-SHA2-128s, [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)) | Implemented |
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
 | 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only, off by default | Implemented: Phase A, and Phase B as a freeze only, without the rescue protocol of the BIP |
-| 5 | The `pqsignet` test network: a signet ([BIP 325](https://github.com/bitcoin/bips/blob/master/bip-0325.mediawiki)) on which the rules of Parts 1 to 3 are active from block 1. Not from a BIP. | Implemented: the chain parameters, a faucet and the files for a server. Not online yet. |
+| 5 | The `pqsignet` test network: a signet ([BIP 325](https://github.com/bitcoin/bips/blob/master/bip-0325.mediawiki)) on which the rules of Parts 1 to 3 and 6 are active from block 1. Not from a BIP. | Implemented: the chain parameters, a faucet and the files for a server. Not online yet. |
+| 6 | Post-quantum signature opcode `OP_CHECKSHRINCS` (SHRINCS, [draft BIP](https://github.com/SHRINCS/shrincs-bip) of 2026-12-05), on regtest and `pqsignet` | Implemented |
 
 ## Deployment
 
-The rules are one version bits deployment named `pq` (bit 3).
+The rules of Parts 1 to 3 are one version bits deployment named `pq` (bit 3). Part 4 and Part 6
+have deployments of their own, `pqsunset` and `pqshrincs`, whose rules apply only while `pq` is
+active too.
 
 | Network | State |
 |---|---|
@@ -1075,9 +1078,9 @@ refuses it (see Known limits).
 coinbase carries a solution that satisfies the network's challenge script, so only the holders of
 the challenge's keys can make blocks. The genesis block is the one exception: it is exempt from the
 check (`src/signet.cpp`). It has its own genesis block, message start, data folder and ports, so
-that it cannot mix with another network. On it the `pq` deployment is always active, so that P2MR
-outputs and SLH-DSA signatures can be used from block 1 on a chain meant to be shared by several
-people.
+that it cannot mix with another network. On it the `pq` and `pqshrincs` deployments are always
+active, so that P2MR outputs and SLH-DSA and SHRINCS signatures can be used from block 1 on a chain
+meant to be shared by several people.
 
 The network is not online yet: no public node, block signer or faucet runs. This part describes
 the code and the files in this repository, and what the tests show on networks that they start
@@ -1105,7 +1108,7 @@ Decisions (F1 to F9). A statement that no test shows is marked "not tested".
 | Seeds | The DNS seed `seed.pqsignet.magneton.io` (F6). No fixed seeds. |
 | `pq` deployment | Always active (F2) |
 | `pqsunset` deployment | Never active (F2a) |
-| `pqshrincs` deployment | Never active |
+| `pqshrincs` deployment | Always active (H1, Part 6) |
 | Other consensus numbers | Those of signet (F4): a target of 10 minutes per block, a new difficulty every 2016 blocks, the proof-of-work limit and the subsidy of signet, and BIP 34, BIP 65, BIP 66, CSV and segwit from block 1 |
 | Not present | Assumeutxo snapshots, an assumed-valid block, a minimum chain work and transaction statistics for the progress estimate. The node assumes 1 GB of disk space for blocks and 1 GB for the chain state. |
 
@@ -1127,8 +1130,8 @@ this for main only.
 `getblockchaininfo` and `getmininginfo` give `signet_challenge`, and their `chain` field is
 `pqsignet`. `getblocktemplate`, called with the rules `signet` and `segwit`, gives
 `signet_challenge` and lists `!signet` in `rules`; as on signet, the code refuses a call without
-the `signet` rule (not tested on `pqsignet`). `getdeploymentinfo` lists `pq` as active and does not
-list `pqsunset` or `pqshrincs`.
+the `signet` rule (not tested on `pqsignet`); its `rules` also list `pq` and `pqshrincs`.
+`getdeploymentinfo` lists `pq` and `pqshrincs` as active and does not list `pqsunset`.
 
 ### What a node accepts and refuses
 
@@ -1331,18 +1334,18 @@ the README have not been run (see Not provided).
 |---|---|
 | The name and `-chain=pqsignet`; `-pqsignet` refused ("Invalid parameter -pqsignet"); the `[pqsignet]` section of the config file recognized and used, `[signet]` not, also for an option set only in `[signet]` (`pqsignet_name`) | `src/test/pqsignet_tests.cpp` |
 | The genesis block, its time, nonce and hash, and that it differs from signet's; the challenge, the message start and the network it maps back to; the ports and the data folder; the consensus numbers equal to signet's; the address and key prefixes and a test network; the DNS seed and no fixed seeds, snapshots, minimum chain work, assumed-valid block or transaction statistics; assumed sizes of 1 GB; the headers-sync parameters of signet (`pqsignet_default_params`) | `src/test/pqsignet_tests.cpp` |
-| `pq` active and `pqsunset` and `pqshrincs` not, for block 1 and block 1,000, and no sunset phase (`pqsignet_deployments`) | `src/test/pqsignet_tests.cpp` |
-| `pq` and `pqsunset` not active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit, and each message start maps back to its network (`pqsignet_other_networks_unchanged`) | `src/test/pqsignet_tests.cpp` |
+| `pq` and `pqshrincs` active and `pqsunset` not, for block 1 and block 1,000, and no sunset phase (`pqsignet_deployments`) | `src/test/pqsignet_tests.cpp` |
+| `pq`, `pqsunset` and `pqshrincs` not active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit, and each message start maps back to its network (`pqsignet_other_networks_unchanged`) | `src/test/pqsignet_tests.cpp` |
 | `-vbparams=pq:0:1`, `-vbparams=pqsunset:0:1`, `-vbparams=pqshrincs:0:1`, `-pqsunsetphasea` and `-pqsunsetphaseb` refused with the errors above, and so are the three deployments changed by a caller that builds the parameters (`pqsignet_deployments_not_changeable`) | `src/test/pqsignet_tests.cpp` |
-| Another challenge: another message start that maps to no network, the same genesis block and P2P port, `pq` active and `pqsunset` not; `-signetseednode` replaces the seeds, and without it there are none (`pqsignet_other_challenge`) | `src/test/pqsignet_tests.cpp` |
+| Another challenge: another message start that maps to no network, the same genesis block and P2P port, `pq` and `pqshrincs` active and `pqsunset` not; `-signetseednode` replaces the seeds, and without it there are none (`pqsignet_other_challenge`) | `src/test/pqsignet_tests.cpp` |
 | `-signetchallenge` and `-signetseednode` change nothing on main (`pqsignet_options_ignored_on_main`) | `src/test/pqsignet_tests.cpp` |
 | A snapshot made for `pqsignet` read on main fails with the error that names both networks; one made for another challenge with the error for an unrecognized network (`pqsignet_snapshot_network`) | `src/test/pqsignet_tests.cpp` |
 | A block signed by either key of a 1-of-2 challenge is valid; unsigned, signed by a third key, changed after signing, or signed for the test challenge and checked against the network's challenge, it is not (`pqsignet_block_signature`) | `src/test/pqsignet_tests.cpp` |
 | No two deployments of `pqsignet` share a bit, and each can reach its final state (`versionbits_computeblockversion`); the genesis block, the target timespan and the proof-of-work limit of `pqsignet` are consistent (`ChainParams_PQSIGNET_sanity`) | `src/test/versionbits_tests.cpp`, `src/test/pow_tests.cpp` |
-| 110 blocks signed by key 1 made with `contrib/signet/miner --chain=pqsignet`, one start of the tool per block, and followed by a second node (on a host clock later than 2026-12-05 22:30 UTC, because the tool holds back a block dated more than 1 h 55 min after the host clock); `chain` and `signet_challenge` in `getblockchaininfo` and `getmininginfo`; `signet_challenge` and `!signet` in `getblocktemplate`; `pq` active and `pqsunset` and `pqshrincs` not listed in `getdeploymentinfo`; the value of the `[pqsignet]` section used and that of `[signet]` not (`test_chain`) | `test/functional/feature_pqsignet.py` |
+| 110 blocks signed by key 1 made with `contrib/signet/miner --chain=pqsignet`, one start of the tool per block, and followed by a second node (on a host clock later than 2026-12-05 22:30 UTC, because the tool holds back a block dated more than 1 h 55 min after the host clock); `chain` and `signet_challenge` in `getblockchaininfo` and `getmininginfo`; `signet_challenge`, `!signet`, `pq` and `pqshrincs` in `getblocktemplate`; `pq` and `pqshrincs` active and `pqsunset` not listed in `getdeploymentinfo`; the value of the `[pqsignet]` section used and that of `[signet]` not (`test_chain`) | `test/functional/feature_pqsignet.py` |
 | A block made with a wallet that holds only key 2 accepted by the other node (`test_spare_key`) | `test/functional/feature_pqsignet.py` |
 | An unsigned block and the same block signed by a third key refused with `bad-signet-blksig`, the tip unchanged; signed by key 1 it is accepted (`test_bad_blocks`) | `test/functional/feature_pqsignet.py` |
-| Coins on `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses: `migratetop2mr {"dry_run": false}` refused with the error above on a node with `-fallbackfee=0`; coin type 1 in the wallet's ranged descriptors; `-vbparams=pq:0:1` refused at startup; after a restart with `-fallbackfee=0.0001` the coins moved with 4 inputs in all, mined, and held on `tb1z...` addresses, less the fees reported (`test_migration`) | `test/functional/feature_pqsignet.py` |
+| Coins on `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses: `migratetop2mr {"dry_run": false}` refused with the error above on a node with `-fallbackfee=0`; coin type 1 in the wallet's ranged descriptors; `-vbparams=pq:0:1` and `-vbparams=pqshrincs:-2:9223372036854775807` refused at startup; after a restart with `-fallbackfee=0.0001` the coins moved with 4 inputs in all, mined, and held on `tb1z...` addresses, less the fees reported (`test_migration`) | `test/functional/feature_pqsignet.py` |
 | With `-p2mrspend=slhdsa` a payment from migrated coins mined with a 7,856-byte signature in every input (`test_slhdsa_spend`) | `test/functional/feature_pqsignet.py` |
 | A block signed by key 1 with a P2MR spend whose SLH-DSA signature has one bit changed refused with "block-script-verify-flag-failed (Invalid SLH-DSA signature)", the tip unchanged; the same block with the valid spend accepted (`test_pq_rules_in_blocks`) | `test/functional/feature_pqsignet.py` |
 | The message start of the public network in the framework's table equals the one derived from its challenge; a v1 connection to and from a node of the default signet ended at the first message with the log line above; neither network's node accepts the other's block 1 (`bad-signet-blksig`) or its header ("Must submit previous header (<hash>) first"), and neither tip moves (`test_other_network`) | `test/functional/feature_pqsignet.py` |
@@ -1353,3 +1356,179 @@ the README have not been run (see Not provided).
 | The faucet's failures: no fee estimate and no fallback fee answered with 503 and the claim undone, then paid after a restart with `-fallbackfee=0.0001`; a state file that cannot be read, has times that are infinite, not a number, negative or 400 digits long, or keys of the wrong shape, and bad options (amounts, `--listen` values `:0`, `[127.0.0.1:0`, `::1:0`) stop it at start; a second faucet on the same state file refuses to start; `--amount=00.0200` pays 0.02; a client that sends a byte every 2 seconds is cut off; a payment whose outcome is not known (no answer within `--rpc-timeout`, an answer that is not a txid or not text, `bitcoin-cli` killed, a failed connection, error -1, and a payment made by the node whose answer is lost) answered with 503 and the claim kept for the address and for the client; error -6 answered with 503 and the claim undone; an empty wallet answered with 503 without the node's text, and the claim made again after the wallet is funded; a wallet that is not loaded and a node that cannot be reached answered with 503; control characters from a client and from `bitcoin-cli` escaped in the log, and long text cut | `test/functional/tool_pqsignet_faucet.py` |
 | The faucet pays a `legacy`, a `p2sh-segwit`, a `bech32`, a `bech32m` and a `p2mr` address; cross-origin headers only with `--allow-origin` (the preflight answered with 204), which refuses a wildcard, a path and an empty value; the restricted RPC name refused (HTTP 403) for every other method tried, and its `sendtoaddress` on the coinless wallet `signer` refused for lack of funds | `test/functional/tool_pqsignet_faucet.py` |
 | `miner.sh` with the wallets `signer` (blank, the signing key only) and `faucet`: settings with a blank or a quote stop it with exit status 2 before anything is mined; a first start on a chain at height 0 and a second start with two wallets made above their key pool each pay one address of the faucet wallet, which counts every reward after `rescanblockchain`, while the signer wallet holds no coins | `test/functional/tool_pqsignet_miner.py` |
+
+## Part 6: SHRINCS
+
+A leaf script of a P2MR output can check a signature of SHRINCS, a hash-based scheme with two ways
+to sign under one public key: a stateful one, whose small signatures each use up one of 256
+one-time keys, and a stateless one, an SLH-DSA signature with other parameters. A signer that
+cannot be sure which one-time keys it has used signs statelessly. Which way a signature was made
+is visible only in its size; the opcode accepts both.
+
+The scheme is the draft BIP "SHRINCS: A Compact Hash-Based Signature Scheme" as it stood on
+2026-12-05 ([shrincs-bip](https://github.com/SHRINCS/shrincs-bip), commit `0dc3bf3`), which has no
+BIP number. The draft is not final: a later revision can change every byte of a signature (H2).
+Everything else in this part is this fork's decision; the decisions are listed under Decisions (H1
+and H2). The measured numbers below are from [signature-comparison.md](signature-comparison.md),
+which says how each was obtained.
+
+| Item | Value |
+|---|---|
+| Opcode | `OP_CHECKSHRINCS`, byte `0x81` |
+| Scheme | `shrincs_verify` of the draft with an empty context string |
+| Public key | 48 bytes: `pk_seed`, the root of the stateless tree and the root of the stateful tree, 16 bytes each |
+| Signature, stateful | 531 + ⌈min(d, 64) / 8⌉ + 16 d bytes for a one-time key at depth d (1 to 255): 548 to 4,619 bytes |
+| Signature, stateless | 5,777 bytes |
+| Hash type | Optionally one byte after the signature, as in Part 2 |
+| Key version in the signature message | 4 |
+| Deployment | `pqshrincs`, bit 1 |
+
+Byte `0x81` is `OP_RIGHT` in other scripts, where it stays disabled, and `OP_SUCCESS129` in
+Taproot leaves, where it stays that. Programs that print scripts, this one included, show it as
+`OP_RIGHT`. There is no `OP_CHECKSHRINCSVERIFY`: write `OP_CHECKSHRINCS OP_VERIFY`.
+
+### Deployment
+
+| Network | State |
+|---|---|
+| main, testnet3, testnet4, signet | Never active |
+| regtest | Always active (H1). `-vbparams=pqshrincs:-2:9223372036854775807` turns it off, and `-vbparams=pqshrincs:<start>:<timeout>` schedules it. Signalling uses periods of 144 blocks and a threshold of 108. Unless `pq` is always active, `pqshrincs` is never active unless `-vbparams=pqshrincs:...` is given too, so a tester who schedules `pq` by version bits must schedule `pqshrincs` explicitly as well. |
+| pqsignet | Always active, also with another `-signetchallenge` (Part 5) |
+
+The rules apply to a block only while `pq` is active for it too. While both are, the script
+verification flag `SCRIPT_VERIFY_SHRINCS` (shown as `SHRINCS`) is part of the block's consensus
+flags, and of the flags of the mempool for the next block. `-vbparams=pqshrincs:-1:9223372036854775807`
+with `pq` off is accepted on regtest and enforces nothing.
+
+`-vbparams` cannot change the `pqshrincs` deployment on any other network: the node refuses to
+start ("The pqshrincs deployment can only be changed on regtest."). The chain parameters of those
+networks cannot be built with the deployment changed by any other caller either.
+
+`getdeploymentinfo` lists `pqshrincs` where it is not never active, and `getblocktemplate` lists
+`pqshrincs` in `rules` while it is active, without the `!` prefix of BIP 9: the rules change no
+part of a block that a mining client builds itself. On main, testnet3, testnet4 and signet, and
+on regtest with `pq` off, their output is the same as Bitcoin Core's. On regtest with `pq` scheduled
+or scheduled to fail and no `-vbparams=pqshrincs:...`, they do not list `pqshrincs`.
+
+The rules are a soft fork: every spend that is valid with them is valid without them. While they
+do not apply, `0x81` in a P2MR leaf is `OP_SUCCESS129`: a block may spend through such a leaf
+with any witness, and the mempool refuses the spend as non-standard. A SHRINCS signature is larger
+than 80 bytes, so such a spend is refused with `bad-witness-nonstandard`.
+
+### Where the opcode is defined
+
+`OP_CHECKSHRINCS` is defined in the leaf script of a P2MR spend with leaf version `0xc0`, while the
+rules apply. In step 9 of part 1, byte `0x81` is then not one of the `OP_SUCCESSx` opcodes. A
+leaf script *has* the opcode if byte `0x81` appears in it as an opcode, executed or not, as in
+Part 2. Nothing else changes, and `OP_CHECKSLHDSA` keeps its rules in the same leaf.
+
+### Execution
+
+The opcode takes the public key from the top of the stack and the signature from below it.
+
+1. If the stack has fewer than two elements, fail.
+2. If the signature is not empty, subtract its size in bytes from the signature validation weight
+   budget of BIP 342, but at least 50. If the budget is then below zero, fail.
+3. If the public key is empty, fail.
+4. If the public key has 48 bytes and the signature is not empty:
+   1. The first byte of the signature gives its size S: 5,777 bytes if the byte is 255, and
+      otherwise the size of a stateful signature at depth d = 255 − (first byte). If the signature
+      has neither S nor S + 1 bytes, fail ("Invalid SHRINCS signature size").
+   2. With S + 1 bytes, the last byte is the hash type and is removed. If it is `0x00`, fail
+      ("Invalid SHRINCS signature hash type"). With S bytes the hash type is `0x00`
+      (`SIGHASH_DEFAULT`).
+   3. Compute the signature message of BIP 342 for that hash type with key version 4. If the hash
+      type is not one BIP 341 defines, or it is `SIGHASH_SINGLE` without a matching output, fail
+      ("Invalid SHRINCS signature hash type").
+   4. If `shrincs_verify(message, signature, context = "", public key)` is false, fail ("Invalid
+      SHRINCS signature"). For a stateful signature at a depth d below 64, an index of the
+      one-time key of 2^d or more is false.
+5. If the public key has any other size, the check passes for every signature that is not empty.
+   Such keys are reserved for future rules, and using one is non-standard
+   (`SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE`).
+6. Remove both elements. Push `1` if the signature was not empty, an empty element otherwise.
+
+As in Part 2, an empty signature is the only way for the check to push false. Nothing in a block
+shows that one one-time key signed two messages: both signatures verify. Avoiding that is the
+signer's task.
+
+Phase B of Part 4 (`SCRIPT_VERIFY_PQ_SUNSET`) fails ECDSA and Schnorr checks only, and does not
+affect `OP_CHECKSHRINCS` (not tested).
+
+### Signature message
+
+The message is the 32-byte signature hash of BIP 342, computed as for `OP_CHECKSIG` in the same
+leaf except that the key version byte is 4. A message signed for a Schnorr key (0) or an SLH-DSA
+key (2) is never the message of a SHRINCS key.
+
+### Stack elements larger than 520 bytes
+
+The rules of Part 2 apply with the sizes of this part. If the leaf script has `OP_CHECKSHRINCS`,
+an element of the initial stack may also have one of the 256 signature sizes (548 to 4,619 bytes
+for stateful signatures, 5,777 for stateless ones), or one of them and one byte more. Any other
+size above 520 bytes fails, as before. In a P2MR leaf in which the rules apply, an element above
+520 bytes cannot be copied or hashed, with the opcodes and the error of Part 2.
+
+### Cost
+
+Measured on an Apple M5 Max with SHA-256 hardware instructions, one thread, by the benchmarks in
+`src/bench/shrincs.cpp` (medians; [signature-comparison.md](signature-comparison.md), Times):
+
+| Signature | Size (bytes) | Verification |
+|---|---:|---:|
+| Stateful, first one-time key (depth 1) | 548 | 6,720 ns |
+| Stateful, tenth one-time key (depth 10) | 693 | 6,996 ns |
+| Stateful, deepest one-time key (depth 255) | 4,619 | 14,057 ns |
+| Stateless | 5,777 | 43,704 ns |
+| For comparison: Schnorr, BIP 340 | 64 | 13,284 ns |
+| For comparison: SLH-DSA-SHA2-128s (Part 2) | 7,856 | 60,362 ns |
+
+A check costs at least the size of its signature in validation weight. The worst case for each
+weight unit, with SHA-256 without hardware instructions, is 55.73 ns, computed from the draft's
+largest count of compressions, against 277.73 ns for Schnorr checks computed from the measured
+time; 4,000,000 weight units of the worst case take about 0.22 s (computed). No block full of
+`OP_CHECKSHRINCS` was built or timed.
+
+Measured transactions with one P2MR input and one P2MR output, spent through a tree of two leaves
+at depth 1 (a Schnorr leaf and a SHRINCS leaf; leaf script 50 bytes, control block 33 bytes):
+
+| Spend through | Weight (WU) | vB |
+|---|---:|---:|
+| Stateful, first one-time key | 1,015 | 254 |
+| Stateful, deepest one-time key | 5,086 | 1,272 |
+| Stateless | 6,244 | 1,561 |
+| For comparison: SLH-DSA (Part 2) | 8,307 | 2,077 |
+
+Valid signatures are stored in the signature cache under their own domain, separate from ECDSA,
+Schnorr and SLH-DSA entries.
+
+### Policy
+
+* In a P2MR spend of leaf version `0xc0`, while the rules apply to the next block, initial stack
+  elements of the 256 signature sizes, and of each size plus one byte, are standard. All others
+  keep the limits of Part 2.
+* A public key of an undefined size is non-standard (step 5).
+
+### Decisions
+
+| # | Decision | Reason | Cost |
+|---|---|---|---|
+| H1 | `pqshrincs` (bit 1) is a deployment of its own, separate from `pq`. It is always active on regtest and `pqsignet`, never active on main, testnet3, testnet4 and signet, and `-vbparams=pqshrincs` is refused outside regtest. Its rules apply only where `pq` is active too. | Part 1 to 3 stay as they are, and the SHRINCS rules can be switched off on regtest on their own, which shows that they are a soft fork and that the node behaves as before without them. Active on the two networks where `pq` is, so that wallets and tests can use SHRINCS without an option. | The January 2027 drafts may change the scheme, the leaf version or the output type: the rules then change, and `pqsignet` (not online yet) starts a new chain. |
+| H2 | The scheme is the draft of 2026-12-05: `OP_CHECKSHRINCS` is `0x81` and the key version is 4. | SHRINCS is the hash-based scheme being proposed for Bitcoin. A payment through its first one-time key costs 254 vB against 2,077 vB for SLH-DSA, and a signer that has lost its state signs statelessly under the same key. The draft's sizes have been stable since 2026-08-26. | A new draft is a breaking change: signatures made under this one would not verify under it. The draft has no negative test vectors, and its security analysis is not yet peer reviewed. |
+
+### Tests
+
+| What | Where |
+|---|---|
+| The draft's 6 key generations and 4 signatures, and 6 keys, 37 signatures and 210 verdicts made with the draft's reference implementation; no stateful signature that differs in one bit verifies, nor a stateless one changed in any of its first 640 bits or in one bit of every later byte | `src/test/shrincs_tests.cpp` |
+| The opcode: valid stateful and stateless signatures with every hash type, changed bits, other keys and key versions, wrong sizes and hash types, empty signatures; two messages signed with one one-time key both verify; where it is defined; the opcode scan; stack element sizes; validation weight; signature cache; relay policy; each spend the rules reject is valid without the `SHRINCS` flag | `src/test/checkshrincs_tests.cpp` |
+| Deployment: bit 1 on every network, shared with no other deployment; always active on regtest and `pqsignet`, never on the other four (`deployment_defaults`); `-vbparams=pqshrincs:...` and a caller that builds the parameters refused outside regtest (`deployment_only_changeable_on_regtest`); on regtest with `pq` off, scheduled or scheduled to fail, `pqshrincs` is off too unless `-vbparams=pqshrincs:...` is given (`deployment_follows_pq`); the `SHRINCS` flag for block 1 on regtest by default, not with `pqshrincs` off, and not with `pq` off whether `pqshrincs` is switched on or not (`block_flags_*`) | `src/test/checkshrincs_tests.cpp` |
+| Active for block 1 and block 1,000 on `pqsignet` and with another challenge; never active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit; `-vbparams=pqshrincs:0:1` refused on `pqsignet` | `src/test/pqsignet_tests.cpp` |
+| End to end on regtest, signed by the independent Python implementation: stateful and stateless spends mined and measured, invalid signatures refused in the mempool and in blocks by a node with the defaults and accepted in blocks by a node with `pqshrincs` off; `getdeploymentinfo` and `getblocktemplate` with the defaults, with `pqshrincs` off, with `pq` off, scheduled or scheduled to fail, and with both scheduled | `test/functional/feature_pqcompare_shrincs.py` |
+| `getdeploymentinfo` lists `pqshrincs` as active and `SHRINCS` in `script_flags`; `getblocktemplate` lists `pqshrincs` in `rules` | `test/functional/rpc_blockchain.py`, `test/functional/mining_basic.py` |
+| On `pqsignet`: `pqshrincs` active and in `rules`; `-vbparams=pqshrincs:-2:9223372036854775807` refused at startup | `test/functional/feature_pqsignet.py` |
+| Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
+| Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with byte `0x81` that failed as `OP_SUCCESS129` | `src/test/fuzz/script_flags.cpp` |
+| Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
+| Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags | `src/test/fuzz/signature_checker.cpp` |
+| The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
