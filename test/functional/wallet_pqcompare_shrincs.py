@@ -71,6 +71,7 @@ SIGNING_CALLS = {
     "send": "result", "sendall": "result",
     "signrawtransactionwithwallet": "hex", "walletprocesspsbt": "psbt",
 }
+SHRINCS_INACTIVE = "pqshrincs is not active for the next block"
 CRASH_POINTS = ["before_write", "before_rename", "before_sign", "before_release"]
 
 
@@ -434,19 +435,91 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal((row["one_time_keys"], row["vsize"]), ([3], 266))
 
     def test_deployment_off(self):
-        self.log.info("Without pqshrincs active, the wallet does not spend through the SHRINCS leaf")
+        self.log.info("Without pqshrincs active for the next block: no SHRINCS address, change address, import or signature")
         node = self.nodes[1]
-        self.restart_node(1, [a for a in self.base_args if a != SHRINCS_ON])
-        self.connect_nodes(0, 1)
+        # A wallet made while the deployment is active, with a coin at a SHRINCS tree.
         s = Signer(self, node, "off")
         address = s.w.getnewaddress("", "p2mr")
         self.miner.sendtoaddress(address, 0.01)
         self.mine()
         self.sync_blocks()
-        assert_raises_rpc_error(-6, "Missing solving data for estimating transaction size", s.w.sendtoaddress, self.receiver.getnewaddress("", "p2mr"), 0.001)
+        dest = self.receiver.getnewaddress("", "p2mr")
+        off_args = [a for a in self.base_args if a != SHRINCS_ON]
+        self.restart_node(1, off_args + ["-wallet=off"])
+        self.connect_nodes(0, 1)
+        s.rebind(node)
+        # Until then opcode 0x81 is OP_SUCCESS129: anyone could spend through the SHRINCS leaf of an
+        # address handed out now.
+        assert_raises_rpc_error(-12, SHRINCS_INACTIVE, s.w.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(-12, SHRINCS_INACTIVE, s.w.getrawchangeaddress, "p2mr")
+        node.createwallet("off_import", blank=True)
+        res = node.get_wallet_rpc("off_import").importdescriptors([{"desc": s.descriptors[0], "timestamp": "now", "range": [0, 3], "shrincs_stateful": True}])
+        assert_equal(res[0]["success"], False)
+        assert SHRINCS_INACTIVE in res[0]["error"]["message"], res
+        assert_equal(node.get_wallet_rpc("off_import").listdescriptors()["descriptors"], [])
+        # No signature through the SHRINCS leaf.
+        assert_raises_rpc_error(-6, "Missing solving data for estimating transaction size", s.w.sendtoaddress, dest, 0.001)
         assert_equal(s.state(node)["next"], {})
+
+        self.log.info("Without pqshrincs active: through the Schnorr leaf, a payment that needs change is refused; one without change is made")
+        self.restart_node(1, [a for a in off_args if a != "-p2mrspend=shrincs"] + ["-wallet=off"])
+        self.connect_nodes(0, 1)
+        s.rebind(node)
+        assert_raises_rpc_error(-6, SHRINCS_INACTIVE, s.w.sendtoaddress, dest, 0.001)
+        txid = s.w.sendall([dest], fee_rate=FEE_RATE)["txid"]
+        tx = tx_from_hex(s.w.gettransaction(txid)["hex"])
+        assert_equal([len(item) for item in tx.wit.vtxinwit[0].scriptWitness.stack[:2]], [64, 34])
+        assert_equal(s.state(node)["next"], {})
+        self.sync_mempools()
+        self.mine()
         self.restart_node(1, self.base_args)
         self.connect_nodes(0, 1)
+
+    def test_migrate_destination(self):
+        self.log.info("migratetop2mr does not move coins to a {Schnorr, SHRINCS} tree, and uses no one-time key")
+        s = Signer(self, self.nodes[0], "migrate")
+        legacy = descsum_create(f"wpkh({s.master.to_string()}/84h/1h/0h/0/*)")
+        res = s.w.importdescriptors([{"desc": legacy, "timestamp": "now", "range": [0, 3]}])
+        assert all(r["success"] for r in res), res
+        self.miner.sendtoaddress(self.nodes[0].deriveaddresses(legacy, [0, 0])[0], 0.01)
+        self.mine()
+        for dry_run in (True, False):
+            # The spendability proof signs through the Schnorr and SLH-DSA leaves only, never with
+            # a SHRINCS key, and stops at the missing SLH-DSA leaf before any transaction.
+            assert_raises_rpc_error(-4, "through the SLH-DSA leaf", s.w.migratetop2mr, dry_run=dry_run, fee_rate=FEE_RATE)
+        assert_equal(s.state()["next"], {})
+
+    def test_keys_per_call(self):
+        self.log.info("One-time keys used by sendtoaddress and sendall: one per input, none for a candidate that is dropped")
+        s = Signer(self, self.nodes[0], "calls")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 3)
+        self.mine()
+        dest = self.receiver.getnewaddress("", "p2mr")
+        counts = []
+
+        def used():
+            return sum(s.state()["next"].values())
+
+        def aps_lines():
+            with open(self.nodes[0].debug_log_path, encoding="utf-8") as log:
+                return log.read().count("[calls] Fee non-grouped = ")
+
+        for call, amount in (("sendtoaddress", 0.001), ("sendtoaddress", 0.015), ("sendall", None)):
+            before, aps_before = used(), aps_lines()
+            if call == "sendtoaddress":
+                txid = s.w.sendtoaddress(dest, amount, fee_rate=FEE_RATE)
+            else:
+                txid = s.w.sendall([dest], fee_rate=FEE_RATE)["txid"]
+            self.mine()
+            row = self.measure("calls", f"{call}_{len(counts) + 1}", s.w, txid)
+            inputs = len(row["one_time_keys"])
+            counts.append({"call": call, "inputs": inputs, "one_time_keys_used": used() - before, "second_candidate_built": aps_lines() > aps_before})
+            assert_equal(used() - before, inputs)
+        # sendtoaddress built the second (avoid-partial-spends) candidate each time, unsigned.
+        assert counts[0]["second_candidate_built"], counts
+        self.extra["keys_per_call"] = counts
+        self.log.info(f"  {counts}")
 
     def restart0(self, names, extra=()):
         """Restart node 0 with the wallets `names` (and the miner and receiver), and connect it to node 1."""
@@ -908,6 +981,8 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w10_estimate()
         self.test_w7_bumpfee()
         self.test_deployment_off()
+        self.test_keys_per_call()
+        self.test_migrate_destination()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
@@ -917,6 +992,10 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             self.test_keypool_1000()
         self.test_w5_crash_points()
 
+        # The wallet database was really flushed in every run here: no node ran with -unsafesqlitesync.
+        for n in self.nodes:
+            with open(n.debug_log_path, encoding="utf-8") as log:
+                assert "SQLite is configured to not wait for data to be flushed to disk" not in log.read()
         # The only reuses are those of the cases that the wallet cannot see.
         assert_equal(len(self.oracle.reuses), len(self.expected_reuses))
         self.extra["expected_reuses"] = self.expected_reuses
