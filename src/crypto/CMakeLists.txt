@@ -30,6 +30,27 @@ target_link_libraries(bitcoin_crypto
     core_interface
 )
 
+# Falcon-512 key generation and signing (the round 3 reference implementation with emulated
+# floating point), for the wallet. The consensus library has only the verifier in fndsa.cpp.
+add_library(bitcoin_crypto_fndsa_sign STATIC EXCLUDE_FROM_ALL
+  fndsa_sign.cpp
+  falcon/codec.cpp
+  falcon/common.cpp
+  falcon/fft.cpp
+  falcon/fpr.cpp
+  falcon/keygen.cpp
+  falcon/rng.cpp
+  falcon/shake.cpp
+  falcon/sign.cpp
+  falcon/vrfy.cpp
+)
+
+target_link_libraries(bitcoin_crypto_fndsa_sign
+  PRIVATE
+    core_interface
+    bitcoin_crypto
+)
+
 if(HAVE_SSE41)
   target_compile_definitions(bitcoin_crypto PRIVATE ENABLE_SSE41)
   target_sources(bitcoin_crypto PRIVATE sha256_sse41.cpp)

@@ -150,6 +150,7 @@ target_link_libraries(bitcoin_common
   PRIVATE
     core_interface
     bitcoin_consensus
+    bitcoin_crypto_fndsa_sign
     bitcoin_util
     univalue
     secp256k1

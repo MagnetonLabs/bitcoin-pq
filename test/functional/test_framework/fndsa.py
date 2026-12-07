@@ -671,6 +671,40 @@ def write_kat_vectors(rsp_path, path=None):
         f.write("\n")
 
 
+def write_kat_seed_vectors(rsp_path, path=None):
+    """Write src/test/data/fndsa_512_kat_seeds.json from the same KAT/falcon512-KAT.rsp: for each
+    count, the seed of the known-answer test generator and the SHA256 of the reference secret key
+    (sk), for the tests of key generation and signing in src/test/fndsa_sign_tests.cpp. Run in
+    test/functional:
+    python3 -c 'from test_framework.fndsa import write_kat_seed_vectors; write_kat_seed_vectors("<falcon512-KAT.rsp>")'"""
+    with open(rsp_path, "rb") as f:
+        raw = f.read()
+    out = []
+    cur = {}
+    for line in raw.decode().splitlines() + ["count = end"]:
+        if " = " not in line:
+            continue
+        k, v = line.split(" = ", 1)
+        if k == "count" and cur:
+            seed, sk = bytes.fromhex(cur["seed"]), bytes.fromhex(cur["sk"])
+            assert len(seed) == 48 and len(sk) == 1281 and sk[0] == 0x59
+            out.append({"count": int(cur["count"]), "seed": seed.hex(), "sk_sha256": hashlib.sha256(sk).hexdigest()})
+            cur = {}
+        cur[k] = v.strip()
+    doc = {
+        "comment": "Seeds of the Falcon-512 known-answer tests of the Falcon round 3 submission (KAT/falcon512-KAT.rsp), "
+                   "with the SHA256 of each secret key sk (header 0x59, then f, g and F). The generator seeds the "
+                   "AES-256 CTR DRBG of the NIST known-answer test generator with seed; crypto_sign_keypair then "
+                   "draws 48 bytes for key generation, and crypto_sign 40 bytes of nonce and 48 bytes of sampler seed.",
+        "source": "https://falcon-sign.info/falcon-round3.zip and https://csrc.nist.gov/CSRC/media/Projects/post-quantum-cryptography/documents/round-3/submissions/Falcon-Round3.zip",
+        "rsp_sha256": hashlib.sha256(raw).hexdigest(),
+        "vectors": out,
+    }
+    with open(path or _data_path("fndsa_512_kat_seeds.json"), "w", encoding="utf8") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+
+
 def write_python_vectors(path=None):
     """Write src/test/data/fndsa_512_python.json: two fixed test keys and signatures made with
     them, valid and altered, each with the verdict of verify() above. Run in test/functional:

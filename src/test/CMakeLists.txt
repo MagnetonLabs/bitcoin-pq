@@ -51,6 +51,7 @@ add_executable(test_bitcoin
   feefrac_tests.cpp
   feerounder_tests.cpp
   flatfile_tests.cpp
+  fndsa_sign_tests.cpp
   fndsa_tests.cpp
   fs_tests.cpp
   getarg_tests.cpp
@@ -160,6 +161,7 @@ target_json_data_sources(test_bitcoin
   data/bip360_p2mr_spending.json
   data/blockfilters.json
   data/fndsa_512_kat.json
+  data/fndsa_512_kat_seeds.json
   data/fndsa_512_python.json
   data/fndsa_512_script.json
   data/key_io_invalid.json
