@@ -394,6 +394,35 @@ BOOST_AUTO_TEST_CASE(generation_against_the_database)
     WriteAll(file, current);
 }
 
+BOOST_AUTO_TEST_CASE(every_write_is_recorded)
+{
+    auto state{Fresh()};
+    std::vector<uint64_t> recorded;
+    bool record_ok{true};
+    state->SetGenerationRecord([&](uint64_t generation) {
+        recorded.push_back(generation);
+        return record_ok;
+    });
+    ReserveIndex(*state, Key(1), 1);
+    const std::vector<char> before_switch{ReadAll(file)};
+    // A switch to stateless-only that no signature follows is recorded too.
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    BOOST_CHECK(recorded == std::vector<uint64_t>({2, 3}));
+    WriteAll(file, before_switch);
+    BOOST_CHECK(ShrincsState::Load(file, id, recorded.back()).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+
+    // A switch whose record fails: stateless-only in memory and in the file, never stateful.
+    fs::remove(file);
+    auto other{Fresh()};
+    other->SetGenerationRecord([&](uint64_t) { return false; });
+    BOOST_CHECK(!other->SetStatelessOnly("imported"));
+    BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    std::optional<uint64_t> index{0};
+    BOOST_CHECK(other->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(!index);
+}
+
 BOOST_AUTO_TEST_CASE(generation_record_time)
 {
     // The time a signature adds: one committed write of the generation to a SQLite wallet database

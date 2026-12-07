@@ -573,6 +573,89 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
         self.restart0([])
 
+    def test_state_file_alone_after_stateless_switch(self):
+        self.log.info("The state file put back across a switch to stateless-only that no signature followed: stateless-only, no reuse")
+        dest = self.receiver.getnewaddress("", "p2mr")
+        w = Signer(self, self.nodes[0], "switch_w")
+        self.fund_many(w.w.getnewaddress("", "p2mr"), 3)
+        self.mine()
+        w.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(w.w)])
+        self.mine()
+        self.nodes[0].unloadwallet("switch_w")
+        before_switch = w.state_file().read_bytes()
+        db_before_switch = (w.wallet_dir() / "wallet.dat").read_bytes()
+        self.nodes[0].loadwallet("switch_w")
+        # Another device, stateful on node 1, whose descriptor this wallet imports without the flag.
+        y = Signer(self, self.nodes[1], "switch_y")
+        y_address = y.w.getnewaddress("", "p2mr")
+        self.fund_many(y_address, 3)
+        self.mine()
+        self.sync_blocks()
+        assert w.w.importdescriptors([{"desc": y.descriptors[0], "timestamp": 0, "range": [0, 3]}])[0]["success"]
+        assert_equal(w.state()["mode"], "stateless-only")
+        switched = w.state_file().read_bytes()
+        # A stop between the stateless write and the database record leaves the file ahead of
+        # the database: the stateless file loads stateless.
+        self.nodes[0].unloadwallet("switch_w")
+        current_db = (w.wallet_dir() / "wallet.dat").read_bytes()
+        (w.wallet_dir() / "wallet.dat").write_bytes(db_before_switch)
+        self.nodes[0].loadwallet("switch_w")
+        assert_equal(w.state()["mode"], "stateless-only")
+        self.nodes[0].unloadwallet("switch_w")
+        (w.wallet_dir() / "wallet.dat").write_bytes(current_db)
+        w.state_file().write_bytes(switched)
+        # The file of before the switch put back alone.
+        w.state_file().write_bytes(before_switch)
+        self.nodes[0].loadwallet("switch_w")
+        assert_equal(w.state()["mode"], "stateless-only")
+        reuses_before = len(self.oracle.reuses)
+        coins = [u for u in w.w.listunspent() if u["address"] == y_address]
+        signed = [self.signraw(w, {"txid": coins[0]["txid"], "vout": coins[0]["vout"]}, dest),
+                  self.signraw(y, {"txid": coins[1]["txid"], "vout": coins[1]["vout"]}, dest)]
+        assert_equal([[index for *_, index in shrincs_signatures(tx_from_hex(h))] for h in signed], [[None], [0]])
+        assert_equal(len(self.oracle.reuses), reuses_before)
+
+    def test_database_then_state_file_rolled_back(self):
+        self.log.info("wallet.dat put back alone, later the state file put back alone: stateless-only, no reuse")
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, self.nodes[0], "two_rollbacks")
+        self.fund_many(s.w.getnewaddress("", "p2mr"), 6)
+        self.mine()
+        spent = set()
+
+        def pay():
+            coin = self.coin(s.w, exclude=spent)
+            spent.add((coin["txid"], coin["vout"]))
+            s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+            self.mine()
+        pay()
+        self.nodes[0].unloadwallet(s.name)
+        db_old = (s.wallet_dir() / "wallet.dat").read_bytes()
+        self.nodes[0].loadwallet(s.name)
+        pay()
+        self.nodes[0].unloadwallet(s.name)
+        file_mid = s.state_file().read_bytes()
+        self.nodes[0].loadwallet(s.name)
+        coin = self.coin(s.w, exclude=spent)
+        spent.add((coin["txid"], coin["vout"]))
+        kept = self.signraw(s, coin, dest)
+        self.nodes[0].unloadwallet(s.name)
+        (s.wallet_dir() / "wallet.dat").write_bytes(db_old)
+        self.nodes[0].loadwallet(s.name)
+        # W3 (b): the file wins, stateful.
+        assert_equal(s.state()["mode"], "stateful")
+        self.nodes[0].unloadwallet(s.name)
+        s.state_file().write_bytes(file_mid)
+        self.nodes[0].loadwallet(s.name)
+        assert_equal(s.state()["mode"], "stateless-only")
+        reuses_before = len(self.oracle.reuses)
+        later = self.signraw(s, self.coin(s.w, exclude=spent), dest)
+        self.nodes[0].sendrawtransaction(kept)
+        self.nodes[0].sendrawtransaction(later)
+        self.mine()
+        assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(later))], [None])
+        assert_equal(len(self.oracle.reuses), reuses_before)
+
     def test_overlap_found_when_sizing(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         for call in ("sendall", "sendtoaddress"):
@@ -1186,6 +1269,8 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_signature_seen_just_before_signing()
         self.test_locked_sendall()
         self.test_overlap_found_when_sizing()
+        self.test_state_file_alone_after_stateless_switch()
+        self.test_database_then_state_file_rolled_back()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
