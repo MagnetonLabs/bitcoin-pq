@@ -13,10 +13,16 @@ different messages.
 Node 0 signs through the SHRINCS leaf, node 1 through the SLH-DSA leaf, node 2 through the Schnorr
 leaf. All three have the pqshrincs deployment active, as it is on regtest by default.
 
+Most wallets here import descriptors that the test made. One test uses wallets that made their own
+descriptors with createwalletdescriptor: one spends through each leaf; a second opts in with
+shrincs_stateful, receives its old coins with migratetop2mr, spends statefully, and its backup,
+restored on node 1, signs statelessly.
+
 At the end every transaction of every block and of every mempool is read, and no one-time key of
 a SHRINCS key may have signed two different messages.
 """
 
+import os
 import random
 
 from test_framework.descriptors import descsum_create
@@ -443,6 +449,72 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.connect_nodes(0, 2)
         self.sync_blocks()
 
+    def test_wallet_made_keys(self):
+        self.log.info("A wallet that made its own three-leaf descriptors (no import) receives, and spends through each leaf, the estimate within 1 vB")
+        node = self.nodes[0]
+        self.restart_node_0()
+        dest = self.receiver.getnewaddress("", "p2mr")
+        node.createwallet("own")
+        own = node.get_wallet_rpc("own")
+        assert all("shrincs(" in d for d in own.createwalletdescriptor("p2mr")["descs"])
+        assert_equal(own.getwalletinfo()["shrincs_signing"]["mode"], "stateless-only")
+        for leaf, sig_size in (("schnorr", SCHNORR), ("slhdsa", SLHDSA), ("shrincs", STATELESS)):
+            self.restart_node_0(f"-p2mrspend={leaf}", "-wallet=own")
+            self.pay_one(node.get_wallet_rpc("own"), dest, leaf, sig_size, f"own_{leaf}")
+        assert_equal({k: v for k, v in self.vsizes.items() if k.startswith("own_")}, {"own_schnorr": 129, "own_slhdsa": 2085, "own_shrincs": 1569})
+
+        self.log.info("A second fresh wallet opts in with shrincs_stateful; migratetop2mr moves its old coins into it and uses no one-time key")
+        self.restart_node_0()
+        node.createwallet("own_stateful")
+        w = node.get_wallet_rpc("own_stateful")
+        assert all("shrincs(" in d for d in w.createwalletdescriptor("p2mr", shrincs_stateful=True)["descs"])
+        assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        for _ in range(2):
+            self.fund(w.getnewaddress("", "bech32"))
+        self.mine()
+        self.sync_all()
+        state = self.state_file(node, "own_stateful").read_bytes()
+        result = w.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["complete"]), ([2], True))
+        self.mine()
+        self.sync_all()
+        assert_equal(self.state_file(node, "own_stateful").read_bytes(), state)
+        (migrated,) = w.listunspent()
+        assert_equal(migrated["address"], result["transactions"][0]["address"])
+
+        self.log.info("It spends statefully, with the first one-time key of the key, the estimate within 1 vB")
+        kept_address = w.getnewaddress("", "p2mr")
+        self.fund(kept_address)
+        self.mine()
+        txid = w.sendall([dest], inputs=[{"txid": migrated["txid"], "vout": migrated["vout"]}], fee_rate=FEE_RATE)["txid"]
+        self.mine()
+        self.sync_all()
+        tx, fee, vsize = self.mined(w, txid)
+        ((leaf, control, sig),) = spends(tx)
+        assert_equal((leaf, control, len(sig), wallet_one_time_index(sig)), ("shrincs", DEPTH_2, wallet_signature_size(0), 0))
+        assert 0 <= fee // FEE_RATE - vsize <= 1, (fee, vsize)
+        self.log.info(f"  {vsize} vB, signature {len(sig)} bytes, fee {fee} sat")
+
+        self.log.info("Its backup restored on node 1 signs statelessly, and pays at least the fee rate times the actual size")
+        backup = os.path.join(self.options.tmpdir, "own_stateful.bak")
+        w.backupwallet(backup)
+        self.restart_node(1, [a.replace("slhdsa", "shrincs") for a in self.extra_args[1]])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        self.nodes[1].restorewallet("own_restored", backup)
+        restored = self.nodes[1].get_wallet_rpc("own_restored")
+        assert_equal(restored.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": "the wallet was restored from a backup"})
+        kept = self.coin(restored, kept_address)
+        txid = restored.sendall([dest], inputs=[kept], fee_rate=FEE_RATE)["txid"]
+        self.sync_mempools()
+        self.mine()
+        self.sync_all()
+        tx, fee, vsize = self.mined(restored, txid)
+        ((leaf, control, sig),) = spends(tx)
+        assert_equal((leaf, control, len(sig)), ("shrincs", DEPTH_2, STATELESS))
+        assert 0 <= fee // FEE_RATE - vsize <= 1, (fee, vsize)
+        self.log.info(f"  {vsize} vB, signature {len(sig)} bytes, fee {fee} sat")
+
     def check_no_reuse(self):
         self.log.info("Every SHRINCS signature of every block, mempool and signed transaction here: no one-time key signed two messages")
         seen = {}
@@ -490,6 +562,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.test_bumpfee_and_resigning()
         self.test_watch_only_psbt()
         self.test_crash_in_stateless_switch()
+        self.test_wallet_made_keys()
         self.check_no_reuse()
 
 
