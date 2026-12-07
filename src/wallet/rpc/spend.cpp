@@ -922,6 +922,9 @@ RPCMethod signrawtransactionwithwallet()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed. Make sure the tx has at least one input.");
     }
 
+    // A stateful SHRINCS signer first sees what is already in the mempool.
+    pwallet->SyncForShrincsSigning();
+
     // Sign the transaction
     LOCK(pwallet->cs_wallet);
     EnsureWalletIsUnlocked(*pwallet);
