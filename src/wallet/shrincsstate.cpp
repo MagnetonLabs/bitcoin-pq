@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <vector>
 
 #ifndef WIN32
@@ -178,6 +179,69 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
     return std::nullopt;
 }
 
+namespace {
+/**
+ * The stateful states of this process, with their instance ids and the SHRINCS keys each one signs
+ * for. Lock order: the registry's mutex, then a state's m_mutex; a state never takes the
+ * registry's mutex while it holds its own.
+ */
+struct Registry {
+    Mutex mutex;
+    std::map<ShrincsState*, uint256> instances GUARDED_BY(mutex);
+    std::map<ShrincsPubKey, std::set<ShrincsState*>> signers GUARDED_BY(mutex);
+};
+
+Registry& GetRegistry()
+{
+    // Never freed: a state may outlive the static objects at exit.
+    static Registry* const registry{new Registry};
+    return *registry;
+}
+
+constexpr std::string_view SAME_PROCESS_REASON{"another wallet loaded in this process signs statefully for the same wallet instance or the same SHRINCS keys"};
+} // namespace
+
+ShrincsState::~ShrincsState()
+{
+    Registry& registry{GetRegistry()};
+    LOCK(registry.mutex);
+    registry.instances.erase(this);
+    for (auto it{registry.signers.begin()}; it != registry.signers.end();) {
+        it->second.erase(this);
+        it = it->second.empty() ? registry.signers.erase(it) : std::next(it);
+    }
+}
+
+// The analysis cannot tell that the other states' m_mutex is not held here: a state takes the
+// registry's mutex only while it holds none of the states' mutexes.
+void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SAFETY_ANALYSIS
+{
+    Registry& registry{GetRegistry()};
+    LOCK(registry.mutex);
+    if (GetMode() != Mode::STATEFUL) return;
+    std::set<ShrincsState*> others;
+    for (const auto& [state, id] : registry.instances) {
+        if (state != this && id == m_instance_id) others.insert(state);
+    }
+    registry.instances.emplace(this, m_instance_id);
+    for (const ShrincsPubKey& pubkey : pubkeys) {
+        auto& signers{registry.signers[pubkey]};
+        for (ShrincsState* state : signers) {
+            if (state != this) others.insert(state);
+        }
+        signers.insert(this);
+    }
+    bool conflict{false};
+    for (ShrincsState* state : others) {
+        if (state->GetMode() != Mode::STATEFUL) continue;
+        // Which of the two is the copy cannot be told, and a second copy in this process means the
+        // directory or the keys were copied: a third copy may exist elsewhere. Both stop.
+        state->SetStatelessOnly(std::string{SAME_PROCESS_REASON});
+        conflict = true;
+    }
+    if (conflict) SetStatelessOnly(std::string{SAME_PROCESS_REASON});
+}
+
 fs::path ShrincsState::FileFor(const fs::path& database_file)
 {
     fs::path file{database_file};
@@ -288,6 +352,8 @@ bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
 
 bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
+    // A key that the wallet derived after it was loaded is checked here, before its first use.
+    Claim({pubkey});
     LOCK(m_mutex);
     index.reset();
     // The same message again: the same one-time key gives the same signature.

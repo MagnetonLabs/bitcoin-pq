@@ -272,6 +272,54 @@ BOOST_AUTO_TEST_CASE(signature_seen_on_chain)
     BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 }
 
+BOOST_AUTO_TEST_CASE(two_signers_in_one_process)
+{
+    const auto make{[&](const std::string& name, const uint256& instance_id) {
+        fs::create_directories(dir / fs::u8path(name));
+        auto state{ShrincsState::Create(ShrincsState::FileFor(dir / fs::u8path(name) / "wallet.dat"), instance_id)};
+        BOOST_REQUIRE(state);
+        return std::move(*state);
+    }};
+    const auto stateful{[](const ShrincsState& state) { return state.GetMode() == ShrincsState::Mode::STATEFUL; }};
+
+    // The same instance (a directory copied to a second name): both stop, and stay stopped.
+    auto a{make("a", id)};
+    auto b{make("b", id)};
+    a->Claim({});
+    BOOST_CHECK(stateful(*a) && stateful(*b));
+    b->Claim({});
+    BOOST_CHECK(!stateful(*a) && !stateful(*b));
+    BOOST_CHECK(ShrincsState::Load(ShrincsState::FileFor(dir / "a" / "wallet.dat"), id).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+
+    // The same key in two instances, found when the second one signs with it.
+    auto c{make("c", m_rng.rand256())};
+    auto d{make("d", m_rng.rand256())};
+    c->Claim({Key(1)});
+    d->Claim({Key(2)});
+    BOOST_CHECK(stateful(*c) && stateful(*d));
+    std::optional<uint64_t> index;
+    BOOST_CHECK(d->Reserve(Key(1), Message(1), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK(!stateful(*c) && !stateful(*d));
+
+    // A stateless-only state shares a key with a stateful one: no one-time key can be given twice.
+    auto e{make("e", m_rng.rand256())};
+    auto f{make("f", m_rng.rand256())};
+    e->Claim({Key(3)});
+    BOOST_CHECK(e->SetStatelessOnly("imported"));
+    f->Claim({Key(3)});
+    BOOST_CHECK(stateful(*f));
+
+    // A state that is gone (its wallet unloaded) signs for nothing any more.
+    auto g{make("g", m_rng.rand256())};
+    const uint256 g_id{g->InstanceId()};
+    g->Claim({Key(4)});
+    g.reset();
+    auto h{make("h", g_id)};
+    h->Claim({Key(4)});
+    BOOST_CHECK(stateful(*h));
+}
+
 BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
 {
     auto state{Fresh()};

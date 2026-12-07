@@ -1581,6 +1581,16 @@ bool DescriptorScriptPubKeyMan::HasShrincsPubKey(const ShrincsPubKey& pubkey) co
     return false;
 }
 
+std::vector<ShrincsPubKey> DescriptorScriptPubKeyMan::GetShrincsPubKeys() const
+{
+    LOCK(cs_desc_man);
+    std::vector<ShrincsPubKey> result;
+    for (const auto& [_, pubkeys] : m_wallet_descriptor.cache.GetCachedShrincsPubKeys()) {
+        for (const auto& [_, pubkey] : pubkeys) result.push_back(pubkey);
+    }
+    return result;
+}
+
 WalletDescriptor DescriptorScriptPubKeyMan::GetWalletDescriptor() const
 {
     return m_wallet_descriptor;
