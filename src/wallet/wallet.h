@@ -691,7 +691,7 @@ public:
     {
         if (!HaveChain()) return {};
         const interfaces::NextBlockPQRules rules{chain().nextBlockPQRules()};
-        return {.p2mr_active = rules.p2mr_active, .sunset_phase = static_cast<PQSunsetPhase>(rules.sunset_phase)};
+        return {.p2mr_active = rules.p2mr_active, .sunset_phase = static_cast<PQSunsetPhase>(rules.sunset_phase), .mldsa_active = rules.mldsa_active};
     }
 
     /** The kind of leaf that this wallet spends its P2MR outputs through: it signs through no
@@ -701,13 +701,24 @@ public:
     /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset: then the
      *  SLH-DSA leaf, whatever -p2mrspend says, because Phase B refuses the Schnorr leaf. Nothing
      *  while the P2MR rules are not active: a P2MR output is then one that this wallet does not
-     *  spend. */
+     *  spend. Nothing either for the ML-DSA leaf while OP_CHECKMLDSA is not defined: the opcode
+     *  is then OP_SUCCESS, which the mempool refuses and which any witness would satisfy
+     *  (P2MRSpendLeafError gives the reason). */
     std::optional<common::P2MRLeaf> P2MRSpendLeaf(const PQRules& rules) const
     {
         // Phase B applies only while the P2MR rules apply too.
         if (rules.sunset_phase == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
-        return rules.p2mr_active ? std::optional{m_p2mr_leaf} : std::nullopt;
+        if (!rules.p2mr_active) return std::nullopt;
+        if (m_p2mr_leaf == common::P2MRLeaf::MLDSA && !rules.mldsa_active) return std::nullopt;
+        return m_p2mr_leaf;
     }
+
+    /** Why this wallet, which has P2MR addresses, does not spend them through the leaf that
+     *  -p2mrspend names, if it does not: the leaf is the ML-DSA leaf and the pqmldsa deployment is
+     *  not active for the next block (P2MRSpendLeaf gives nothing). Every operation of such a
+     *  wallet that signs or sets a fee fails with this error, rather than leave its P2MR coins
+     *  out without a word. */
+    std::optional<bilingual_str> P2MRSpendLeafError(const PQRules& rules) const;
 
     /** Show that this wallet can spend from a P2MR address through a Schnorr leaf and through an
      *  SLH-DSA leaf: it signs a spend of an output that does not exist through each kind of

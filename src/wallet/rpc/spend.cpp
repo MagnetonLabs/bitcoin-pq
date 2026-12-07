@@ -40,6 +40,13 @@ using common::TransactionErrorString;
 using node::TransactionError;
 
 namespace wallet {
+/** Refuse an operation that would sign or size an input through a leaf that the next block does not
+ *  allow (CWallet::P2MRSpendLeafError). */
+static void EnsureP2MRSpendLeafActive(const CWallet& wallet, const PQRules& rules)
+{
+    if (const auto error{wallet.P2MRSpendLeafError(rules)}) throw JSONRPCError(RPC_WALLET_ERROR, error->original);
+}
+
 std::vector<CRecipient> CreateRecipients(const std::vector<std::pair<CTxDestination, CAmount>>& outputs, const std::set<int>& subtract_fee_outputs)
 {
     std::vector<CRecipient> recipients;
@@ -133,7 +140,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     // In Phase B of pqsunset, FillPSBT reports a transaction that the mempool refuses as
     // incomplete, and finalizing does not make it complete.
     const bool filled{complete};
-    complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active, rules.mldsa_active);
     if (rules.sunset_phase == PQSunsetPhase::B) complete = complete && filled;
 
     UniValue result(UniValue::VOBJ);
@@ -944,7 +951,9 @@ RPCMethod signrawtransactionwithwallet()
     // Script verification errors
     std::map<int, bilingual_str> input_errors;
 
-    bool complete = pwallet->SignTransaction(mtx, coins, *nHashType, input_errors);
+    const PQRules rules{pwallet->GetPQRules()};
+    EnsureP2MRSpendLeafActive(*pwallet, rules);
+    bool complete = pwallet->SignTransaction(mtx, coins, *nHashType, input_errors, rules);
     UniValue result(UniValue::VOBJ);
     SignTransactionResultToJSON(mtx, complete, coins, input_errors, result);
     return result;
@@ -1123,6 +1132,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
 
     // The replacement is made and signed under one reading of the rules for the next block.
     coin_control.m_pq_rules = pwallet->GetPQRules();
+    EnsureP2MRSpendLeafActive(*pwallet, *coin_control.m_pq_rules);
 
     std::vector<bilingual_str> errors;
     CAmount old_fee;
@@ -1483,6 +1493,7 @@ RPCMethod sendall()
             // The transaction is made and signed under one reading of the rules for the next block.
             const PQRules rules{pwallet->GetPQRules()};
             coin_control.m_pq_rules = rules;
+            EnsureP2MRSpendLeafActive(*pwallet, rules);
 
             // sendall does not go through CreateTransaction, which refuses such an output for the
             // other commands.
@@ -1927,6 +1938,7 @@ RPCMethod walletprocesspsbt()
 
     // Read once: the answer changes when the tip moves over the activation height.
     const PQRules rules{wallet.GetPQRules()};
+    if (sign) EnsureP2MRSpendLeafActive(wallet, rules);
     const bool p2mr_active{rules.p2mr_active};
     const auto err{wallet.FillPSBT(psbtx, {.sign = sign, .sighash_type = nHashType, .finalize = finalize, .bip32_derivs = bip32derivs, .p2mr_active = p2mr_active}, complete, /*n_signed=*/nullptr, rules)};
     if (err) {
@@ -1941,7 +1953,7 @@ RPCMethod walletprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active, rules.mldsa_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

@@ -145,6 +145,7 @@ BASE_SCRIPTS = [
     'feature_assumevalid.py',
     'wallet_taproot.py',
     'wallet_p2mr.py',
+    'wallet_pqcompare_mldsa.py',
     'wallet_p2mr_migrate.py',
     'wallet_pqsunset.py',
     'feature_bip68_sequence.py',

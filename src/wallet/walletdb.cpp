@@ -58,6 +58,7 @@ const std::string WALLETDESCRIPTOR{"walletdescriptor"};
 const std::string WALLETDESCRIPTORCACHE{"walletdescriptorcache"};
 const std::string WALLETDESCRIPTORLHCACHE{"walletdescriptorlhcache"};
 const std::string WALLETDESCRIPTORSLHCACHE{"walletdescriptorslhcache"};
+const std::string WALLETDESCRIPTORMLDSACACHE{"walletdescriptormldsacache"};
 const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
 const std::string WATCHMETA{"watchmeta"};
@@ -280,6 +281,11 @@ bool WalletBatch::WriteDescriptorSLHDSACache(const SLHDSAPubKey& pubkey, const u
     return WriteIC(std::make_pair(std::make_pair(DBKeys::WALLETDESCRIPTORSLHCACHE, desc_id), std::make_pair(key_exp_index, der_index)), pubkey);
 }
 
+bool WalletBatch::WriteDescriptorMLDSACache(const MLDSAPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index)
+{
+    return WriteIC(std::make_pair(std::make_pair(DBKeys::WALLETDESCRIPTORMLDSACACHE, desc_id), std::make_pair(key_exp_index, der_index)), pubkey);
+}
+
 bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache)
 {
     for (const auto& parent_xpub_pair : cache.GetCachedParentExtPubKeys()) {
@@ -302,6 +308,13 @@ bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const Descri
     for (const auto& [key_exp_index, pubkeys] : cache.GetCachedSLHDSAPubKeys()) {
         for (const auto& [der_index, pubkey] : pubkeys) {
             if (!WriteDescriptorSLHDSACache(pubkey, desc_id, key_exp_index, der_index)) {
+                return false;
+            }
+        }
+    }
+    for (const auto& [key_exp_index, pubkeys] : cache.GetCachedMLDSAPubKeys()) {
+        for (const auto& [der_index, pubkey] : pubkeys) {
+            if (!WriteDescriptorMLDSACache(pubkey, desc_id, key_exp_index, der_index)) {
                 return false;
             }
         }
@@ -874,6 +887,24 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
             return DBErrors::LOAD_OK;
         });
         result = std::max(result, slh_cache_res.m_result);
+
+        // And the ML-DSA-44 public keys, for the same reason
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORMLDSACACHE, id);
+        LoadResult mldsa_cache_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORMLDSACACHE, prefix,
+            [&id, &cache] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint32_t key_exp_index;
+            uint32_t der_index;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> key_exp_index >> der_index;
+
+            MLDSAPubKey pubkey;
+            value >> pubkey;
+            cache.CacheMLDSAPubKey(key_exp_index, der_index, pubkey);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, mldsa_cache_res.m_result);
 
         // Set the cache to the WalletDescriptor
         desc->cache = cache;

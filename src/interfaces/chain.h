@@ -90,10 +90,12 @@ enum class SettingsAction {
 using SettingsUpdate = std::function<std::optional<interfaces::SettingsAction>(common::SettingsValue&)>;
 
 //! Whether the P2MR rules apply to the next block, and the phase of the sunset rules for it (as
-//! Chain::pqSunsetPhase() gives it).
+//! Chain::pqSunsetPhase() gives it). Whether OP_CHECKMLDSA is defined for it: the pq and pqmldsa
+//! deployments are both active.
 struct NextBlockPQRules {
     bool p2mr_active{false};
     int sunset_phase{0};
+    bool mldsa_active{false};
 };
 
 //! Interface giving clients (wallet processes, maybe other analysis tools in

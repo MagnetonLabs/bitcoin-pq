@@ -2226,6 +2226,13 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     return valid;
 }
 
+std::optional<bilingual_str> CWallet::P2MRSpendLeafError(const PQRules& rules) const
+{
+    if (!rules.p2mr_active || rules.sunset_phase == PQSunsetPhase::B || m_p2mr_leaf != common::P2MRLeaf::MLDSA || rules.mldsa_active) return std::nullopt;
+    if (!GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/false) && !GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) return std::nullopt;
+    return Untranslated("-p2mrspend=mldsa: the pqmldsa deployment is not active for the next block, and the wallet neither signs through the ML-DSA leaf nor sets a fee for it until it is");
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in) const
 {
     // The leaf and the check below follow the same rules: in Phase B of pqsunset the leaf is the
@@ -2313,6 +2320,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
     options.pq_sunset = pq_sunset;
+    options.mldsa_active = rules.mldsa_active;
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {
@@ -2356,7 +2364,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, options.mldsa_active);
     }
 
     return {};
@@ -3142,6 +3150,8 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             wallet->m_p2mr_leaf = common::P2MRLeaf::SCHNORR;
         } else if (*arg == "slhdsa") {
             wallet->m_p2mr_leaf = common::P2MRLeaf::SLHDSA;
+        } else if (*arg == "mldsa") {
+            wallet->m_p2mr_leaf = common::P2MRLeaf::MLDSA;
         } else {
             error = Untranslated(strprintf("Unknown -p2mrspend value '%s'", *arg));
             return false;

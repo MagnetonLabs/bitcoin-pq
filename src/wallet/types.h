@@ -43,6 +43,8 @@ struct PQRules {
     bool p2mr_active{false};
     //! The phase of the sunset rules (the "pqsunset" deployment).
     PQSunsetPhase sunset_phase{PQSunsetPhase::NONE};
+    //! Whether OP_CHECKMLDSA is defined (the "pq" and "pqmldsa" deployments are both active).
+    bool mldsa_active{false};
 };
 
 /**

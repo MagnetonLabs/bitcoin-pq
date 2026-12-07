@@ -1528,6 +1528,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     // The transaction is made and signed under one reading of the rules for the next block.
     CCoinControl coin_control{coin_control_in};
     if (!coin_control.m_pq_rules) coin_control.m_pq_rules = wallet.GetPQRules();
+    if (auto error{wallet.P2MRSpendLeafError(*coin_control.m_pq_rules)}) return util::Error{*error};
 
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign);
     TRACEPOINT(coin_selection, normal_create_tx_internal,
