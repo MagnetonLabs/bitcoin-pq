@@ -1564,6 +1564,12 @@ void DescriptorScriptPubKeyMan::WriteDescriptor()
     }
 }
 
+bool DescriptorScriptPubKeyMan::HasShrincsKeys() const
+{
+    LOCK(cs_desc_man);
+    return m_wallet_descriptor.descriptor->ToString().find("shrincs(") != std::string::npos;
+}
+
 bool DescriptorScriptPubKeyMan::HasShrincsPubKey(const ShrincsPubKey& pubkey) const
 {
     LOCK(cs_desc_man);
