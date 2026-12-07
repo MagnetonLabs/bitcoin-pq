@@ -52,6 +52,7 @@ const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
 const std::string SETTINGS{"settings"};
 const std::string SHRINCS_INSTANCE{"shrincsinstance"};
+const std::string SHRINCS_GENERATION{"shrincsgeneration"};
 const std::string TX{"tx"};
 const std::string WTX_VARIANT{"wtxvariant"};
 const std::string VERSION{"version"};
@@ -297,6 +298,18 @@ std::optional<uint256> WalletBatch::ReadShrincsInstance()
     uint256 id;
     if (!m_batch->Read(DBKeys::SHRINCS_INSTANCE, id)) return std::nullopt;
     return id;
+}
+
+bool WalletBatch::WriteShrincsGeneration(uint64_t generation)
+{
+    return WriteIC(DBKeys::SHRINCS_GENERATION, generation);
+}
+
+std::optional<uint64_t> WalletBatch::ReadShrincsGeneration()
+{
+    uint64_t generation;
+    if (!m_batch->Read(DBKeys::SHRINCS_GENERATION, generation)) return std::nullopt;
+    return generation;
 }
 
 bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache)

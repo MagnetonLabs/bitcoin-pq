@@ -4,11 +4,16 @@
 
 #include <wallet/shrincsstate.h>
 
+#include <wallet/db.h>
+#include <wallet/sqlite.h>
+#include <wallet/walletdb.h>
+
 #include <random.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
 #include <util/time.h>
+#include <util/translation.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -334,10 +339,82 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
 }
 
+BOOST_AUTO_TEST_CASE(generation_against_the_database)
+{
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(state->Generation(), 1U);
+    std::vector<uint64_t> recorded;
+    bool record_ok{true};
+    state->SetGenerationRecord([&](uint64_t generation) {
+        // The file holds the new generation before the database is asked to record it.
+        BOOST_CHECK_EQUAL(Reload(id)->Generation(), generation);
+        recorded.push_back(generation);
+        return record_ok;
+    });
+    const std::vector<char> older{ReadAll(file)};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+    BOOST_CHECK(recorded == std::vector<uint64_t>({2, 3}));
+    // The same message again uses no key and writes nothing.
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+    BOOST_CHECK_EQUAL(recorded.size(), 2U);
+
+    // Equal to the database, or ahead of it (stopped between the writes, or the database went
+    // back alone): stateful.
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATEFUL);
+    {
+        auto loaded{ShrincsState::Load(file, id, 3)};
+        BOOST_REQUIRE(loaded);
+        BOOST_CHECK((*loaded)->GetMode() == ShrincsState::Mode::STATEFUL);
+        auto ahead{ShrincsState::Load(file, id, 2)};
+        BOOST_REQUIRE(ahead);
+        BOOST_CHECK((*ahead)->GetMode() == ShrincsState::Mode::STATEFUL);
+    }
+
+    // A record that cannot be committed: no one-time key is given, and the key counts as used.
+    record_ok = false;
+    std::optional<uint64_t> index;
+    BOOST_CHECK(!state->Reserve(Key(1), Message(3), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK_EQUAL(*state->NextIndex(Key(1)), 3U);
+
+    // The file put back alone to its older copy: behind the database, stateless-only for good.
+    const std::vector<char> current{ReadAll(file)};
+    WriteAll(file, older);
+    {
+        auto loaded{ShrincsState::Load(file, id, 3)};
+        BOOST_REQUIRE(loaded);
+        BOOST_CHECK((*loaded)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        BOOST_CHECK((*loaded)->StatelessReason().find("older than the wallet database") != std::string::npos);
+        BOOST_CHECK_GT((*loaded)->Generation(), 3U);
+    }
+    BOOST_CHECK(ShrincsState::Load(file, id, 0).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    WriteAll(file, current);
+}
+
+BOOST_AUTO_TEST_CASE(generation_record_time)
+{
+    // The time a signature adds: one committed write of the generation to a SQLite wallet database
+    // with full sync (the default; -unsafesqlitesync turns it off).
+    DatabaseOptions options;
+    DatabaseStatus status;
+    bilingual_str error;
+    const std::unique_ptr<SQLiteDatabase> database{MakeSQLiteDatabase(m_path_root / "generation", options, status, error)};
+    BOOST_REQUIRE(database);
+    WalletBatch batch{*database};
+    constexpr int RUNS{50};
+    const auto start{SteadyClock::now()};
+    for (int i{1}; i <= RUNS; ++i) BOOST_REQUIRE(batch.WriteShrincsGeneration(i));
+    const auto per_write{Ticks<std::chrono::microseconds>(SteadyClock::now() - start) / RUNS};
+    BOOST_TEST_MESSAGE("SHRINCS generation record (SQLite, full sync): " << per_write << " us");
+    BOOST_CHECK_EQUAL(batch.ReadShrincsGeneration().value_or(0), uint64_t{RUNS});
+}
+
 BOOST_AUTO_TEST_CASE(crash_point_argument)
 {
     BOOST_CHECK(ParseShrincsCrash("before_write:1") == std::make_pair(ShrincsCrashPoint::BEFORE_WRITE, 1));
     BOOST_CHECK(ParseShrincsCrash("before_rename:3") == std::make_pair(ShrincsCrashPoint::BEFORE_RENAME, 3));
+    BOOST_CHECK(ParseShrincsCrash("before_database:4") == std::make_pair(ShrincsCrashPoint::BEFORE_DATABASE, 4));
     BOOST_CHECK(ParseShrincsCrash("before_sign:20") == std::make_pair(ShrincsCrashPoint::BEFORE_SIGN, 20));
     BOOST_CHECK(ParseShrincsCrash("before_release:2") == std::make_pair(ShrincsCrashPoint::BEFORE_RELEASE, 2));
     for (const char* bad : {"", "before_write", "before_write:0", "before_write:-1", "after:1", "before_write:x", "before_write:1:2"}) {
