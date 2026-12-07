@@ -283,13 +283,14 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         assert_equal(restored.getbalance(), self.migrated)
         assert_equal(restored.migratetop2mr(), {"transactions": [], "remaining": 0, "complete": True, "dry_run": True})
 
-        # This node spends through the SLH-DSA leaf.
+        # This node spends through the SLH-DSA leaf, at depth 2 of the three-leaf tree that the
+        # wallet makes while pqshrincs is active: the control block has two hashes.
         destination = node.get_wallet_rpc(self.default_wallet_name).getnewaddress()
         txid = restored.sendall(recipients=[destination], fee_rate=FEE_RATE)["txid"]
         decoded = restored.gettransaction(txid=txid, verbose=True)["decoded"]
         assert_equal(len(decoded["vin"]), 5)
         for vin in decoded["vin"]:
-            assert_equal([len(item) // 2 for item in vin["txinwitness"]], [7856, 34, 33])
+            assert_equal([len(item) // 2 for item in vin["txinwitness"]], [7856, 34, 65])
         self.generate(node_restore, 1)
         assert_equal(restored.gettransaction(txid)["confirmations"], 1)
         assert_equal(restored.getbalance(), 0)
@@ -412,9 +413,10 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         wallet.createwalletdescriptor("p2mr")
         default.sendtoaddress(wallet.getnewaddress("", "bech32"), 1)
         self.generate(node, 1)
-        # The change addresses become ones with an SLH-DSA key that the wallet has no private key of.
+        # The change addresses become ones with an SLH-DSA key that the wallet has no private key of:
+        # a tree of two leaves, the Schnorr leaf of the wallet's own three-leaf tree and that key.
         (internal,) = [d["desc"] for d in wallet.listdescriptors(True)["descriptors"] if d["desc"].startswith("mr(") and d["internal"]]
-        schnorr_leaf = internal[len("mr({"):internal.index(",slh(")]
+        schnorr_leaf = internal[len("mr({"):internal.index(",{shrincs(")]
         foreign = descsum_create("mr({%s,slh(%s)})" % (schnorr_leaf, "5a" * 32))
         assert_equal(wallet.importdescriptors([{"desc": foreign, "active": True, "internal": True, "range": [0, 9], "timestamp": "now"}])[0]["success"], True)
         address = wallet.getrawchangeaddress("p2mr")

@@ -6,8 +6,13 @@
 
 #include <wallet/db.h>
 #include <wallet/sqlite.h>
+#include <wallet/test/util.h>
+#include <wallet/wallet.h>
 #include <wallet/walletdb.h>
+#include <wallet/walletutil.h>
 
+#include <interfaces/chain.h>
+#include <interfaces/wallet.h>
 #include <random.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
@@ -462,6 +467,74 @@ BOOST_AUTO_TEST_CASE(write_time)
     const auto per_write{Ticks<std::chrono::microseconds>(SteadyClock::now() - start) / RUNS};
     BOOST_TEST_MESSAGE("SHRINCS state write (tmp, full flush, rename, directory flush): " << per_write << " us");
     BOOST_CHECK(per_write > 0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+//! A regtest node on which pqshrincs can be active.
+struct ShrincsWalletSetup : public TestingSetup {
+    ShrincsWalletSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-1:9223372036854775807"}}} {}
+};
+
+//! A wallet that never signs statefully says why, and refuses the opt-in with that reason.
+void CheckMarked(CWallet& wallet, const std::string& reason)
+{
+    LOCK(wallet.cs_wallet);
+    BOOST_CHECK_EQUAL(wallet.ShrincsStatelessOnlyReason().value_or(""), reason);
+    const util::Result<void> res{wallet.MakeShrincsStateful()};
+    BOOST_REQUIRE(!res);
+    BOOST_CHECK_EQUAL(util::ErrorString(res).original, strprintf("shrincs_stateful is refused: %s. Another wallet may hold the same SHRINCS keys, and two stateful copies would sign two messages with one one-time key", reason));
+    BOOST_CHECK(wallet.GetShrincsState() == nullptr);
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(shrincsstate_tests_wallet, ShrincsWalletSetup)
+
+BOOST_AUTO_TEST_CASE(migrated_wallet_never_signs_statefully)
+{
+    // A legacy wallet with an HD seed can be migrated again, or its backup can: each migrated
+    // wallet makes the same SHRINCS keys from the seed.
+    const auto loader{MakeWalletLoader(*m_node.chain, m_args)};
+    auto legacy{std::make_shared<CWallet>(m_node.chain.get(), "legacy", CreateMockableWalletDatabase())};
+    {
+        LOCK(legacy->cs_wallet);
+        LegacyDataSPKM* legacy_spkm{legacy->GetOrCreateLegacyDataSPKM()};
+        WalletBatch batch{legacy->GetDatabase()};
+        BOOST_REQUIRE(batch.WriteBestBlock(CBlockLocator{}));
+        const CKey key{GenerateRandomKey()};
+        BOOST_REQUIRE(legacy_spkm->LoadKey(key, key.GetPubKey()));
+        BOOST_REQUIRE(batch.WriteKey(key.GetPubKey(), key.GetPrivKey(), CKeyMetadata{}));
+    }
+    auto res{MigrateLegacyToDescriptor(std::move(legacy), /*passphrase=*/"", *loader->context())};
+    BOOST_REQUIRE(res);
+    BOOST_REQUIRE(res->wallet);
+    CheckMarked(*res->wallet, "the wallet was migrated from a legacy wallet");
+}
+
+BOOST_AUTO_TEST_CASE(first_mark_is_kept)
+{
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    LOCK(wallet.cs_wallet);
+    BOOST_CHECK(!wallet.ShrincsStatelessOnlyReason());
+    BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("first"));
+    BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("second"));
+    CheckMarked(wallet, "first");
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_SUITE(shrincsstate_tests_main, TestingSetup)
+
+BOOST_AUTO_TEST_CASE(nothing_written_where_shrincs_cannot_be_active)
+{
+    // On main (and testnet3, testnet4, signet) pqshrincs never activates: the wallet records
+    // nothing, as v32.1 does.
+    BOOST_CHECK(!ShrincsCanBeActive());
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    LOCK(wallet.cs_wallet);
+    BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("restored"));
+    BOOST_CHECK(!wallet.ShrincsStatelessOnlyReason());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

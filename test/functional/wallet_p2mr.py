@@ -10,7 +10,9 @@ from the wallet's BIP 32 master key; the test derives them a second time in Pyth
 
 Node 0 enforces the post-quantum deployment ("pq"), which is always active on regtest. Node 1
 has the deployment turned off and behaves as Bitcoin Core v32.1 does. The nodes are not
-connected.
+connected. Both run with the pqshrincs deployment off, so that the wallet makes the tree of two
+leaves it makes where pqshrincs is not active; wallet_shrincs_create.py tests the tree with a
+SHRINCS leaf.
 """
 
 from decimal import Decimal
@@ -44,6 +46,7 @@ from test_framework.util import (
 from test_framework.wallet_util import WalletUnlock
 
 PQ_OFF = "-vbparams=pq:-2:9223372036854775807"
+SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
 KEYPOOL = 3
 RPC_INVALID_ADDRESS_OR_KEY = -5
 RPC_WALLET_ERROR = -4
@@ -110,8 +113,8 @@ class WalletP2MRTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.extra_args = [
-            [f"-keypool={KEYPOOL}"],
-            [f"-keypool={KEYPOOL}", PQ_OFF],
+            [f"-keypool={KEYPOOL}", SHRINCS_OFF],
+            [f"-keypool={KEYPOOL}", PQ_OFF, SHRINCS_OFF],
         ]
 
     def skip_test_if_missing_module(self):
@@ -572,7 +575,7 @@ class WalletP2MRTest(BitcoinTestFramework):
     def test_spend_through_slhdsa_leaf(self):
         self.log.info("With -p2mrspend=slhdsa the wallet spends through the SLH-DSA leaf, and pays the fee for that leaf")
         node = self.nodes[0]
-        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=slhdsa"])
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF, "-p2mrspend=slhdsa"])
         node.loadwallet("p2mr_spend")
         wallet = node.get_wallet_rpc("p2mr_spend")
         self.check_wallet_spends(wallet, SLHDSA_WITNESS)
@@ -629,7 +632,7 @@ class WalletP2MRTest(BitcoinTestFramework):
             assert_equal(int(funded["fee"] * COIN), FEE_RATE * expected_vsize)
 
         self.log.info("-changetype decides the change of a wallet that has P2MR descriptors")
-        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", "-changetype=bech32"])
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF, "-changetype=bech32"])
         node.loadwallet("p2mr_spend")
         wallet = node.get_wallet_rpc("p2mr_spend")
         funded = wallet.fundrawtransaction(node.createrawtransaction([], {destination: 1}), {"fee_rate": FEE_RATE})
@@ -643,7 +646,7 @@ class WalletP2MRTest(BitcoinTestFramework):
         self.stop_node(0)
         for value in ("both", "", "SLHDSA"):
             node.assert_start_raises_init_error([f"-keypool={KEYPOOL}", f"-p2mrspend={value}"], f"Error: Unknown -p2mrspend value '{value}'")
-        self.start_node(0, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=schnorr"])
+        self.start_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF, "-p2mrspend=schnorr"])
         node.loadwallet("p2mr_spend")
 
     def test_coins_with_deployment_off(self):

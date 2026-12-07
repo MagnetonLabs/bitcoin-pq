@@ -351,6 +351,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "derivehdkey", 1, "private" },
     { "createwalletdescriptor", 1, "options" },
     { "createwalletdescriptor", 1, "internal" },
+    { "createwalletdescriptor", 1, "shrincs_stateful" },
     // Echo with conversion (For testing only)
     { "echojson", 0, "arg0" },
     { "echojson", 1, "arg1" },

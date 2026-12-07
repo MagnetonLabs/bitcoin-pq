@@ -18,6 +18,9 @@ Rows:
 - wallet_payment, wallet_recovery: the same two scenarios with the wallet, started with
   -p2mrspend=slhdsa. The backup is a file from backupwallet, restored on a second node.
 
+The nodes run with the pqshrincs deployment off, so that the wallet's addresses have the two
+leaves measured here, as where pqshrincs is not active.
+
 When the environment variable PQCOMPARE_RESULTS names a file, the rows are written to its
 "scenarios" list (rows of the same name are replaced, the rest of the file is kept).
 """
@@ -53,6 +56,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
 from test_framework.wallet import MiniWallet
 
+SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
 FEE_RATE = 10  # sat/vB
 AMOUNT = 100_000
 SEQUENCE = 0xfffffffd
@@ -92,7 +96,7 @@ class SLHDSASigner:
 class PQCompareSLHDSATest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
-        self.extra_args = [["-p2mrspend=slhdsa"], ["-p2mrspend=slhdsa"]]
+        self.extra_args = [["-p2mrspend=slhdsa", SHRINCS_OFF], ["-p2mrspend=slhdsa", SHRINCS_OFF]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()

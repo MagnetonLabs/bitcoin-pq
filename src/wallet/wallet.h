@@ -153,7 +153,11 @@ inline constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
 //! The errors of a wallet that is asked, while the next block is in Phase A or Phase B of the
 //! pqsunset deployment, for an output that the rule refuses, for change, or for an address.
 inline constexpr std::string_view PQSUNSET_OUTPUT_ERROR{"This output type is not allowed after Phase A of the pqsunset deployment"};
+//! The refusal of shrincs_stateful for a wallet that signs statelessly only, for `reason`.
+std::string ShrincsStatefulRefusal(const std::string& reason);
 //! Until pqshrincs is active, opcode 0x81 in a P2MR leaf is OP_SUCCESS129: anyone can spend through it.
+//! The refusal of a shrincs_stateful opt-in for which CWallet::ShrincsOptInTooLate() holds.
+inline constexpr std::string_view SHRINCS_OPT_IN_ONCE_ERROR{"shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS keys"};
 inline constexpr std::string_view SHRINCS_INACTIVE_ERROR{"No address with a SHRINCS leaf while pqshrincs is not active for the next block: until then anyone can spend through that leaf"};
 inline constexpr std::string_view PQSUNSET_CHANGE_ERROR{"Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
 inline constexpr std::string_view PQSUNSET_ADDRESS_ERROR{"Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
@@ -718,10 +722,29 @@ public:
     //! Make `state` this wallet's state, with its crash point and the database record of its generation.
     void SetUpShrincsState(std::unique_ptr<ShrincsState> state);
     /** Let this wallet sign statefully with its SHRINCS keys: write a new instance id to the
-     *  database and make the state file for it, unless the wallet has a state already. */
+     *  database and make the state file for it, unless the wallet has a state already (which may
+     *  be stateless-only: the caller checks the mode if it matters). Refused, with nothing
+     *  changed, for a wallet marked stateless-only (ShrincsStatelessOnlyReason()): another wallet
+     *  may hold the same keys. */
     util::Result<void> MakeShrincsStateful() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Make this wallet stateless-only for good (it has a state file from then on). */
+    /** Make this wallet stateless-only for good (it has a state file from then on, and the mark of
+     *  MarkShrincsStatelessOnly()). */
     util::Result<void> MakeShrincsStatelessOnly(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Another wallet may now hold this wallet's keys, or keys it can make SHRINCS keys from (a
+     *  restore, a migration, an imported private key): record in the database that this wallet
+     *  never signs statefully, and make a stateful state stateless-only. Nothing where pqshrincs
+     *  cannot be active (ShrincsCanBeActive()). The first reason recorded is kept. */
+    util::Result<void> MarkShrincsStatelessOnly(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Why this wallet may never sign statefully (the mark of MarkShrincsStatelessOnly()), if it was marked.
+    std::optional<std::string> ShrincsStatelessOnlyReason() const;
+    //! Whether one of this wallet's descriptors has a shrincs() key.
+    bool HasShrincsDescriptors() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether a shrincs_stateful opt-in comes too late: the wallet has SHRINCS keys already, made
+     *  or imported without the opt-in, so it has no state. A wallet that signed without it may
+     *  have copies that nothing marked. (A wallet with a state opted in already, or was made
+     *  stateless-only, which MakeShrincsStateful() and the callers' mode check refuse with the
+     *  reason.) */
+    bool ShrincsOptInTooLate() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Whether `pubkey` is a SHRINCS key of one of this wallet's descriptors.
     bool IsMineShrincsKey(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** The chain rule: a stateful signature of a key of this wallet, with a one-time key that the
@@ -1139,9 +1162,11 @@ public:
     //! @param[in] internal Whether this ScriptPubKeyMan provides change addresses
     void DeactivateScriptPubKeyMan(uint256 id, OutputType type, bool internal);
 
-    //! Create new DescriptorScriptPubKeyMan and add it to the wallet
-    DescriptorScriptPubKeyMan& SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    //! Create new DescriptorScriptPubKeyMans and add them to the wallet
+    /** Create new DescriptorScriptPubKeyMan and add it to the wallet
+     *  @param p2mr_shrincs For P2MR: whether the tree has a SHRINCS leaf. */
+    DescriptorScriptPubKeyMan& SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal, bool p2mr_shrincs = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Create new DescriptorScriptPubKeyMans and add them to the wallet. P2MR ones (only for a
+     *  wallet that has them) have a SHRINCS leaf if pqshrincs is active for the next block. */
     void SetupDescriptorScriptPubKeyMans(WalletBatch& batch, const CExtKey& master_key) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void SetupDescriptorScriptPubKeyMans() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 

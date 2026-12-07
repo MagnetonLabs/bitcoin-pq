@@ -53,6 +53,7 @@ const std::string PURPOSE{"purpose"};
 const std::string SETTINGS{"settings"};
 const std::string SHRINCS_INSTANCE{"shrincsinstance"};
 const std::string SHRINCS_GENERATION{"shrincsgeneration"};
+const std::string SHRINCS_STATELESS_ONLY{"shrincsstatelessonly"};
 const std::string TX{"tx"};
 const std::string WTX_VARIANT{"wtxvariant"};
 const std::string VERSION{"version"};
@@ -303,6 +304,18 @@ std::optional<uint256> WalletBatch::ReadShrincsInstance()
 bool WalletBatch::WriteShrincsGeneration(uint64_t generation)
 {
     return WriteIC(DBKeys::SHRINCS_GENERATION, generation);
+}
+
+bool WalletBatch::WriteShrincsStatelessOnly(const std::string& reason)
+{
+    return WriteIC(DBKeys::SHRINCS_STATELESS_ONLY, reason);
+}
+
+std::optional<std::string> WalletBatch::ReadShrincsStatelessOnly()
+{
+    std::string reason;
+    if (!m_batch->Read(DBKeys::SHRINCS_STATELESS_ONLY, reason)) return std::nullopt;
+    return reason;
 }
 
 std::optional<uint64_t> WalletBatch::ReadShrincsGeneration()

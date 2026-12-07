@@ -68,6 +68,11 @@ static RPCMethod getwalletinfo()
                         {RPCResult::Type::BOOL, "external_signer", "whether this wallet is configured to use an external signer such as a hardware wallet"},
                         {RPCResult::Type::BOOL, "blank", "Whether this wallet intentionally does not contain any keys, scripts, or descriptors"},
                         {RPCResult::Type::NUM_TIME, "birthtime", /*optional=*/true, "The start time for blocks scanning. It could be modified by (re)importing any descriptor with an earlier timestamp."},
+                        {RPCResult::Type::OBJ, "shrincs_signing", /*optional=*/true, "How the wallet signs with its SHRINCS keys. Only for a wallet with a SHRINCS key, while pqshrincs is active for the next block",
+                        {
+                            {RPCResult::Type::STR, "mode", "\"stateful\" (with one-time keys, which the state file beside the wallet keeps track of) or \"stateless-only\""},
+                            {RPCResult::Type::STR, "reason", /*optional=*/true, "Why the wallet signs with the stateless path only"},
+                        }},
                         {RPCResult::Type::ARR, "flags", "The flags currently set on the wallet",
                         {
                             {RPCResult::Type::STR, "flag", "The name of the flag"},
@@ -120,6 +125,17 @@ static RPCMethod getwalletinfo()
     obj.pushKV("blank", pwallet->IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET));
     if (int64_t birthtime = pwallet->GetBirthTime(); birthtime != UNKNOWN_TIME) {
         obj.pushKV("birthtime", birthtime);
+    }
+    if (pwallet->GetPQRules().shrincs_active && pwallet->HasShrincsDescriptors()) {
+        UniValue shrincs(UniValue::VOBJ);
+        const ShrincsState* state{pwallet->GetShrincsState()};
+        if (state && state->GetMode() == ShrincsState::Mode::STATEFUL) {
+            shrincs.pushKV("mode", "stateful");
+        } else {
+            shrincs.pushKV("mode", "stateless-only");
+            shrincs.pushKV("reason", state ? state->StatelessReason() : pwallet->ShrincsStatelessOnlyReason().value_or("shrincs_stateful was not set when the wallet made its first SHRINCS keys"));
+        }
+        obj.pushKV("shrincs_signing", std::move(shrincs));
     }
 
     // Push known flags
@@ -765,6 +781,9 @@ static RPCMethod createwalletdescriptor()
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "", {
                 {"internal", RPCArg::Type::BOOL, RPCArg::DefaultHint{"Both external and internal will be generated unless this parameter is specified"}, "Whether to only make one descriptor that is internal (if parameter is true) or external (if parameter is false)"},
                 {"hdkey", RPCArg::Type::STR, RPCArg::DefaultHint{"The HD key used by all other active descriptors"}, "The HD key that the wallet knows the private key of, listed using 'gethdkeys', to use for this descriptor's key"},
+                {"shrincs_stateful", RPCArg::Type::BOOL, RPCArg::Default{false}, "For P2MR descriptors with a SHRINCS leaf: sign through that leaf statefully, with one-time keys (about 262 vB per input instead of about 1,570). "
+                    "Safe only if this wallet's directory is never copied, restored from a backup or loaded elsewhere, and no other wallet is made from the same seed: two stateful copies sign two messages with one one-time key, and then anyone can forge a spend of that key. "
+                    "No wallet can detect a copy of its files made by hand. Accepted only by the call that makes the wallet's first SHRINCS keys, and only for a wallet that was never restored, migrated or given a private key by an import. It cannot be undone. Without it, the wallet signs with the stateless path only"},
             }},
         },
         RPCResult{
@@ -792,6 +811,14 @@ static RPCMethod createwalletdescriptor()
             UniValue options{request.params[1].isNull() ? UniValue::VOBJ : request.params[1]};
             UniValue internal_only{options["internal"]};
             UniValue hdkey{options["hdkey"]};
+            const bool shrincs_stateful{!options["shrincs_stateful"].isNull() && options["shrincs_stateful"].get_bool()};
+
+            // A P2MR tree has a SHRINCS leaf only while the wallet can hand out addresses with one.
+            // (The tree is chosen once here: a block in between cannot change it.)
+            const bool p2mr_shrincs{*output_type == OutputType::P2MR && pwallet->GetPQRules().shrincs_active};
+            if (shrincs_stateful && !p2mr_shrincs) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes while pqshrincs is active for the next block");
+            }
 
             std::vector<bool> internals;
             if (internal_only.isNull()) {
@@ -824,18 +851,53 @@ static RPCMethod createwalletdescriptor()
             }
             CExtKey active_hdkey(xpub, *key);
 
-            std::vector<std::reference_wrapper<DescriptorScriptPubKeyMan>> spkms;
-            WalletBatch batch{pwallet->GetDatabase()};
+            // Each descriptor to make (nullptr), or, for P2MR, to make active again: the tree follows
+            // pqshrincs, so a wallet whose other pair is active while that pair's addresses are
+            // refused gets back the pair it had for the tree that fits now.
+            std::vector<std::pair<bool, DescriptorScriptPubKeyMan*>> to_set_up;
             for (bool internal : internals) {
                 std::vector<CKey> p2mr_keys;
-                WalletDescriptor w_desc = *output_type == OutputType::P2MR ? GenerateP2MRWalletDescriptor(active_hdkey, internal, p2mr_keys) : GenerateWalletDescriptor(xpub, *output_type, internal);
-                if (!pwallet->GetDescriptorScriptPubKeyMan(w_desc)) {
-                    spkms.emplace_back(pwallet->SetupDescriptorScriptPubKeyMan(batch, active_hdkey, *output_type, internal));
+                WalletDescriptor w_desc = *output_type == OutputType::P2MR ? GenerateP2MRWalletDescriptor(active_hdkey, internal, p2mr_keys, p2mr_shrincs) : GenerateWalletDescriptor(xpub, *output_type, internal);
+                DescriptorScriptPubKeyMan* existing{pwallet->GetDescriptorScriptPubKeyMan(w_desc)};
+                if (!existing) {
+                    to_set_up.emplace_back(internal, nullptr);
+                } else if (*output_type == OutputType::P2MR && pwallet->GetScriptPubKeyMan(*output_type, internal) != existing) {
+                    to_set_up.emplace_back(internal, existing);
                 }
             }
-            if (spkms.empty()) {
+            if (to_set_up.empty()) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Descriptor already exists");
             }
+
+            // The opt-in comes before the keys: if it is refused, nothing is made. It is made once,
+            // with the wallet's first SHRINCS keys; a wallet that signed without it may have
+            // copies that nothing marked.
+            if (shrincs_stateful) {
+                if (pwallet->ShrincsOptInTooLate()) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_OPT_IN_ONCE_ERROR});
+                }
+                if (const util::Result<void> res{pwallet->MakeShrincsStateful()}; !res) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+                }
+                // A state the wallet had already, or one that another stateful wallet of this
+                // process turned stateless-only when it was made.
+                if (const ShrincsState* made{pwallet->GetShrincsState()}; made->GetMode() != ShrincsState::Mode::STATEFUL) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, ShrincsStatefulRefusal(made->StatelessReason()));
+                }
+            }
+
+            std::vector<std::reference_wrapper<DescriptorScriptPubKeyMan>> spkms;
+            WalletBatch batch{pwallet->GetDatabase()};
+            for (const auto& [internal, existing] : to_set_up) {
+                if (existing) {
+                    pwallet->AddActiveScriptPubKeyMan(existing->GetID(), *output_type, internal);
+                    spkms.emplace_back(*existing);
+                } else {
+                    spkms.emplace_back(pwallet->SetupDescriptorScriptPubKeyMan(batch, active_hdkey, *output_type, internal, p2mr_shrincs));
+                }
+            }
+            // The keys just derived are checked against the other stateful wallets of this process.
+            if (p2mr_shrincs) pwallet->ClaimShrincsKeys();
 
             // Fetch each descspkm from the wallet in order to get the descriptor strings
             UniValue descs{UniValue::VARR};
@@ -906,6 +968,13 @@ RPCMethod addhdkey()
             WalletDescriptor w_desc(std::move(descs.at(0)), GetTime(), 0, 0, 0);
             if (wallet->GetDescriptorScriptPubKeyMan(w_desc) != nullptr) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "HD key already exists");
+            }
+            // A key from elsewhere may be in another wallet too, which would make the same
+            // SHRINCS keys from it.
+            if (!request.params[0].isNull()) {
+                if (const util::Result<void> res{wallet->MarkShrincsStatelessOnly("an extended private key was added with addhdkey")}; !res) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+                }
             }
 
             auto spkm = wallet->AddWalletDescriptor(w_desc, keys, /*label=*/"", /*internal=*/false);

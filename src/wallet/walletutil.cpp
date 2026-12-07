@@ -92,7 +92,7 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
     return w_desc;
 }
 
-WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys)
+WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys, bool shrincs)
 {
     int64_t creation_time = GetTime();
 
@@ -116,11 +116,20 @@ WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool in
 
     const CKeyID master_id{master_key.key.GetPubKey().GetID()};
     const std::string origin{strprintf("%s/360h/%uh", HexStr(std::span{master_id.begin(), 4}), coin)};
-    // The node is written as the identifier of its public key, with the chain code. Neither
-    // gives a key.
-    const std::string desc_str{strprintf("mr({pk([%s/0h]%s/%u/*),slh([%s/1h/%uh]%s:%s/*h)})",
-                                         origin, EncodeExtPubKey(schnorr_account.Neuter()), change,
-                                         origin, change, HexStr(slh_node.key.GetPubKey().GetID()), HexStr(slh_node.chaincode))};
+    // A node is written as the identifier of its public key, with the chain code. Neither gives
+    // a key.
+    const auto node_text{[](const CExtKey& node) { return strprintf("%s:%s", HexStr(node.key.GetPubKey().GetID()), HexStr(node.chaincode)); }};
+    const std::string pk_leaf{strprintf("pk([%s/0h]%s/%u/*)", origin, EncodeExtPubKey(schnorr_account.Neuter()), change)};
+    const std::string slh_leaf{strprintf("slh([%s/1h/%uh]%s/*h)", origin, change, node_text(slh_node))};
+    std::string desc_str;
+    if (shrincs) {
+        const CExtKey shrincs_node{derive({360U, coin, 3U, change})};
+        keys.push_back(shrincs_node.key);
+        const std::string shrincs_leaf{strprintf("shrincs([%s/3h/%uh]%s/*h)", origin, change, node_text(shrincs_node))};
+        desc_str = strprintf("mr({%s,{%s,%s}})", pk_leaf, shrincs_leaf, slh_leaf);
+    } else {
+        desc_str = strprintf("mr({%s,%s})", pk_leaf, slh_leaf);
+    }
 
     FlatSigningProvider provider;
     std::string error;
@@ -130,6 +139,11 @@ WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool in
     }
     WalletDescriptor w_desc(std::move(desc.at(0)), creation_time, 0, 0, 0);
     return w_desc;
+}
+
+bool ShrincsCanBeActive()
+{
+    return Params().GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE;
 }
 
 void WalletDescriptor::UpdateFrom(const WalletDescriptor& other)

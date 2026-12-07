@@ -866,11 +866,11 @@ std::unique_ptr<DescriptorScriptPubKeyMan> DescriptorScriptPubKeyMan::LoadFromSt
     return std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(storage, id, descriptor, keypool_size, keys, ckeys));
 }
 
-std::unique_ptr<DescriptorScriptPubKeyMan> DescriptorScriptPubKeyMan::GenerateNewSingleSig(WalletStorage& storage, WalletBatch& batch, int64_t keypool_size, const CExtKey& master_key, OutputType addr_type, bool internal)
+std::unique_ptr<DescriptorScriptPubKeyMan> DescriptorScriptPubKeyMan::GenerateNewSingleSig(WalletStorage& storage, WalletBatch& batch, int64_t keypool_size, const CExtKey& master_key, OutputType addr_type, bool internal, bool p2mr_shrincs)
 {
-    // The private keys to store. A P2MR descriptor has two of its own, and not the master key.
+    // The private keys to store. A P2MR descriptor has its own, and not the master key.
     std::vector<CKey> keys{master_key.key};
-    WalletDescriptor desc = addr_type == OutputType::P2MR ? GenerateP2MRWalletDescriptor(master_key, internal, keys) : GenerateWalletDescriptor(master_key.Neuter(), addr_type, internal);
+    WalletDescriptor desc = addr_type == OutputType::P2MR ? GenerateP2MRWalletDescriptor(master_key, internal, keys, p2mr_shrincs) : GenerateWalletDescriptor(master_key.Neuter(), addr_type, internal);
 
     auto spkm = std::unique_ptr<DescriptorScriptPubKeyMan>(new DescriptorScriptPubKeyMan(storage, desc, keypool_size));
 

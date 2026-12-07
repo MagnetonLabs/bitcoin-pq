@@ -82,6 +82,7 @@ extern const std::string PURPOSE;
 extern const std::string SETTINGS;
 extern const std::string SHRINCS_INSTANCE;
 extern const std::string SHRINCS_GENERATION;
+extern const std::string SHRINCS_STATELESS_ONLY;
 extern const std::string TX;
 extern const std::string WTX_VARIANT;
 extern const std::string VERSION;
@@ -270,6 +271,9 @@ public:
     //! The generation of the SHRINCS state file that the wallet last signed after.
     bool WriteShrincsGeneration(uint64_t generation);
     std::optional<uint64_t> ReadShrincsGeneration();
+    //! Why the wallet may never sign SHRINCS keys statefully (CWallet::MarkShrincsStatelessOnly).
+    bool WriteShrincsStatelessOnly(const std::string& reason);
+    std::optional<std::string> ReadShrincsStatelessOnly();
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
 
     bool WriteLockedUTXO(const COutPoint& output);

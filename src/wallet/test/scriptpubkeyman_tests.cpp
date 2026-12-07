@@ -21,6 +21,7 @@
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <script/solver.h>
+#include <shrincskey.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/wallet.h>
 #include <wallet/walletutil.h>
@@ -177,6 +178,74 @@ BOOST_AUTO_TEST_CASE(p2mr_wallet_descriptor)
     // Change has its own descriptor, and so has a chain that is not for tests. (The extended
     // keys are written differently there too.)
     BOOST_CHECK_EQUAL(descriptors.size(), 4U);
+    SelectParams(ChainType::MAIN);
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_wallet_descriptor_with_shrincs_leaf)
+{
+    // The tree of three leaves: the Schnorr key at depth 1, the SHRINCS key (made from the hardened
+    // children of the node m/360h/coin'/3h/c') and the SLH-DSA key at depth 2.
+    constexpr uint32_t H{0x80000000U};
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    const CKeyID master_id{master.key.GetPubKey().GetID()};
+    const std::string fingerprint{HexStr(std::span{master_id.begin(), 4})};
+    const auto derive{[&](std::initializer_list<uint32_t> path) {
+        CExtKey key{master};
+        for (const uint32_t step : path) BOOST_REQUIRE(key.Derive(key, step));
+        return key;
+    }};
+    const auto node_text{[](const CExtKey& node) { return strprintf("%s:%s", HexStr(node.key.GetPubKey().GetID()), HexStr(node.chaincode)); }};
+
+    SelectParams(ChainType::REGTEST);
+    for (const bool internal : {false, true}) {
+        const CExtKey account{derive({360 | H, 1 | H, 0 | H})};
+        const CExtKey slh_node{derive({360 | H, 1 | H, 1 | H, (internal ? 1 : 0) | H})};
+        const CExtKey shrincs_node{derive({360 | H, 1 | H, 3 | H, (internal ? 1 : 0) | H})};
+
+        std::vector<CKey> keys;
+        const WalletDescriptor desc{GenerateP2MRWalletDescriptor(master, internal, keys, /*shrincs=*/true)};
+        const std::string text{desc.descriptor->ToString()};
+        BOOST_CHECK_EQUAL(text.substr(0, text.find('#')),
+                          strprintf("mr({pk([%s/360h/1h/0h]%s/%u/*),{shrincs([%s/360h/1h/3h/%uh]%s/*h),slh([%s/360h/1h/1h/%uh]%s/*h)}})",
+                                    fingerprint, EncodeExtPubKey(account.Neuter()), internal,
+                                    fingerprint, internal, node_text(shrincs_node),
+                                    fingerprint, internal, node_text(slh_node)));
+        BOOST_CHECK(desc.descriptor->GetOutputType() == OutputType::P2MR);
+
+        // The wallet keeps the key of the account and of each node, not the master key.
+        BOOST_REQUIRE_EQUAL(keys.size(), 3U);
+        BOOST_CHECK(keys[0] == account.key);
+        BOOST_CHECK(keys[1] == slh_node.key);
+        BOOST_CHECK(keys[2] == shrincs_node.key);
+
+        // Nothing in it is a key of the SHRINCS node or of a key above it.
+        for (const CExtKey& above : {master, derive({360 | H}), derive({360 | H, 1 | H}), derive({360 | H, 1 | H, 3 | H}), shrincs_node}) {
+            BOOST_CHECK(text.find(EncodeExtPubKey(above.Neuter())) == std::string::npos);
+            BOOST_CHECK(text.find(HexStr(above.key.GetPubKey())) == std::string::npos);
+        }
+
+        // The addresses need the private keys of both nodes; then the SHRINCS key is the one that
+        // the hardened child of its node makes.
+        FlatSigningProvider provider, out;
+        std::vector<CScript> scripts;
+        provider.keys[slh_node.key.GetPubKey().GetID()] = slh_node.key;
+        BOOST_CHECK(!desc.descriptor->Expand(0, provider, scripts, out));
+        provider.keys[shrincs_node.key.GetPubKey().GetID()] = shrincs_node.key;
+        BOOST_REQUIRE(desc.descriptor->Expand(0, provider, scripts, out));
+        BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+        BOOST_CHECK(scripts[0].IsPayToMerkleRoot());
+        desc.descriptor->ExpandPrivate(0, provider, out);
+        BOOST_REQUIRE_EQUAL(out.shrincs_keys.size(), 1U);
+        CExtKey child;
+        BOOST_REQUIRE(shrincs_node.Derive(child, 0 | H));
+        BOOST_CHECK(out.shrincs_keys.begin()->first == ShrincsKey::FromBIP32Child(child.key).GetPubKey());
+
+        // Without the SHRINCS leaf it is the tree of two leaves, as before.
+        std::vector<CKey> two_leaf_keys;
+        BOOST_CHECK(GenerateP2MRWalletDescriptor(master, internal, two_leaf_keys, /*shrincs=*/false).descriptor->ToString().find("shrincs(") == std::string::npos);
+        BOOST_CHECK_EQUAL(two_leaf_keys.size(), 2U);
+    }
     SelectParams(ChainType::MAIN);
 }
 

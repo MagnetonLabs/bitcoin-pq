@@ -184,8 +184,19 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_INACTIVE_ERROR});
         }
         if (has_shrincs && !keys.keys.empty()) {
+            // The opt-in comes once, with the wallet's first SHRINCS keys, as at createwalletdescriptor.
+            if (shrincs_stateful && wallet.ShrincsOptInTooLate()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_OPT_IN_ONCE_ERROR});
+            }
             const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
             if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+        }
+        // Any other private key may be in another wallet too, and createwalletdescriptor may make
+        // SHRINCS keys from it: from now on this wallet signs them statelessly only.
+        if (!shrincs_stateful && (!keys.keys.empty() || !keys.slh_keys.empty() || !keys.shrincs_keys.empty())) {
+            if (const util::Result<void> res{wallet.MarkShrincsStatelessOnly("a descriptor with private keys was imported")}; !res) {
+                throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+            }
         }
 
         // Range check
@@ -357,7 +368,9 @@ RPCMethod importdescriptors()
                                     },
                                     {"internal", RPCArg::Type::BOOL, RPCArg::Default{false}, "Whether matching outputs should be treated as not incoming payments (e.g. change)"},
                                     {"label", RPCArg::Type::STR, RPCArg::Default{""}, "Label to assign to the address, only allowed with internal=false. Disabled for ranged descriptors"},
-                                    {"shrincs_stateful", RPCArg::Type::BOOL, RPCArg::Default{false}, "For a descriptor with SHRINCS private keys: whether this wallet is the one device that signs with them statefully. Without it, the wallet signs with the stateless path only, for good (regtest experiment)"},
+                                    {"shrincs_stateful", RPCArg::Type::BOOL, RPCArg::Default{false}, "For a descriptor with SHRINCS private keys: whether this wallet is the one device that signs with them statefully, with one-time keys (about 262 vB per input instead of about 1,570). "
+                                        "Safe only if this wallet's directory is never copied, restored from a backup or loaded elsewhere, and no other wallet holds these keys or is made from the same seed: two stateful copies sign two messages with one one-time key, and then anyone can forge a spend of that key. "
+                                        "No wallet can detect a copy of its files made by hand. Accepted only for the wallet's first SHRINCS keys or by a wallet that signs statefully already, and refused for a wallet that was restored, migrated or given another private key by an import. It cannot be undone. Without it, the wallet signs with the stateless path only, for good, as it does after the import of any private key"},
                                 },
                             },
                         },

@@ -548,7 +548,9 @@ After that `getnewaddress "" "p2mr"` and `getrawchangeaddress "p2mr"` give addre
 deployment is not active, `p2mr` is not an address type ("Unknown address type 'p2mr'", as in
 v32.1), and the options and help texts that list address types never list it.
 
-An address is a tree of two leaves at depth 1:
+An address is a tree of two leaves at depth 1. While `pqshrincs` is active for the next block
+(by default on regtest and `pqsignet`), the wallet makes a tree of three leaves instead, with a
+SHRINCS key beside the SLH-DSA key: see "Wallet: SHRINCS keys" in Part 6.
 
 | Leaf | Key, with `c` 0 for receiving and 1 for change, and `coin` 0 on main and 1 elsewhere |
 |---|---|
@@ -1532,3 +1534,116 @@ Schnorr and SLH-DSA entries.
 | Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
 | Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags | `src/test/fuzz/signature_checker.cpp` |
 | The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
+### Wallet: SHRINCS keys
+
+While `pqshrincs` is active for the next block, `createwalletdescriptor "p2mr"` makes a tree of
+three leaves instead of two. While it is not active (on main, testnet3, testnet4 and signet, and on
+regtest where the table under Deployment above says it is not), it makes the tree of two leaves, as
+before, and nothing in this section applies.
+
+| Leaf | Depth | Key, with `c` 0 for receiving and 1 for change |
+|---|---|---|
+| `<key> OP_CHECKSIG` | 1 | The BIP 32 key `m/360h/coinh/0h/c/i` |
+| `<key> OP_CHECKSHRINCS` | 2 | The SHRINCS key made from the hardened child `i` of the node `m/360h/coinh/3h/ch` |
+| `<key> OP_CHECKSLHDSA` | 2 | The SLH-DSA key made from the hardened child `i` of the node `m/360h/coinh/1h/ch` |
+
+```
+mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),{shrincs([fingerprint/360h/coinh/3h/ch]KEYID:CHAINCODE/*h),slh([fingerprint/360h/coinh/1h/ch]KEYID:CHAINCODE/*h)}})
+```
+
+* The SHRINCS node is named and stored as the SLH-DSA node is: by the identifier of its public
+  key and its chain code, and the wallet keeps its private key with the descriptor, not the
+  master private key. Nothing that `listdescriptors` shows without private keys is an extended
+  public key or a public key at or above the SHRINCS node. With private keys it shows
+  `shrincs([fingerprint/360h/coinh/3h/ch]TPRV/*h)`.
+* The tree is chosen when the descriptors are made, by whether `pqshrincs` is active for the
+  next block: at `createwalletdescriptor "p2mr"`, and when `encryptwallet` makes the wallet's
+  descriptors again from its new master key. So a wallet always gets P2MR addresses it may hand
+  out (the address gate of `pqshrincs` refuses addresses with a SHRINCS leaf while it is not
+  active).
+* A wallet whose active P2MR descriptors have two leaves, on a chain where `pqshrincs` is
+  active, gets the three-leaf pair from `createwalletdescriptor "p2mr"`, and the new pair is the
+  active one. The two-leaf pair stays in the wallet, inactive: the coins on its addresses are
+  still found and spent. If the active pair has three leaves already, the call fails with
+  "Descriptor already exists".
+* If `pqshrincs` is then no longer active for the next block, the three-leaf pair's addresses
+  are refused, and `createwalletdescriptor "p2mr"` makes the two-leaf pair active again instead
+  of failing; when `pqshrincs` is active again, the same call makes the three-leaf pair active
+  again. No third pair is made, each pair goes on from the index it had reached, and the coins on
+  both pairs stay found and spent. Only P2MR descriptors are made active again this way: for the
+  other address types an existing descriptor still gives "Descriptor already exists".
+* Each SHRINCS public key is stored when it is made, as the SLH-DSA keys are. A locked wallet
+  gives out the addresses whose keys it has made, and then reports "Keypool ran out, please call
+  keypoolrefill first": it never gives an address it has no keys for.
+* With the default key pool of 1,000 (2,000 addresses), `createwalletdescriptor "p2mr"` took
+  54.6 s, 55.4 s and 54.6 s for the three-leaf pair, and 19.5 s, 19.6 s and 19.3 s for the
+  two-leaf pair (with `pqshrincs` off), measured on the 18-core Mac while no other build or test
+  ran (other programs kept its load average at 6 to 9). The keys are made one after the other.
+  The three-leaf pair adds 811,008 to 815,104 bytes to `wallet.dat` (about 406 bytes per address);
+  the two-leaf pair 380,928 (190 bytes per address). The SHRINCS leaf adds about 216 bytes per
+  address.
+* **Limit:** creating the P2MR descriptors with the SHRINCS leaf takes about 55 s for the default
+  key pool, and an RPC client with a 60-second timeout can give up before the node finishes,
+  sooner on a slower or busier machine.
+
+**Stateless unless told otherwise.** A wallet signs through the SHRINCS leaf with the stateless
+path (about 1,570 vB per input) unless `shrincs_stateful` was set when it made or imported its
+first SHRINCS keys. Then it signs with one-time keys (about 262 vB per input), recorded in the state file
+beside `wallet.dat`.
+
+* `createwalletdescriptor "p2mr" {"shrincs_stateful": true}` is the opt-in. It is accepted only
+  by the call that makes the wallet's first SHRINCS keys (a later call: "shrincs_stateful is
+  accepted only by the call that makes the wallet's first SHRINCS keys"), only for the
+  three-leaf tree ("shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the
+  wallet makes while pqshrincs is active for the next block"), and it cannot be undone. Its help
+  says it is safe only if the wallet's directory is never copied, restored from a backup or
+  loaded elsewhere, and no other wallet is made from the same seed.
+* It is refused for a wallet that may share its keys with another wallet: "shrincs_stateful is
+  refused: REASON. Another wallet may hold the same SHRINCS keys, and two stateful copies would
+  sign two messages with one one-time key". The same refusal answers `importdescriptors` with
+  `shrincs_stateful`, whose help carries the same warning. An import with `shrincs_stateful` is
+  itself the opt-in and sets no mark. It too is accepted only with the wallet's first SHRINCS
+  keys, or by a wallet that signs statefully already (several such imports in one call into a
+  blank wallet are accepted): a wallet that made or imported SHRINCS keys without it is refused
+  with "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS
+  keys", even for its own descriptors. Each of these events records REASON in the wallet database, for good, and
+  makes a stateful state stateless-only:
+
+  | Event | REASON |
+  |---|---|
+  | `restorewallet` (it also writes the state file stateless-only before the wallet loads) | the wallet was restored from a backup |
+  | `migratewallet`: the legacy wallet, or its backup, can be migrated again, and each copy makes the same SHRINCS keys from the same seed | the wallet was migrated from a legacy wallet |
+  | `importdescriptors` of a descriptor with SHRINCS private keys, without `shrincs_stateful` | a descriptor with SHRINCS private keys was imported without shrincs_stateful |
+  | `importdescriptors` of any other descriptor with private keys: `createwalletdescriptor "p2mr" {"hdkey": ...}` can make SHRINCS keys from it | a descriptor with private keys was imported |
+  | `addhdkey` with an extended private key (not without one: the wallet then makes the key) | an extended private key was added with addhdkey |
+  | `bitcoin-wallet createfromdump` | the wallet was made from a dump file |
+
+  The record stays when the state file is deleted or put back from before. A wallet that loads
+  with a stateless-only state file and no record writes the record.
+* `getwalletinfo` reports the mode in `shrincs_signing`: `{"mode": "stateful"}`, or
+  `{"mode": "stateless-only", "reason": REASON}`, where REASON is that of the state file, of the
+  record, or "shrincs_stateful was not set when the wallet made its first SHRINCS keys". The
+  field is there only for a wallet with a SHRINCS key while `pqshrincs` is active for the next
+  block; otherwise `getwalletinfo` answers as before.
+* A backup taken before the wallet had P2MR descriptors and restored elsewhere makes the same
+  SHRINCS keys with `createwalletdescriptor "p2mr"` as the original wallet. By default neither
+  signs statefully; the restored one can never opt in.
+* **Where `pqshrincs` cannot be active** (main, testnet3, testnet4, signet, and regtest where it
+  is never active: with `-vbparams=pqshrincs:-2:...`, or with `pq` not always active and no
+  `-vbparams=pqshrincs:...`), none of these events writes anything: `restorewallet` writes no
+  state file, as in v32.1.
+* **Limit:** a wallet cannot tell that it is a copy when nothing recorded it. A wallet file or
+  directory copied by hand, a wallet restored, migrated or made from a dump by a program that
+  does not record it (Bitcoin Core v32.1, or this program at a time when `pqshrincs` could not be
+  active on that chain), or another wallet made from the same seed (by such a copy, or by a
+  wallet that imported the same seed before this rule), can opt in as if it were the only one.
+  If two of them sign statefully, a one-time key can sign two messages, and then anyone can forge
+  a spend of that key. The wallet notices only another stateful wallet of the same keys loaded
+  in the same process (both turn stateless-only) and the other wallet's signatures that reach it.
+  Only opt in on a wallet that has never left the one device that signs with it.
+
+| Test | File |
+|---|---|
+| The three-leaf descriptor: its text, the three private keys kept, no key at or above the SHRINCS node, the addresses need both nodes, the SHRINCS key from the hardened child; without the leaf the two-leaf descriptor (`p2mr_wallet_descriptor_with_shrincs_leaf`) | `src/wallet/test/scriptpubkeyman_tests.cpp` |
+| A migrated wallet is marked and refuses the opt-in (`shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully`); the first reason is kept (`shrincsstate_tests_wallet/first_mark_is_kept`); on main nothing is recorded (`shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`) | `src/wallet/test/shrincsstate_tests.cpp` |
+| The three-leaf descriptors and addresses equal those made in Python from the master key; no extended public key inside `shrincs(`; stateless by default and so reported; the opt-in, kept after a restart, and refused when made a second time; two leaves with `pqshrincs` off and `getwalletinfo` unchanged; a two-leaf wallet gets the three-leaf pair, keeps finding and spends its old coin; with `pqshrincs` off, on, off and on across restarts, `createwalletdescriptor "p2mr"` makes the pair that fits active again, makes no third pair, and every coin on both pairs is spent; a wallet that made its SHRINCS keys statelessly cannot opt in by importing its own descriptors with `shrincs_stateful`, while a blank wallet can, in one call; `encryptwallet` chooses the tree by `pqshrincs`; a backup restored on a second node makes the same keys, refuses the opt-in through both RPCs, also after its state file is deleted; an import of `listdescriptors true`, of another seed, `addhdkey` with a key, and `createfromdump` refuse the opt-in; a stateful wallet that imports a private key turns stateless-only; a locked wallet runs out of addresses and gives none it cannot sign for; a restore on signet writes no state file | `test/functional/wallet_shrincs_create.py` |

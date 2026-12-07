@@ -514,8 +514,10 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
         wallet_file_copied = true;
         // A backup holds no state of SHRINCS keys that can be trusted: the wallet it was taken
-        // from may have signed since. The restored wallet signs with the stateless path only.
-        if (!ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
+        // from may have signed since, or may make the same SHRINCS keys from the same seed. The
+        // restored wallet signs with the stateless path only, for good (the wallet records that
+        // in its database when it loads). Where pqshrincs cannot be active, nothing is written.
+        if (ShrincsCanBeActive() && !ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
             throw std::runtime_error("cannot write the SHRINCS state file");
         }
 
@@ -531,7 +533,7 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     // Remove created wallet path only when loading fails
     if (load_after_restore && !wallet) {
         if (wallet_file_copied) fs::remove(wallet_file);
-        fs::remove(ShrincsState::FileFor(wallet_file));
+        if (ShrincsCanBeActive()) fs::remove(ShrincsState::FileFor(wallet_file));
         // Clean up the parent directory if we created it during restoration.
         // As we have created it, it must be empty after deleting the wallet file.
         if (created_parent_dir) {
@@ -2287,6 +2289,14 @@ util::Result<void> CWallet::LoadShrincsState()
     if (const uint64_t generation{m_shrincs_state->Generation()}; generation > database_generation && !batch.WriteShrincsGeneration(generation)) {
         m_shrincs_state->SetStatelessOnly("the SHRINCS state generation cannot be recorded in the wallet database");
     }
+    // The database and the state file agree that the wallet is stateless-only, whichever of them
+    // said so first: a state file that is lost later, or one put back from before, does not let
+    // the wallet sign statefully again.
+    if (const std::optional<std::string> mark{batch.ReadShrincsStatelessOnly()}) {
+        m_shrincs_state->SetStatelessOnly(*mark);
+    } else if (m_shrincs_state->GetMode() == ShrincsState::Mode::STATELESS_ONLY && !batch.WriteShrincsStatelessOnly(m_shrincs_state->StatelessReason())) {
+        WalletLogPrintf("SHRINCS: cannot record in the wallet database that the wallet is stateless-only\n");
+    }
     {
         // A state file put back on its own may give out one-time keys that this wallet's own
         // transactions show as used. They are checked before anything can be signed.
@@ -2311,9 +2321,15 @@ void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state)
     });
 }
 
+std::string ShrincsStatefulRefusal(const std::string& reason)
+{
+    return strprintf("shrincs_stateful is refused: %s. Another wallet may hold the same SHRINCS keys, and two stateful copies would sign two messages with one one-time key", reason);
+}
+
 util::Result<void> CWallet::MakeShrincsStateful()
 {
     AssertLockHeld(cs_wallet);
+    if (const std::optional<std::string> mark{ShrincsStatelessOnlyReason()}) return util::Error{Untranslated(ShrincsStatefulRefusal(*mark))};
     if (m_shrincs_state) return {};
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return util::Error{Untranslated("This wallet has no database file beside which a SHRINCS state file can be kept")};
@@ -2345,7 +2361,38 @@ util::Result<void> CWallet::MakeShrincsStatelessOnly(const std::string& reason)
         if (auto res{LoadShrincsState()}; !res) return res;
     }
     if (!m_shrincs_state->SetStatelessOnly(reason)) return util::Error{Untranslated("Cannot write the SHRINCS state file")};
+    return MarkShrincsStatelessOnly(reason);
+}
+
+util::Result<void> CWallet::MarkShrincsStatelessOnly(const std::string& reason)
+{
+    AssertLockHeld(cs_wallet);
+    if (!ShrincsCanBeActive()) return {};
+    if (!ShrincsStatelessOnlyReason() && !WalletBatch(GetDatabase()).WriteShrincsStatelessOnly(reason)) {
+        return util::Error{Untranslated("Cannot record in the wallet database that the wallet signs SHRINCS keys statelessly")};
+    }
+    if (m_shrincs_state && !m_shrincs_state->SetStatelessOnly(reason)) return util::Error{Untranslated("Cannot write the SHRINCS state file")};
     return {};
+}
+
+std::optional<std::string> CWallet::ShrincsStatelessOnlyReason() const
+{
+    return WalletBatch(GetDatabase()).ReadShrincsStatelessOnly();
+}
+
+bool CWallet::HasShrincsDescriptors() const
+{
+    AssertLockHeld(cs_wallet);
+    return std::ranges::any_of(GetAllScriptPubKeyMans(), [](const ScriptPubKeyMan* spk_man) {
+        const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man)};
+        return desc_spk_man && desc_spk_man->HasShrincsKeys();
+    });
+}
+
+bool CWallet::ShrincsOptInTooLate() const
+{
+    AssertLockHeld(cs_wallet);
+    return !m_shrincs_state && HasShrincsDescriptors() && !ShrincsStatelessOnlyReason();
 }
 
 bool CWallet::IsMineShrincsKey(const ShrincsPubKey& pubkey) const
@@ -3945,13 +3992,13 @@ void CWallet::LoadDescriptorScriptPubKeyMan(uint256 id, WalletDescriptor& desc, 
     AddScriptPubKeyMan(id, std::move(spk_manager));
 }
 
-DescriptorScriptPubKeyMan& CWallet::SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal)
+DescriptorScriptPubKeyMan& CWallet::SetupDescriptorScriptPubKeyMan(WalletBatch& batch, const CExtKey& master_key, const OutputType& output_type, bool internal, bool p2mr_shrincs)
 {
     AssertLockHeld(cs_wallet);
     if (IsLocked()) {
         throw std::runtime_error(std::string(__func__) + ": Wallet is locked, cannot setup new descriptors");
     }
-    auto spk_manager = DescriptorScriptPubKeyMan::GenerateNewSingleSig(*this, batch, m_keypool_size, master_key, output_type, internal);
+    auto spk_manager = DescriptorScriptPubKeyMan::GenerateNewSingleSig(*this, batch, m_keypool_size, master_key, output_type, internal, p2mr_shrincs);
     DescriptorScriptPubKeyMan* out = spk_manager.get();
     uint256 id = spk_manager->GetID();
     AddScriptPubKeyMan(id, std::move(spk_manager));
@@ -3969,10 +4016,14 @@ void CWallet::SetupDescriptorScriptPubKeyMans(WalletBatch& batch, const CExtKey&
     }
     // P2MR addresses are made only for a wallet that was asked to have them. Such a wallet gets
     // them from the new key as well: this is how an encrypted wallet stops using the keys that
-    // were stored without encryption.
+    // were stored without encryption. The tree is the one createwalletdescriptor makes now: with
+    // a SHRINCS leaf only while the wallet can hand out addresses with one (read once, and only
+    // for a wallet that has P2MR descriptors).
+    std::optional<bool> p2mr_shrincs;
     for (bool internal : {false, true}) {
         if (GetScriptPubKeyMan(OutputType::P2MR, internal)) {
-            SetupDescriptorScriptPubKeyMan(batch, master_key, OutputType::P2MR, internal);
+            if (!p2mr_shrincs) p2mr_shrincs = GetPQRules().shrincs_active;
+            SetupDescriptorScriptPubKeyMan(batch, master_key, OutputType::P2MR, internal, *p2mr_shrincs);
         }
     }
 }
@@ -4329,6 +4380,12 @@ util::Result<void> CWallet::ApplyMigrationData(WalletBatch& local_wallet_batch, 
     m_spk_managers.erase(legacy_spkm->GetID());
     m_external_spk_managers.clear();
     m_internal_spk_managers.clear();
+
+    // The legacy wallet (or its backup) can be migrated again, and each migrated wallet would make
+    // the same SHRINCS keys from the same seed: this one never signs them statefully.
+    if (ShrincsCanBeActive() && !local_wallet_batch.WriteShrincsStatelessOnly("the wallet was migrated from a legacy wallet")) {
+        return util::Error{Untranslated("Error: cannot record in the wallet database that the wallet signs SHRINCS keys statelessly")};
+    }
 
     // Setup new descriptors (only if we are migrating any key material)
     SetWalletFlagWithDB(local_wallet_batch, WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);

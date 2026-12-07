@@ -9,6 +9,7 @@
 #include <util/translation.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
+#include <wallet/walletutil.h>
 
 #include <algorithm>
 #include <fstream>
@@ -262,6 +263,13 @@ bool CreateFromDump(const ArgsManager& args, const std::string& name, const fs::
                 error = strprintf(_("Error: Dumpfile checksum does not match. Computed %s, expected %s"), HexStr(comp_checksum), HexStr(checksum));
                 ret = false;
             }
+        }
+
+        // A wallet made from a dump is a copy, as a restored backup is: the wallet that was dumped
+        // has the same keys. It never signs SHRINCS keys statefully.
+        if (ret && ShrincsCanBeActive() && !batch->Write(DBKeys::SHRINCS_STATELESS_ONLY, std::string{"the wallet was made from a dump file"})) {
+            error = Untranslated("Error: Unable to write record to new wallet");
+            ret = false;
         }
 
         if (ret) {

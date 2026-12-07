@@ -304,6 +304,9 @@ class PQSignetTest(BitcoinTestFramework):
         assert len(tx["vin"]) > 0
         for vin in tx["vin"]:
             assert_equal(len(bytes.fromhex(vin["txinwitness"][0])), SLHDSA_SIGNATURE_SIZE)
+            # pqshrincs is active on pqsignet, so the wallet's addresses have three leaves: the
+            # SLH-DSA leaf is at depth 2, with a control block of two hashes.
+            assert_equal(len(bytes.fromhex(vin["txinwitness"][2])), 65)
 
     def signed_block(self, transactions):
         """A block on node 0's tip with these transactions, signed by key 1, through the miner's PSBT path."""

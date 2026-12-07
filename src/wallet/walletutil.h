@@ -150,8 +150,10 @@ public:
 
 WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const OutputType& output_type, bool internal);
 
-/** The descriptor of a wallet's P2MR addresses (BIP 360). An address is a tree of two leaves:
- *  a Schnorr key with OP_CHECKSIG, and an SLH-DSA key with OP_CHECKSLHDSA.
+/** The descriptor of a wallet's P2MR addresses (BIP 360). Without `shrincs`, an address is a
+ *  tree of two leaves: a Schnorr key with OP_CHECKSIG, and an SLH-DSA key with OP_CHECKSLHDSA.
+ *  With `shrincs`, a tree of three leaves, mr({pk(K),{shrincs(S),slh(H)}}): the Schnorr leaf at
+ *  depth 1, and a SHRINCS key with OP_CHECKSHRINCS and the SLH-DSA leaf at depth 2.
  *
  *  The Schnorr keys are m/360h/coin'/0h/c/i, where c is 1 for change and 0 otherwise. The
  *  SLH-DSA keys are made from the hardened children i of the node m/360h/coin'/1h/c'.
@@ -160,10 +162,16 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
  *  do: a quantum computer gets the master private key from it, and with that every SLH-DSA key.
  *  It has the extended public key of m/360h/coin'/0h, which the SLH-DSA keys are not below, and
  *  it names the node by the identifier of its public key. So the master private key is needed
- *  to make it. `keys` is set to the two private keys that the wallet keeps with the descriptor
- *  in place of the master private key: that of m/360h/coin'/0h and that of the node. See
- *  doc/pq/spec.md. */
-WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys);
+ *  to make it. `keys` is set to the private keys that the wallet keeps with the descriptor in
+ *  place of the master private key: that of m/360h/coin'/0h and that of each node. The
+ *  SHRINCS keys are made from the hardened children i of the node m/360h/coin'/3h/c', named and
+ *  kept in the same way as the SLH-DSA node. See doc/pq/spec.md. */
+WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys, bool shrincs = false);
+
+/** Whether the pqshrincs deployment can be active on this chain at all: false where it is set to
+ *  never activate (main, testnet3, testnet4 and signet, and regtest unless -vbparams says
+ *  otherwise). Where it cannot, the wallet writes nothing about SHRINCS keys. */
+bool ShrincsCanBeActive();
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_WALLETUTIL_H
