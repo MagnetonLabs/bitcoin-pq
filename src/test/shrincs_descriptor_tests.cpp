@@ -6,6 +6,9 @@
 #include <key_io.h>
 #include <outputtype.h>
 #include <coins.h>
+#include <common/types.h>
+#include <psbt.h>
+#include <streams.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <script/descriptor.h>
@@ -24,6 +27,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -327,6 +331,102 @@ BOOST_AUTO_TEST_CASE(signs_with_the_one_time_key_the_keeper_gives)
     BOOST_CHECK(refused.vin[0].scriptWitness.IsNull());
     BOOST_CHECK(refused.vin[1].scriptWitness.IsNull());
     BOOST_CHECK_EQUAL(keeper.made, 2);
+}
+
+BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+    const CTxOut utxo{COIN, scripts[0]};
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+
+    struct Keeper : ShrincsStateKeeper {
+        uint64_t next{0};
+        bool Reserve(const ShrincsPubKey&, const uint256&, std::optional<uint64_t>, std::optional<uint64_t>& index) override
+        {
+            index = next++;
+            return true;
+        }
+    } keeper;
+
+    CMutableTransaction tx;
+    tx.version = 2;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+    PartiallySignedTransaction psbt{tx};
+    psbt.inputs[0].witness_utxo = utxo;
+    const auto sign{[&](const SigningProvider& signer, PartiallySignedTransaction& p, bool finalize) {
+        const auto txdata{PrecomputePSBTData(p)};
+        BOOST_REQUIRE(txdata);
+        return SignPSBTInput(signer, p, 0, &*txdata, {.finalize = finalize, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper});
+    }};
+
+    // Signed without finalizing: the signature and the key's origin are in "bitcoin-pq" fields.
+    // (The input is complete; it is not finalized.)
+    BOOST_CHECK(sign(provider, psbt, /*finalize=*/false).has_value());
+    BOOST_CHECK_EQUAL(keeper.next, 1U);
+    BOOST_CHECK(psbt.inputs[0].final_script_witness.IsNull());
+    const PSBTP2MRInputFields fields{psbt.inputs[0].GetP2MRFields()};
+    BOOST_REQUIRE_EQUAL(fields.shrincs_sigs.size(), 1U);
+    const auto& [sig_key, sig] = *fields.shrincs_sigs.begin();
+    BOOST_CHECK(sig_key.first == pubkey);
+    BOOST_CHECK_EQUAL(sig.size(), ShrincsSignatureSize(0));
+    BOOST_CHECK(ShrincsOneTimeIndex(sig) == 0U);
+    BOOST_REQUIRE_EQUAL(fields.shrincs_derivations.size(), 1U);
+    BOOST_CHECK(fields.shrincs_derivations.begin()->first == pubkey);
+    BOOST_CHECK(fields.shrincs_derivations.begin()->second.first == std::set<uint256>{sig_key.second});
+
+    // Through serialization, signed again: the signature in the PSBT is used, no one-time key.
+    DataStream stream;
+    stream << psbt;
+    const auto decoded{DecodeRawPSBT(MakeByteSpan(stream))};
+    BOOST_REQUIRE(decoded.has_value());
+    PartiallySignedTransaction read{*decoded};
+    BOOST_CHECK(sign(provider, read, /*finalize=*/false).has_value());
+    BOOST_CHECK(read.inputs[0].final_script_witness.IsNull());
+    BOOST_CHECK_EQUAL(keeper.next, 1U);
+    BOOST_CHECK(read.inputs[0].GetP2MRFields().shrincs_sigs == fields.shrincs_sigs);
+
+    // A finalizer without any key completes the input through the SHRINCS leaf.
+    PartiallySignedTransaction finalized{read};
+    BOOST_CHECK(!FinalizePSBT(finalized));
+    BOOST_REQUIRE(FinalizePSBT(finalized, /*p2mr_active=*/true));
+    const auto& witness{finalized.inputs[0].final_script_witness.stack};
+    BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+    BOOST_CHECK(witness[0] == sig);
+    BOOST_CHECK(CScript(witness[1].begin(), witness[1].end()) == LeafOf(pubkey));
+    const auto txdata{PrecomputePSBTData(finalized)};
+    BOOST_REQUIRE(txdata);
+    BOOST_CHECK(PSBTInputSignedAndVerified(finalized, 0, &*txdata, /*p2mr_active=*/true));
+    BOOST_CHECK_EQUAL(keeper.next, 1U);
+
+    //! The PSBT with the value of the signature field changed.
+    const auto with_sig{[&](const auto& change) {
+        PartiallySignedTransaction changed{read};
+        std::set<PSBTProprietary> fields;
+        for (PSBTProprietary field : changed.inputs[0].m_proprietary) {
+            if (field.value == sig) change(field.value);
+            fields.insert(std::move(field));
+        }
+        changed.inputs[0].m_proprietary = std::move(fields);
+        return changed;
+    }};
+
+    // A signature with a hash type byte that is not the input's is refused.
+    PartiallySignedTransaction wrong_type{with_sig([](std::vector<unsigned char>& value) { value.push_back(SIGHASH_ALL); })};
+    BOOST_CHECK(wrong_type.inputs[0].GetP2MRFields().shrincs_sigs.begin()->second.size() == sig.size() + 1);
+    const auto wrong_txdata{PrecomputePSBTData(wrong_type)};
+    BOOST_REQUIRE(wrong_txdata);
+    const auto wrong{SignPSBTInput(DUMMY_SIGNING_PROVIDER, wrong_type, 0, &*wrong_txdata, {.finalize = true, .p2mr_active = true})};
+    BOOST_CHECK(!wrong.has_value() && wrong.error() == PSBTError::SIGHASH_MISMATCH);
+
+    // A field whose signature does not have a size of a SHRINCS signature is not read.
+    const PartiallySignedTransaction torn{with_sig([](std::vector<unsigned char>& value) { value.pop_back(); })};
+    BOOST_CHECK(torn.inputs[0].GetP2MRFields().shrincs_sigs.empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -5,6 +5,7 @@
 #include <psbt.h>
 
 #include <common/types.h>
+#include <crypto/shrincs.h>
 #include <node/types.h>
 #include <policy/policy.h>
 #include <pqkey.h>
@@ -428,6 +429,19 @@ PSBTP2MRInputFields PSBTInput::GetP2MRFields(const uint256* merkle_root) const
             if (auto derivation{ParseSLHDSADerivation(field.value)}) {
                 fields.slhdsa_derivations.emplace(SLHDSAPubKey{key->first<SLHDSAPubKey::SIZE>()}, std::move(*derivation));
             }
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_SHRINCS_SIG)}) {
+            // Key: the public key, then the leaf hash. Value: the signature, with one byte of
+            // hash type if that is not SIGHASH_DEFAULT. Its first byte gives its size.
+            if (key->size() != ShrincsPubKey::SIZE + uint256::size() || field.value.empty()) continue;
+            const size_t size{shrincs::SignatureSizeFor(field.value[0])};
+            if (field.value.size() != size && field.value.size() != size + 1) continue;
+            fields.shrincs_sigs.emplace(std::pair{ShrincsPubKey{key->first<ShrincsPubKey::SIZE>()}, uint256{key->subspan(ShrincsPubKey::SIZE)}}, field.value);
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_SHRINCS_DERIVATION)}) {
+            // The same value as an SLH-DSA key's: the leaf hashes, then the key origin.
+            if (key->size() != ShrincsPubKey::SIZE) continue;
+            if (auto derivation{ParseSLHDSADerivation(field.value)}) {
+                fields.shrincs_derivations.emplace(ShrincsPubKey{key->first<ShrincsPubKey::SIZE>()}, std::move(*derivation));
+            }
         } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_P2MR_MERKLE_ROOT)}) {
             if (!key->empty() || field.value.size() != uint256::size()) continue;
             fields.spenddata.merkle_root = uint256{field.value};
@@ -521,6 +535,8 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
     sigdata.p2mr_spenddata.Merge(std::move(p2mr.spenddata));
     sigdata.slhdsa_sigs.merge(p2mr.slhdsa_sigs);
     sigdata.slhdsa_misc_pubkeys.merge(p2mr.slhdsa_derivations);
+    sigdata.shrincs_sigs.merge(p2mr.shrincs_sigs);
+    sigdata.shrincs_misc_pubkeys.merge(p2mr.shrincs_derivations);
 }
 
 void PSBTInput::FromSignatureData(const SignatureData& sigdata)
@@ -604,6 +620,14 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
     }
     for (const auto& [pubkey, derivation] : sigdata.slhdsa_misc_pubkeys) {
         PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SLHDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
+    }
+    for (const auto& [pubkey_leaf, sig] : sigdata.shrincs_sigs) {
+        std::vector<unsigned char> key_data{pubkey_leaf.first.Bytes().begin(), pubkey_leaf.first.Bytes().end()};
+        key_data.insert(key_data.end(), pubkey_leaf.second.begin(), pubkey_leaf.second.end());
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SHRINCS_SIG, key_data, sig));
+    }
+    for (const auto& [pubkey, derivation] : sigdata.shrincs_misc_pubkeys) {
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SHRINCS_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
     }
 }
 
@@ -953,6 +977,11 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == SLHDSA_SIGNATURE_SIZE : (sig.size() == SLHDSA_SIGNATURE_SIZE + 1 && sig.back() == sighash)};
             if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
+        for (const auto& [_, sig] : sigdata.shrincs_sigs) {
+            const size_t size{shrincs::SignatureSizeFor(sig[0])};
+            const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == size : (sig.size() == size + 1 && sig.back() == sighash)};
+            if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+        }
     }
 
     // Final fields that did not pass the check above are invalid when that check knew every spent
@@ -976,6 +1005,12 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             // as well: whoever made that signature chose the leaf. None is made here.
             MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
+        }
+        // So does a SHRINCS signature in the PSBT. Only a signer that keeps the state of its key
+        // makes one, and none is made here.
+        if (!sig_complete && p2mr && options.p2mr_leaf != P2MRLeaf::SHRINCS && !sigdata.shrincs_sigs.empty()) {
+            MutableTransactionSignatureCreator shrincs_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS});
+            sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, shrincs_creator, utxo.scriptPubKey, sigdata);
         }
     }
     // Verify that a witness signature was produced in case one was required.
