@@ -95,6 +95,8 @@ class WalletCreateDescriptorTest(BitcoinTestFramework):
 
         # Able to replace tr() descriptor with other hd key
         wallet.createwalletdescriptor(type="bech32m", hdkey=xpub)
+        # The old key's tr() pair is not made active again, as in v32.1: only P2MR pairs are.
+        assert_raises_rpc_error(-4, "Descriptor already exists", wallet.createwalletdescriptor, type="bech32m", hdkey=wallet_xpub)
 
     def test_encrypted(self):
         self.log.info("Test createwalletdescriptor with encrypted wallets")
