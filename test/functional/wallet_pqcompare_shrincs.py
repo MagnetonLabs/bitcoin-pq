@@ -32,6 +32,7 @@ import random
 import shutil
 import struct
 import threading
+import time
 
 from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
@@ -178,9 +179,12 @@ class OracledWallet:
                     if len(stack) == 3 and len(stack[1]) == 50 and stack[1][-1] == OP_CHECKSHRINCS:
                         self._oracle.observe(stack[1][1:49], stack[0], wallet_one_time_index(stack[0]), source)
                 for prop in inp.get("proprietary", []):
-                    # bitcoin-pq field "SHRINCS signature": key data = public key || leaf hash.
+                    # bitcoin-pq field "SHRINCS signature": the key is 0xfc, the identifier with its
+                    # length, the subtype, then the public key and the leaf hash.
                     if prop["identifier"] == b"bitcoin-pq".hex() and prop["subtype"] == SHRINCS_SIG_SUBTYPE:
-                        pubkey = bytes.fromhex(prop["key"])[:48]
+                        key = bytes.fromhex(prop["key"])
+                        assert_equal(key[:13], bytes([0xfc, 10]) + b"bitcoin-pq" + bytes([SHRINCS_SIG_SUBTYPE]))
+                        pubkey = key[13:13 + 48]
                         sig = bytes.fromhex(prop["value"])
                         self._oracle.observe(pubkey, sig, wallet_one_time_index(sig), source)
 
@@ -191,7 +195,7 @@ SHRINCS_SIG_SUBTYPE = 4
 class Signer:
     """A wallet with the descriptors mr({pk(...), shrincs(...)}) of a master key made by the test."""
 
-    def __init__(self, test, node, name, stateful=True, master=None, create=True):
+    def __init__(self, test, node, name, stateful=True, master=None, create=True, keypool=KEYPOOL):
         self.test = test
         self.node = node
         self.name = name
@@ -203,7 +207,7 @@ class Signer:
             f"shrincs({self.master.to_string()}/360h/1h/3h/{internal}h/*h)}})") for internal in (0, 1)]
         if create:
             node.createwallet(name, blank=True)
-            request = [{"desc": d, "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, KEYPOOL - 1]}
+            request = [{"desc": d, "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, keypool - 1]}
                        for internal, d in enumerate(self.descriptors)]
             if stateful:
                 for r in request:
@@ -455,10 +459,10 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         # A killed node has not written the index of its latest blocks; it gets them back from node 1.
         self.sync_blocks()
 
-    def coin(self, wallet, exclude=()):
-        """A confirmed coin of wallet that is not in `exclude`."""
+    def coin(self, wallet, exclude=(), address=None):
+        """A confirmed coin of wallet that is not in `exclude` (and is at `address`, if given)."""
         for u in wallet.listunspent():
-            if (u["txid"], u["vout"]) not in exclude:
+            if (u["txid"], u["vout"]) not in exclude and address in (None, u["address"]):
                 return {"txid": u["txid"], "vout": u["vout"]}
         raise AssertionError("no coin left")
 
@@ -784,6 +788,92 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         path = str(Signer.dir_of(self.nodes[0], "w8c"))
         assert_raises_rpc_error(-4, "Unable to obtain an exclusive lock", self.nodes[1].loadwallet, path)
 
+    def shrincs_sig_fields(self, wallet, psbt):
+        """The "bitcoin-pq" SHRINCS signature fields of the inputs of psbt."""
+        fields = []
+        for inp in wallet.decodepsbt(psbt)["inputs"]:
+            fields += [p for p in inp.get("proprietary", []) if p["identifier"] == b"bitcoin-pq".hex() and p["subtype"] == SHRINCS_SIG_SUBTYPE]
+        return fields
+
+    def test_w9_psbt(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, self.nodes[0], "w9")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 5)
+        self.mine()
+        self.sync_blocks()
+        key = s.pubkey(0, 0).hex()
+
+        self.log.info("W9: walletprocesspsbt twice on the same PSBT")
+        coin = self.coin(s.w, address=address)
+        funded = s.w.walletcreatefundedpsbt([coin], [{dest: 0.002}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})
+        first = s.w.walletprocesspsbt(funded["psbt"])
+        second = s.w.walletprocesspsbt(funded["psbt"])
+        assert first["complete"] and second["complete"]
+        # The same message signed again: the same one-time key, the same signature.
+        assert_equal(first["hex"], second["hex"])
+        assert_equal(s.state()["next"][key], 1)
+        txid = self.nodes[0].sendrawtransaction(first["hex"])
+        self.mine()
+        row = self.measure("W9", "processed_twice", s.w, txid, keys_consumed=1)
+        assert_equal(row["one_time_keys"], [0])
+
+        self.log.info("W9: signed without finalizing, then finalized by a node without the keys")
+        coin = self.coin(s.w, address=address)
+        funded = s.w.walletcreatefundedpsbt([coin], [{dest: 0.002}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})
+        signed = s.w.walletprocesspsbt(psbt=funded["psbt"], finalize=False)
+        assert not signed["complete"]
+        fields = self.shrincs_sig_fields(s.w, signed["psbt"])
+        assert_equal(len(fields), 1)
+        assert_equal(wallet_one_time_index(bytes.fromhex(fields[0]["value"])), 1)
+        # Processed again before it is finalized: the signature in the PSBT is kept, no key is used.
+        again = s.w.walletprocesspsbt(psbt=signed["psbt"], finalize=False)
+        assert_equal(self.shrincs_sig_fields(s.w, again["psbt"]), fields)
+        assert_equal(s.state()["next"][key], 2)
+        final = self.nodes[1].finalizepsbt(again["psbt"])
+        assert final["complete"]
+        txid = self.nodes[1].sendrawtransaction(final["hex"])
+        self.sync_mempools()
+        self.mine()
+        row = self.measure("W9", "signed_then_finalized", s.w, txid, keys_consumed=1)
+        assert_equal(row["one_time_keys"], [1])
+
+        self.log.info("W9: a watch-only wallet from the public descriptors funds a PSBT; the signer completes it")
+        export = os.path.join(self.options.tmpdir, "w9_watchonly.dat")
+        s.w.exportwatchonlywallet(export)
+        self.nodes[1].restorewallet("w9_watch", export)
+        watch = self.nodes[1].get_wallet_rpc("w9_watch")
+        assert_equal(watch.getwalletinfo()["private_keys_enabled"], False)
+        assert all("shrincs(" in d["desc"] and "prv" not in d["desc"] for d in watch.listdescriptors()["descriptors"] if "mr(" in d["desc"])
+        funded = watch.walletcreatefundedpsbt([], [{dest: 0.002}], 0, {"fee_rate": FEE_RATE})
+        assert_equal(self.shrincs_sig_fields(watch, funded["psbt"]), [])
+        completed = s.w.walletprocesspsbt(funded["psbt"])
+        assert completed["complete"]
+        txid = self.nodes[0].sendrawtransaction(completed["hex"])
+        self.mine()
+        row = self.measure("W9", "watch_only_funded", s.w, txid, keys_consumed=len(watch.decodepsbt(funded["psbt"])["inputs"]))
+        assert_greater_than_or_equal(row["estimate_error_vb"], 0)
+
+        # Three PSBTs, each with one input: three one-time keys, of all the wallet's keys together.
+        used = sum(s.state()["next"].values())
+        assert_equal(used, 3)
+        self.extra["w9_one_time_keys_used"] = used
+
+        self.log.info("W9: the next payment after the PSBTs")
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, address=address)])
+        self.mine()
+        row = self.measure("W9", "next_payment_after_psbts", s.w, res["txid"])
+        self.log.info(f"  one-time keys used by the three PSBTs: {used}; next payment {row['vsize']} vB")
+
+    def test_keypool_1000(self):
+        self.log.info("Keypool of 1000: the import of the two SHRINCS descriptors, 2000 keys")
+        start = time.monotonic()
+        s = Signer(self, self.nodes[0], "keypool1000", keypool=1000)
+        seconds = time.monotonic() - start
+        assert_equal(s.w.getwalletinfo()["keypoolsize"], 1000)
+        self.extra["keypool_1000"] = {"keys": 2000, "seconds": round(seconds, 2), "ms_per_key": round(seconds * 1000 / 2000, 3)}
+        self.log.info(f"  {seconds:.2f} s for 2000 keys, {seconds * 1000 / 2000:.2f} ms per key")
+
     def write_results(self):
         path = os.environ.get("PQCOMPARE_RESULTS")
         if not path:
@@ -822,6 +912,9 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
         self.test_w4_kill_after_signing()
+        self.test_w9_psbt()
+        if self.options.keypool1000:
+            self.test_keypool_1000()
         self.test_w5_crash_points()
 
         # The only reuses are those of the cases that the wallet cannot see.
