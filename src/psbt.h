@@ -121,10 +121,13 @@ inline constexpr uint64_t PSBT_IN_PQ_P2MR_LEAF_SCRIPT{0x00};
 inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_SIG{0x01};
 inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_DERIVATION{0x02};
 inline constexpr uint64_t PSBT_IN_PQ_P2MR_MERKLE_ROOT{0x03};
+inline constexpr uint64_t PSBT_IN_PQ_MLDSA_SIG{0x04};
+inline constexpr uint64_t PSBT_IN_PQ_MLDSA_DERIVATION{0x05};
 
 // Subtypes of the "bitcoin-pq" fields of an output
 inline constexpr uint64_t PSBT_OUT_PQ_P2MR_TREE{0x00};
 inline constexpr uint64_t PSBT_OUT_PQ_SLHDSA_DERIVATION{0x01};
+inline constexpr uint64_t PSBT_OUT_PQ_MLDSA_DERIVATION{0x02};
 
 /** A "bitcoin-pq" field: its key is the type 0xFC, the identifier, the subtype and the key data. */
 PSBTProprietary MakePQField(uint64_t subtype, std::span<const unsigned char> key_data, std::vector<unsigned char> value);
@@ -141,6 +144,9 @@ struct PSBTP2MRInputFields {
     std::map<std::pair<SLHDSAPubKey, uint256>, std::vector<unsigned char>> slhdsa_sigs;
     //! SLH-DSA public key -> (hashes of the leaves it is in, where it is derived from)
     std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_derivations;
+    //! The same for ML-DSA-44 keys
+    std::map<std::pair<MLDSAPubKey, uint256>, std::vector<unsigned char>> mldsa_sigs;
+    std::map<MLDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> mldsa_derivations;
 };
 
 /** What the "bitcoin-pq" fields of a PSBT output say; see PSBTP2MRInputFields. */
@@ -148,6 +154,7 @@ struct PSBTP2MROutputFields {
     //! The script tree as BuildP2MRTree takes it: (depth, script, leaf version), depth first.
     std::vector<std::tuple<int, std::vector<unsigned char>, int>> tree;
     std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_derivations;
+    std::map<MLDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> mldsa_derivations;
 };
 
 // Takes a stream and multiple arguments and serializes them as if first serialized into a vector and then into the stream

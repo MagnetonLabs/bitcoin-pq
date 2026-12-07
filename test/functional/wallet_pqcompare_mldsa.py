@@ -24,8 +24,10 @@ Rows of the comparison matrix:
 - W7: bumpfee twice; each of the three transactions pays enough, the last is mined.
 - W8: a copy of the wallet file on node 1 and the wallet on node 0 pay from coins of the same key
   without knowing of each other.
-- W9: PSBTs: processed twice, signed without finalizing then finalized, and funded by a
-  watch-only copy and completed by the signing wallet.
+- W9: PSBTs: processed twice, signed without finalizing then finalized (by the node and by the
+  wallet), and funded by a watch-only copy and completed by the signing wallet. The signature and
+  the origin of the ML-DSA key travel in "bitcoin-pq" fields of subtypes 0x04 and 0x05 of an
+  input, the origin of a key of an output in subtype 0x02.
 - W10: the fee that walletcreatefundedpsbt sets against the size of the mined transaction.
 
 When the environment variable PQCOMPARE_RESULTS names a file, the rows (each with "signer":
@@ -33,8 +35,10 @@ When the environment variable PQCOMPARE_RESULTS names a file, the rows (each wit
 """
 
 import base64
+from decimal import Decimal
 import json
 import os
+import re
 import threading
 import time
 
@@ -65,6 +69,8 @@ STANDALONE = {"size": 3873, "stripped_size": 94, "weight": 4155, "vsize": 1039, 
 SEQUENCE = 0xfffffffd
 GATE_ERROR = "-p2mrspend=mldsa: the pqmldsa deployment is not active for the next block, and the wallet neither signs through the ML-DSA leaf nor sets a fee for it until it is"
 KEYPOOL_SIZE = 1000
+PQ_IDENTIFIER = b"bitcoin-pq".hex()
+PQ_OUT_MLDSA_DERIVATION = 2
 
 
 class MLDSAKeys:
@@ -508,6 +514,70 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         leaves = {tx_from_hex(w.gettransaction(t)["hex"]).wit.vtxinwit[0].scriptWitness.stack[1] for w, t in ((wallet, txid_wallet), (clone, txid_clone), (wallet, conflict_wallet), (clone, conflict_clone))}
         assert_equal(len(leaves), 1)
 
+    def test_psbt(self):
+        self.log.info("W9: PSBTs processed twice, signed without finalizing then finalized, and funded by a watch-only copy")
+        node = self.nodes[0]
+        wallet, keys = self.make_wallet(node, "w9", b"\x0d" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1, 1, 1])
+
+        # Processed twice: the same complete transaction both times (signing is deterministic),
+        # and processing the result again changes nothing.
+        funded = wallet.walletcreatefundedpsbt([coins[0]], [{self.payee.getnewaddress("", "p2mr"): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        first = wallet.walletprocesspsbt(funded["psbt"])
+        second = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal((first["complete"], second["complete"]), (True, True))
+        assert_equal(first["hex"], second["hex"])
+        again = wallet.walletprocesspsbt(first["psbt"])
+        assert_equal((again["complete"], again["hex"]), (True, first["hex"]))
+        txid = node.sendrawtransaction(first["hex"])
+        self.generate(node, 1)
+        self.measure(node, wallet, "wallet_w9_processed_twice", txid, fee_sat=round(funded["fee"] * COIN))
+
+        # Signed without finalizing: the signature is in a "bitcoin-pq" field of subtype 0x04,
+        # the key's origin in one of subtype 0x05.
+        funded = wallet.walletcreatefundedpsbt([coins[1]], [{self.payee.getnewaddress("", "p2mr"): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        signed = wallet.walletprocesspsbt(funded["psbt"], finalize=False)
+        assert_equal(signed["complete"], False)
+        decoded = node.decodepsbt(signed["psbt"])["inputs"][0]
+        assert "final_scriptwitness" not in decoded
+        fields = {f["subtype"]: f for f in decoded["proprietary"] if f["identifier"] == PQ_IDENTIFIER}
+        assert_equal(sorted(fields), [0, 3, 4, 5])
+        pubkey = keys.mldsa_pubkey(0, 0)
+        assert_equal(len(bytes.fromhex(fields[4]["value"])), SIGNATURE_SIZE)
+        assert fields[4]["key"].endswith(pubkey.hex() + fields[5]["value"][2:66])
+        self.measurements["psbt_bytes"]["signed_not_finalized_1_input"] = len(base64.b64decode(signed["psbt"]))
+        # Finalized by the node and by the wallet: the same transaction.
+        by_node = node.finalizepsbt(signed["psbt"])
+        by_wallet = wallet.walletprocesspsbt(signed["psbt"])
+        assert_equal((by_node["complete"], by_wallet["complete"]), (True, True))
+        assert_equal(by_node["hex"], by_wallet["hex"])
+        txid = node.sendrawtransaction(by_node["hex"])
+        self.generate(node, 1)
+        self.measure(node, wallet, "wallet_w9_signed_then_finalized", txid, fee_sat=round(funded["fee"] * COIN))
+
+        # A watch-only copy funds a PSBT, the signing wallet completes it.
+        path = os.path.join(node.datadir_path, "w9_watch_only.dat")
+        wallet.exportwatchonlywallet(path)
+        node.restorewallet("w9_watch_only", path)
+        watch_only = node.get_wallet_rpc("w9_watch_only")
+        assert_equal(watch_only.getwalletinfo()["private_keys_enabled"], False)
+        for descriptor in watch_only.listdescriptors()["descriptors"]:
+            if descriptor["desc"].startswith("mr("):
+                # The public form shows no extended public key above an ML-DSA key.
+                assert re.search(r"mldsa\(\[[0-9a-f]{8}/360h/1h/2h/[01]h\][0-9a-f]{40}:[0-9a-f]{64}/\*h\)", descriptor["desc"]), descriptor["desc"]
+        assert_equal(watch_only.getbalance(), 1)
+        funded = watch_only.walletcreatefundedpsbt([], [{self.payee.getnewaddress("", "p2mr"): Decimal("0.5")}], 0, {"fee_rate": FEE_RATE})
+        decoded = node.decodepsbt(funded["psbt"])
+        (change,) = [o for o in decoded["outputs"] if "proprietary" in o]
+        assert PQ_OUT_MLDSA_DERIVATION in {f["subtype"] for f in change["proprietary"]}
+        assert 5 in {f["subtype"] for f in decoded["inputs"][0]["proprietary"]}
+        completed = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal(completed["complete"], True)
+        txid = node.sendrawtransaction(completed["hex"])
+        self.generate(node, 1)
+        row = self.measure(node, wallet, "wallet_w9_watch_only_funded", txid, fee_sat=round(funded["fee"] * COIN))
+        assert_equal((row["inputs"], row["outputs"]), (1, 2))
+
     def test_key_pool_and_file_size(self):
         self.log.info("The descriptor cache and the wallet file, with key pools of 1,000 keys, against SLH-DSA")
         node = self.nodes[0]
@@ -579,6 +649,7 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         self.test_crash_inside_signing()
         self.test_concurrent_signing()
         self.test_cloned_signer()
+        self.test_psbt()
         self.test_key_pool_and_file_size()
         self.write_results()
 

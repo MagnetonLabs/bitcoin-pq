@@ -48,6 +48,9 @@ AddrMan& EnsureAnyAddrman(const std::any& context);
  *  block. RPCs read mr() descriptors only then. */
 bool P2MRActive(const std::any& context);
 
+/** Whether OP_CHECKMLDSA is defined for the next block: the pq and pqmldsa deployments are both active. */
+bool MLDSAActive(const std::any& context);
+
 /** Return an empty block index on top of the tip, with height, time and nBits set */
 void NextEmptyBlockIndex(CBlockIndex& tip, const Consensus::Params& consensusParams, CBlockIndex& next_index);
 

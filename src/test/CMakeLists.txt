@@ -81,6 +81,7 @@ add_executable(test_bitcoin
   orphanage_tests.cpp
   p2mr_descriptor_tests.cpp
   p2mr_mldsa_descriptor_tests.cpp
+  p2mr_mldsa_psbt_tests.cpp
   p2mr_mldsa_sign_tests.cpp
   p2mr_psbt_tests.cpp
   p2mr_sign_tests.cpp
