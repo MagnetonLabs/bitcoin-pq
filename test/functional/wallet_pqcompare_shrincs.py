@@ -573,6 +573,30 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
         self.restart0([])
 
+    def test_overlap_found_when_sizing(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for call in ("sendall", "sendtoaddress"):
+            self.log.info(f"Another wallet of the node holds a key statefully that this one derives later ({call}): the fee covers the signature")
+            name = f"overlap_{call}"
+            s = Signer(self, self.nodes[0], name)
+            self.nodes[0].createwallet(name + "_b", blank=True)
+            b = Signer(self, self.nodes[0], name + "_b", master=s.master, create=False)
+            fp = s.master._fingerprint().hex()
+            single = descsum_create(f"mr({{pk([{fp}/360h/1h/0h]{s.master.derive_path('360h/1h/0h').to_string()}/0/20),shrincs({s.master.to_string()}/360h/1h/3h/0h/20h)}})")
+            assert b.w.importdescriptors([{"desc": single, "timestamp": "now", "shrincs_stateful": True}])[0]["success"]
+            assert_equal((s.state()["mode"], b.state()["mode"]), ("stateful", "stateful"))
+            target = [s.w.getnewaddress("", "p2mr") for _ in range(21)][20]
+            self.fund_many(target, 2)
+            self.mine()
+            coin = self.coin(s.w, address=target)
+            if call == "sendall":
+                txid = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])["txid"]
+            else:
+                txid = s.w.sendtoaddress(dest, 0.005, fee_rate=FEE_RATE)
+            self.mine()
+            self.measure("fix2", f"overlap_found_when_sizing_{call}", s.w, txid)
+            assert_equal((s.state()["mode"], b.state()["mode"]), ("stateless-only", "stateless-only"))
+
     def test_two_copies_one_node(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         self.log.info("One key imported with shrincs_stateful into two wallets of one node: both stateless-only, no reuse")
@@ -1161,6 +1185,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_two_copies_one_node()
         self.test_signature_seen_just_before_signing()
         self.test_locked_sendall()
+        self.test_overlap_found_when_sizing()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
