@@ -1335,24 +1335,23 @@ RPCMethod send()
             // The transaction is funded and signed under one reading of the rules for the next block.
             const PQRules rules{pwallet->GetPQRules()};
             coin_control.m_pq_rules = rules;
-            // A transaction that this call signs and sends is signed under this hold of cs_wallet,
-            // as sendall's is: its SHRINCS inputs are sized for the one-time keys the state gives
-            // next. One that is returned (add_to_wallet false, psbt true), or that this wallet
-            // cannot sign (no private keys, locked, external signer), may be signed later or
-            // elsewhere: sized for the stateless path.
-            const bool psbt_opt_in{options.exists("psbt") && options["psbt"].get_bool()};
-            const bool add_to_wallet{options.exists("add_to_wallet") ? options["add_to_wallet"].get_bool() : true};
-            coin_control.m_shrincs_size_from_state = add_to_wallet && !psbt_opt_in &&
-                                                     !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) &&
+            // This call signs the transaction under this hold of cs_wallet, as sendall does, also
+            // when it returns it (add_to_wallet false, psbt true): its SHRINCS inputs are sized for
+            // the one-time keys the state gives next. One that this wallet cannot sign (no private
+            // keys, locked, external signer) is signed later or elsewhere: sized for the stateless
+            // path.
+            coin_control.m_shrincs_size_from_state = !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) &&
                                                      !pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) && !pwallet->IsLocked();
             auto txr = FundTransaction(*pwallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/false);
+            pwallet->MaybeShrincsTestSwitch();
 
             CMutableTransaction tx = CMutableTransaction(*txr.tx);
             // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
-            // through the stateless path: the signed size is checked as CreateTransaction checks it.
+            // through the stateless path: the signed size is checked as CreateTransaction checks it,
+            // against the size of the funding.
             std::optional<int64_t> max_vsize;
             if (coin_control.m_shrincs_size_from_state && pwallet->GetShrincsState()) {
-                max_vsize = CalculateMaximumSignedTxSize(*txr.tx, pwallet.get(), &coin_control).vsize;
+                max_vsize = txr.fee_vsize;
             }
             return FinishTransaction(pwallet, options, tx, rules, max_vsize);
         }

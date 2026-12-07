@@ -1549,7 +1549,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     wallet.WalletLogPrintf("Coin Selection: Algorithm:%s, Waste Metric Score:%d\n", GetAlgorithmName(result.GetAlgo()), result.GetWaste());
     wallet.WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u, Source: %s\n",
                            current_fee, nBytes, StringForFeeReason(min_fee_rate.fee_reason));
-    return CreatedTransactionResult(tx, current_fee, change_pos, min_fee_rate.fee_reason);
+    CreatedTransactionResult created(tx, current_fee, change_pos, min_fee_rate.fee_reason);
+    created.fee_vsize = nBytes;
+    return created;
 }
 
 util::Result<CreatedTransactionResult> CreateTransaction(
@@ -1579,16 +1581,20 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     }
     const auto sign_shrincs{[&](util::Result<CreatedTransactionResult> res) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) -> util::Result<CreatedTransactionResult> {
         if (!res || !shrincs_sign) return res;
-        const TxSize estimate{CalculateMaximumSignedTxSize(*res->tx, &wallet, &coin_control)};
+        wallet.MaybeShrincsTestSwitch();
         CMutableTransaction mtx{*res->tx};
         if (!wallet.SignTransaction(mtx, coin_control.m_pq_rules, coin_control.m_shrincs_stateless)) {
             return util::Error{_("Signing transaction failed")};
         }
-        // The fee was set for the estimate: the signed transaction must not be larger.
-        if (estimate.vsize < 0 || GetVirtualTransactionSize(CTransaction(mtx)) > estimate.vsize) {
+        // The signed transaction must not be larger than the size its fee was set for. That size is
+        // the one of the funding, not one computed again now: a state that turned stateless-only
+        // since then (another wallet with the same keys) would be in both.
+        if (res->fee_vsize < 0 || GetVirtualTransactionSize(CTransaction(mtx)) > res->fee_vsize) {
             return util::Error{Untranslated(SHRINCS_SIGNED_TOO_LARGE)};
         }
-        return CreatedTransactionResult(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
+        CreatedTransactionResult signed_res(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
+        signed_res.fee_vsize = res->fee_vsize;
+        return signed_res;
     }};
 
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign);

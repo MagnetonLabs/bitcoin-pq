@@ -34,6 +34,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
     assert_greater_than_or_equal,
+    assert_raises_rpc_error,
 )
 
 SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
@@ -42,6 +43,7 @@ FEE_RATE = 10  # sat/vB
 STATELESS = 5777
 SLHDSA = 7856
 SCHNORR = 64
+SIGNED_TOO_LARGE = "The signed transaction is larger than its fee was set for: a SHRINCS key of this wallet turned stateless-only while it was signed. Nothing was sent; make the transaction again"
 LEAF_KIND = {OP_CHECKSIG: "schnorr", OP_CHECKSLHDSA: "slhdsa", OP_CHECKSHRINCS: "shrincs"}
 # The size of the control block of a leaf at depth 1 and at depth 2.
 DEPTH_1 = 33
@@ -234,15 +236,48 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
             if not stateful:
                 continue
 
-            self.log.info("send that returns a PSBT is funded for the stateless signature, which a later signer may make")
-            res = w.send({dest: 0.005}, fee_rate=FEE_RATE, options={"psbt": True})
-            self.signed.append(res["hex"])
-            decoded = self.nodes[0].decoderawtransaction(res["hex"])
-            fee = round(w.decodepsbt(res["psbt"])["fee"] * COIN)
-            ((leaf, control, sig),) = spends(tx_from_hex(res["hex"]))
-            assert len(sig) < STATELESS, len(sig)
-            # Paid for STATELESS + 1 bytes of signature in place of the signature it holds.
-            assert_equal(fee // FEE_RATE, decoded["vsize"] + (STATELESS + 1 - len(sig) + 3) // 4)
+            for options in ({"psbt": True}, {"add_to_wallet": False}):
+                self.log.info(f"send with {options} signs in the same call: sized for the stateful signature it holds, within 1 vB")
+                res = w.send({dest: 0.005}, fee_rate=FEE_RATE, options=options)
+                self.signed.append(res["hex"])
+                vsize = self.nodes[0].decoderawtransaction(res["hex"])["vsize"]
+                fee = round(w.decodepsbt(res["psbt"])["fee"] * COIN)
+                ((leaf, control, sig),) = spends(tx_from_hex(res["hex"]))
+                assert len(sig) < STATELESS, len(sig)
+                assert 0 <= fee // FEE_RATE - vsize <= 1, (fee, vsize)
+
+    def test_switch_between_funding_and_signing(self):
+        self.log.info("A stateful wallet that turns stateless-only between funding and signing refuses the transaction: sendtoaddress, send, bumpfee")
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        names = ("switch_sendto", "switch_send", "switch_bump")
+        for name in names:
+            w, _ = self.wallet(node, name, stateful=True)
+            self.fund(w.getnewaddress("", "p2mr"), 0.02)
+        self.mine()
+        bump_txid = node.get_wallet_rpc("switch_bump").sendtoaddress(dest, 0.005, fee_rate=FEE_RATE)
+        self.stop_node(0)
+        node.assert_start_raises_init_error(["-nowallet", "-testshrincsswitch=0"], "Error: Unknown -testshrincsswitch value '0'")
+        self.start_node(0, self.extra_args[0] + ["-wallet=miner", "-wallet=receiver", *[f"-wallet={name}" for name in names], "-testshrincsswitch=1"])
+        self.receiver = node.get_wallet_rpc("receiver")
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+        calls = {
+            "switch_sendto": lambda w: w.sendtoaddress(dest, 0.005, fee_rate=FEE_RATE),
+            "switch_send": lambda w: w.send({dest: 0.005}, fee_rate=FEE_RATE),
+            "switch_bump": lambda w: w.bumpfee(bump_txid, fee_rate=2 * FEE_RATE),
+        }
+        for name in names:
+            w = node.get_wallet_rpc(name)
+            assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+            mempool = node.getrawmempool()
+            transactions = w.listtransactions()
+            assert_raises_rpc_error(None, SIGNED_TOO_LARGE, calls[name], w)
+            # Nothing was sent or added to the wallet.
+            assert_equal(node.getrawmempool(), mempool)
+            assert_equal(w.listtransactions(), transactions)
+            assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": "-testshrincsswitch"})
+        self.restart_node_0()
 
     def test_two_and_three_leaf_coins(self):
         dest = self.receiver.getnewaddress("", "p2mr")
@@ -560,6 +595,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.test_two_and_three_leaf_coins()
         self.test_state_not_trusted()
         self.test_bumpfee_and_resigning()
+        self.test_switch_between_funding_and_signing()
         self.test_watch_only_psbt()
         self.test_crash_in_stateless_switch()
         self.test_wallet_made_keys()

@@ -60,6 +60,7 @@
 #include <util/log.h>
 #include <util/moneystr.h>
 #include <util/result.h>
+#include <util/strencodings.h>
 #include <util/string.h>
 #include <util/time.h>
 #include <util/translation.h>
@@ -2333,6 +2334,14 @@ util::Result<void> CWallet::LoadShrincsState()
     return {};
 }
 
+void CWallet::MaybeShrincsTestSwitch()
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_shrincs_state || !m_shrincs_test_switch || --*m_shrincs_test_switch > 0) return;
+    m_shrincs_test_switch.reset();
+    m_shrincs_state->SetStatelessOnly("-testshrincsswitch");
+}
+
 void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state)
 {
     m_shrincs_state = std::move(state);
@@ -3398,6 +3407,16 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             error = Untranslated(strprintf("Unknown -testshrincscrash value '%s'", *arg));
             return false;
         }
+    }
+
+    if (const auto arg{args.GetArg("-testshrincsswitch")}) {
+        // Checked when the node starts (WalletInit::ParameterInteraction).
+        const auto n{ToIntegral<int>(*arg)};
+        if (args.GetChainType() != ChainType::REGTEST || !n || *n < 1) {
+            error = Untranslated(strprintf("Unknown -testshrincsswitch value '%s'", *arg));
+            return false;
+        }
+        wallet->m_shrincs_test_switch = *n;
     }
 
     if (const auto arg{args.GetArg("-p2mrspend")}) {

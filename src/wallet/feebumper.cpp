@@ -324,8 +324,10 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     const auto& txr = *res;
     // Write back new fee if successful
     new_fee = txr.fee;
-    // The size the fee was set for, still under this hold of cs_wallet.
-    if (funded_vsize) *funded_vsize = CalculateMaximumSignedTxSize(*txr.tx, &wallet, &new_coin_control).vsize;
+    wallet.MaybeShrincsTestSwitch();
+    // The size the fee was set for, from the funding: one computed again now would include a state
+    // that turned stateless-only since then.
+    if (funded_vsize) *funded_vsize = txr.fee_vsize;
 
     // Write back transaction
     mtx = CMutableTransaction(*txr.tx);

@@ -67,6 +67,8 @@ struct CreatedTransactionResult
     CAmount fee;
     FeeReason fee_reason;
     std::optional<unsigned int> change_pos;
+    //! The size that the fee was set for: the signed transaction must not be larger.
+    int64_t fee_vsize{-1};
 
     CreatedTransactionResult(CTransactionRef _tx, CAmount _fee, std::optional<unsigned int> _change_pos, FeeReason _fee_reason)
         : tx(_tx), fee(_fee), fee_reason(_fee_reason), change_pos(_change_pos) {}

@@ -522,5 +522,22 @@ BOOST_FIXTURE_TEST_CASE(shrincs_bumpfee_signed_size_checked, ShrincsGuiSetup)
     BOOST_CHECK(State().first == before);
 }
 
+//! A transaction funded for the next one-time key whose wallet turns stateless-only before it is
+//! signed (as another wallet with the same keys can make it) is refused, not handed back with a fee
+//! for a smaller transaction. It uses no one-time key.
+BOOST_FIXTURE_TEST_CASE(shrincs_switch_after_funding_refused, ShrincsGuiSetup)
+{
+    CCoinControl coin_control;
+    coin_control.m_feerate = CFeeRate{10000};
+    coin_control.fOverrideFeeRate = true;
+    WITH_LOCK(wallet->cs_wallet, wallet->m_shrincs_test_switch = 1);
+    const auto before{State().first};
+    const auto res{CreateTransaction(*wallet, {CRecipient{WitnessV2P2MR{uint256::ONE}, COIN / 10, /*subtract_fee=*/false}}, /*change_pos=*/std::nullopt, coin_control)};
+    BOOST_REQUIRE(!res);
+    BOOST_CHECK_EQUAL(util::ErrorString(res).original, SHRINCS_SIGNED_TOO_LARGE);
+    BOOST_CHECK(wallet->GetShrincsState()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(State().first == before);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

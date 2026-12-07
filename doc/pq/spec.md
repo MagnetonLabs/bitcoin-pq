@@ -79,10 +79,11 @@ There are nine differences from Bitcoin Core v32.1 that do not depend on the dep
    deployment (pqsunset)" or "Invalid deployment (pqshrincs)". On the other networks both refuse
    to start; this fork says "The pq deployment can only be changed on regtest.", "The pqsunset
    deployment can only be changed on regtest." or "The pqshrincs deployment can only be changed on
-   regtest." `-p2mrspend` also takes the value `shrincs`, which its help names. The hidden option
-   `-testshrincscrash` exists: no help lists it, and outside regtest a node refuses to start with
-   it ("-testshrincscrash is for regtest only"); a node built without the wallet starts with it.
-   v32.1 refuses to start with it.
+   regtest." `-p2mrspend` also takes the value `shrincs`, which its help names. The hidden options
+   `-testshrincscrash` and `-testshrincsswitch` exist: no help lists them, and outside regtest a
+   node refuses to start with them ("-testshrincscrash is for regtest only", "-testshrincsswitch is
+   for regtest only"); a node built without the wallet starts with them. v32.1 refuses to start
+   with them.
 5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
    * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
      with a sum of output amounts above that, with "Transaction output amount must be valid"
@@ -1664,15 +1665,17 @@ SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr
    SLH-DSA leaf. One transaction can spend both kinds of coin.
 2. **Stateful or stateless.** A wallet that opted in with `shrincs_stateful` (Wallet: SHRINCS keys
    above) and whose state file it trusts signs with the next one-time key; every other SHRINCS
-   signature is stateless (5,777 bytes). A transaction that is signed and sent in the call that funds it
-   (`sendtoaddress`, `sendmany`, `bumpfee`; `send` without `psbt: true` or `add_to_wallet: false`;
-   `sendall`) is sized from the state under the same hold of the wallet lock that signs it. Its
+   signature is stateless (5,777 bytes). A transaction that is signed in the call that funds it
+   (`sendtoaddress`, `sendmany`, `bumpfee`, `send`, `sendall`) is sized from the state under the
+   same hold of the wallet lock that signs it. Its
    signed size is checked against the size its fee was set for: a larger one (an input sized for a
    one-time key and signed statelessly, because the state changed in between) is refused with
-   "The signed transaction is larger than its fee was set for: ...", and nothing is sent. So its fee is at
-   least the fee rate times the size of the signed transaction. A transaction that is returned, or
+   "The signed transaction is larger than its fee was set for: ...", and nothing is sent. The size
+   its fee was set for is the one computed when the fee was set, not one computed again before it
+   is signed. So its fee is at
+   least the fee rate times the size of the signed transaction. A transaction that is
    signed in another call or by another wallet (`fundrawtransaction`, `walletcreatefundedpsbt`,
-   `psbtbumpfee`, `send` with `psbt: true` or `add_to_wallet: false`, a wallet without private keys,
+   `psbtbumpfee`, a wallet without private keys,
    locked, or with an external signer) is sized for the stateless signature plus one byte, the
    largest.
 3. **A one-time key never signs two messages.** `bumpfee` and every other signing of a changed
@@ -1713,6 +1716,6 @@ an input is that of the payment less 214), not measured on their own.
 |---|---|
 | A transaction funded under one leaf and signed under another pays the fee of the wrong leaf (the limit of Part 3, Wallet spending). Funded for SHRINCS and signed through SLH-DSA (signed by a node started with `-p2mrspend=slhdsa`, or without `pqshrincs` active) | Sized 1,516 vB, signed 2,032 vB: 516 vB of fee too little |
 | The same, funded under `-p2mrspend=schnorr` and signed through SHRINCS, stateless | Sized 75 vB, signed 1,516 vB: 20 times too little |
-| Funded in one call (sized stateless plus one byte) and signed statefully, also `send` with `psbt: true` or `add_to_wallet: false` | Sized 1,516 vB, signed 209 vB: about 7 times too much |
+| Funded in one call (sized stateless plus one byte) and signed statefully | Sized 1,516 vB, signed 209 vB: about 7 times too much |
 | The graphical interface signs statelessly a coin that the wallet could sign statefully | 1,516 vB in place of 209 vB |
 | A later one-time key makes a larger stateful signature. A transaction sized and signed in one call pays for it; one funded first is sized for the stateless signature | Measured: 548 bytes at the first key, 564 at the second |

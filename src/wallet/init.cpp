@@ -19,6 +19,7 @@
 #include <util/chaintype.h>
 #include <util/check.h>
 #include <util/moneystr.h>
+#include <util/strencodings.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/shrincsstate.h>
@@ -83,7 +84,7 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
 
     argsman.AddArg("-walletrejectlongchains", strprintf("Wallet will not create transactions that violate mempool chain limits (default: %u)", DEFAULT_WALLET_REJECT_LONG_CHAINS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
     argsman.AddArg("-p2mrspend=<leaf>", "The kind of leaf that P2MR (BIP 360) outputs are spent through: schnorr, slhdsa or shrincs (default: schnorr). The fee of a transaction is set for the witness of that leaf, and the wallet signs through no other. P2MR outputs are spent only where the pq deployment is active, and through the shrincs leaf only where the pqshrincs deployment is active too.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
-    argsman.AddHiddenArgs({"-testshrincscrash=<point>:<n>"});
+    argsman.AddHiddenArgs({"-testshrincscrash=<point>:<n>", "-testshrincsswitch=<n>"});
     argsman.AddArg("-walletcrosschain", strprintf("Allow reusing wallet files across chains (default: %u)", DEFAULT_WALLETCROSSCHAIN), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
 }
 
@@ -93,6 +94,10 @@ bool WalletInit::ParameterInteraction() const
     if (const auto arg{gArgs.GetArg("-testshrincscrash")}) {
         if (gArgs.GetChainType() != ChainType::REGTEST) return InitError(Untranslated("-testshrincscrash is for regtest only"));
         if (!ParseShrincsCrash(*arg)) return InitError(Untranslated(strprintf("Unknown -testshrincscrash value '%s'", *arg)));
+    }
+    if (const auto arg{gArgs.GetArg("-testshrincsswitch")}) {
+        if (gArgs.GetChainType() != ChainType::REGTEST) return InitError(Untranslated("-testshrincsswitch is for regtest only"));
+        if (const auto n{ToIntegral<int>(*arg)}; !n || *n < 1) return InitError(Untranslated(strprintf("Unknown -testshrincsswitch value '%s'", *arg)));
     }
 
     if (gArgs.GetBoolArg("-disablewallet", DEFAULT_DISABLE_WALLET)) {

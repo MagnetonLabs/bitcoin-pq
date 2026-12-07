@@ -712,6 +712,12 @@ public:
     std::unique_ptr<ShrincsState> m_shrincs_state;
     //! -testshrincscrash, for the state.
     std::optional<std::pair<ShrincsCrashPoint, int>> m_shrincs_crash;
+    //! -testshrincsswitch: the number of times a transaction is still to reach the point.
+    std::optional<int> m_shrincs_test_switch;
+    /** -testshrincsswitch=<n> (regtest only): the n-th time a transaction of this wallet is
+     *  funded and not yet signed, its SHRINCS state turns stateless-only, as another loaded
+     *  wallet with the same keys can make it at that moment. */
+    void MaybeShrincsTestSwitch() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! The state, if there is one.
     ShrincsState* GetShrincsState() const { return m_shrincs_state.get(); }
