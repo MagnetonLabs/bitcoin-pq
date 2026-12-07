@@ -51,6 +51,7 @@ const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
 const std::string SETTINGS{"settings"};
+const std::string SHRINCS_INSTANCE{"shrincsinstance"};
 const std::string TX{"tx"};
 const std::string WTX_VARIANT{"wtxvariant"};
 const std::string VERSION{"version"};
@@ -60,6 +61,7 @@ const std::string WALLETDESCRIPTORLHCACHE{"walletdescriptorlhcache"};
 const std::string WALLETDESCRIPTORSLHCACHE{"walletdescriptorslhcache"};
 const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
+const std::string WALLETDESCRIPTORSHRINCSCACHE{"walletdescriptorshrincscache"};
 const std::string WATCHMETA{"watchmeta"};
 const std::string WATCHS{"watchs"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
@@ -280,6 +282,23 @@ bool WalletBatch::WriteDescriptorSLHDSACache(const SLHDSAPubKey& pubkey, const u
     return WriteIC(std::make_pair(std::make_pair(DBKeys::WALLETDESCRIPTORSLHCACHE, desc_id), std::make_pair(key_exp_index, der_index)), pubkey);
 }
 
+bool WalletBatch::WriteDescriptorShrincsCache(const ShrincsPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index)
+{
+    return WriteIC(std::make_pair(std::make_pair(DBKeys::WALLETDESCRIPTORSHRINCSCACHE, desc_id), std::make_pair(key_exp_index, der_index)), pubkey);
+}
+
+bool WalletBatch::WriteShrincsInstance(const uint256& id)
+{
+    return WriteIC(DBKeys::SHRINCS_INSTANCE, id);
+}
+
+std::optional<uint256> WalletBatch::ReadShrincsInstance()
+{
+    uint256 id;
+    if (!m_batch->Read(DBKeys::SHRINCS_INSTANCE, id)) return std::nullopt;
+    return id;
+}
+
 bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache)
 {
     for (const auto& parent_xpub_pair : cache.GetCachedParentExtPubKeys()) {
@@ -302,6 +321,13 @@ bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const Descri
     for (const auto& [key_exp_index, pubkeys] : cache.GetCachedSLHDSAPubKeys()) {
         for (const auto& [der_index, pubkey] : pubkeys) {
             if (!WriteDescriptorSLHDSACache(pubkey, desc_id, key_exp_index, der_index)) {
+                return false;
+            }
+        }
+    }
+    for (const auto& [key_exp_index, pubkeys] : cache.GetCachedShrincsPubKeys()) {
+        for (const auto& [der_index, pubkey] : pubkeys) {
+            if (!WriteDescriptorShrincsCache(pubkey, desc_id, key_exp_index, der_index)) {
                 return false;
             }
         }
@@ -874,6 +900,24 @@ static DBErrors LoadDescriptorWalletRecords(CWallet* pwallet, DatabaseBatch& bat
             return DBErrors::LOAD_OK;
         });
         result = std::max(result, slh_cache_res.m_result);
+
+        // The same for SHRINCS public keys
+        prefix = PrefixStream(DBKeys::WALLETDESCRIPTORSHRINCSCACHE, id);
+        LoadResult shrincs_cache_res = LoadRecords(pwallet, batch, DBKeys::WALLETDESCRIPTORSHRINCSCACHE, prefix,
+            [&id, &cache] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+            uint256 desc_id;
+            uint32_t key_exp_index;
+            uint32_t der_index;
+            key >> desc_id;
+            assert(desc_id == id);
+            key >> key_exp_index >> der_index;
+
+            ShrincsPubKey pubkey;
+            value >> pubkey;
+            cache.CacheShrincsPubKey(key_exp_index, der_index, pubkey);
+            return DBErrors::LOAD_OK;
+        });
+        result = std::max(result, shrincs_cache_res.m_result);
 
         // Set the cache to the WalletDescriptor
         desc->cache = cache;

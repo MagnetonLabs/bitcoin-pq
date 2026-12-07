@@ -1,0 +1,314 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <wallet/shrincsstate.h>
+
+#include <random.h>
+#include <streams.h>
+#include <test/util/setup_common.h>
+#include <util/fs.h>
+#include <util/time.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <chrono>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+namespace wallet {
+namespace {
+ShrincsPubKey Key(uint8_t fill)
+{
+    std::array<uint8_t, ShrincsPubKey::SIZE> bytes;
+    bytes.fill(fill);
+    return ShrincsPubKey{bytes};
+}
+
+uint256 Message(uint32_t n)
+{
+    uint256 hash;
+    std::copy_n(reinterpret_cast<const uint8_t*>(&n), sizeof(n), hash.begin());
+    hash.data()[31] = 0x5a;
+    return hash;
+}
+
+std::vector<char> ReadAll(const fs::path& file)
+{
+    std::ifstream in{file.std_path(), std::ios::binary};
+    return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+
+void WriteAll(const fs::path& file, const std::vector<char>& bytes)
+{
+    std::ofstream out{file.std_path(), std::ios::binary | std::ios::trunc};
+    out.write(bytes.data(), bytes.size());
+}
+
+//! Reserve a one-time key, which must be given.
+uint64_t ReserveIndex(ShrincsState& state, const ShrincsPubKey& key, uint32_t message)
+{
+    std::optional<uint64_t> index;
+    BOOST_REQUIRE(state.Reserve(key, Message(message), std::nullopt, index));
+    BOOST_REQUIRE(index.has_value());
+    return *index;
+}
+
+struct ShrincsStateSetup : public BasicTestingSetup {
+    fs::path dir{m_path_root / "shrincs"};
+    fs::path file{ShrincsState::FileFor(dir / "wallet.dat")};
+    uint256 id{m_rng.rand256()};
+    ShrincsStateSetup() { fs::create_directories(dir); }
+
+    std::unique_ptr<ShrincsState> Fresh()
+    {
+        auto state{ShrincsState::Create(file, id)};
+        BOOST_REQUIRE(state);
+        return std::move(*state);
+    }
+    std::unique_ptr<ShrincsState> Reload(const std::optional<uint256>& instance_id)
+    {
+        auto state{ShrincsState::Load(file, instance_id)};
+        BOOST_REQUIRE(state);
+        return std::move(*state);
+    }
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(shrincsstate_tests, ShrincsStateSetup)
+
+BOOST_AUTO_TEST_CASE(file_beside_the_database)
+{
+    BOOST_CHECK(ShrincsState::FileFor(dir / "wallet.dat") == dir / "wallet.dat.shrincs");
+}
+
+BOOST_AUTO_TEST_CASE(reserve_writes_before_it_returns)
+{
+    auto state{Fresh()};
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATEFUL);
+    BOOST_CHECK(state->NextIndex(Key(1)) == 0U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(2), 3), 0U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 4), 2U);
+
+    // What is on the disk is what was given out: a process that stopped now would go on from here.
+    const auto loaded{Reload(id)};
+    BOOST_CHECK(loaded->GetMode() == ShrincsState::Mode::STATEFUL);
+    BOOST_CHECK(loaded->NextIndex(Key(1)) == 3U);
+    BOOST_CHECK(loaded->NextIndex(Key(2)) == 1U);
+    BOOST_CHECK(loaded->NextIndex(Key(3)) == 0U);
+    BOOST_CHECK_EQUAL(loaded->NextIndexes().size(), 2U);
+
+    // A new state is not made over an old one.
+    BOOST_CHECK(!ShrincsState::Create(file, id));
+}
+
+BOOST_AUTO_TEST_CASE(same_message_same_one_time_key)
+{
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 7), 0U);
+    // The same message again: the same one-time key, so the same signature; no other key is used.
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 7), 0U);
+    BOOST_CHECK(state->NextIndex(Key(1)) == 1U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 8), 1U);
+    // Another key, the same message: its own one-time key.
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(2), 7), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(last_one_time_key)
+{
+    auto state{Fresh()};
+    for (uint64_t i{0}; i < SHRINCS_ONE_TIME_KEYS - 1; ++i) {
+        BOOST_REQUIRE_EQUAL(ReserveIndex(*state, Key(1), i), i);
+    }
+    BOOST_CHECK(state->NextIndex(Key(1)) == SHRINCS_ONE_TIME_KEYS - 1);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1000), SHRINCS_ONE_TIME_KEYS - 1);
+    // The exhaustion is on the disk before the last one-time key signs.
+    BOOST_CHECK(!state->NextIndex(Key(1)));
+    BOOST_CHECK(!Reload(id)->NextIndex(Key(1)));
+    BOOST_CHECK_EQUAL(Reload(id)->NextIndexes().at(Key(1)), SHRINCS_ONE_TIME_KEYS);
+
+    // From then on, the stateless path, unless a limit asks for a one-time key.
+    std::optional<uint64_t> index{0};
+    BOOST_CHECK(state->Reserve(Key(1), Message(1001), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK(!state->Reserve(Key(1), Message(1002), uint64_t{300}, index));
+    // Other keys are not affected.
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(2), 1), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(limit_refuses_without_using_a_key)
+{
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    std::optional<uint64_t> index;
+    BOOST_CHECK(!state->Reserve(Key(1), Message(2), uint64_t{0}, index));
+    BOOST_CHECK(state->NextIndex(Key(1)) == 1U);
+    BOOST_CHECK(state->Reserve(Key(1), Message(2), uint64_t{1}, index));
+    BOOST_CHECK(index == 1U);
+    BOOST_CHECK(state->Reserve(Key(1), Message(3), uint64_t{5}, index));
+    BOOST_CHECK(index == 2U);
+}
+
+BOOST_AUTO_TEST_CASE(torn_write)
+{
+    {
+        auto state{Fresh()};
+        for (uint32_t i{0}; i < 5; ++i) ReserveIndex(*state, Key(uint8_t(i)), i);
+    }
+    const std::vector<char> good{ReadAll(file)};
+    BOOST_REQUIRE(!good.empty());
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATEFUL);
+
+    // Every shorter file, as a write cut off at any byte would leave it.
+    for (size_t size{0}; size < good.size(); ++size) {
+        WriteAll(file, {good.begin(), good.begin() + size});
+        const auto state{Reload(id)};
+        BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        BOOST_CHECK(!state->NextIndex(Key(0)));
+    }
+    // Every byte changed.
+    for (size_t pos{0}; pos < good.size(); ++pos) {
+        std::vector<char> bad{good};
+        bad[pos] ^= 0x01;
+        WriteAll(file, bad);
+        BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    }
+    // A longer file.
+    std::vector<char> longer{good};
+    longer.push_back(0);
+    WriteAll(file, longer);
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+
+    // The good file was replaced by a stateless-only one: that is for good.
+    BOOST_CHECK(ReadAll(file) != good);
+    const auto state{Reload(id)};
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(!state->StatelessReason().empty());
+    std::optional<uint64_t> index{0};
+    BOOST_CHECK(state->Reserve(Key(0), Message(9), std::nullopt, index));
+    BOOST_CHECK(!index);
+}
+
+BOOST_AUTO_TEST_CASE(wrong_instance_id)
+{
+    {
+        auto state{Fresh()};
+        ReserveIndex(*state, Key(1), 1);
+    }
+    const uint256 other{m_rng.rand256()};
+    const auto state{Reload(other)};
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(!state->NextIndex(Key(1)));
+    BOOST_CHECK(!state->NextIndex(Key(2)));
+    // Also for the first instance now: the file is stateless-only.
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(missing_file)
+{
+    // The database knows of SHRINCS keys, the state file is not there.
+    BOOST_REQUIRE(!fs::exists(file));
+    const auto state{Reload(id)};
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(fs::exists(file));
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(file_without_instance_in_database)
+{
+    {
+        auto state{Fresh()};
+        ReserveIndex(*state, Key(1), 1);
+    }
+    // A state file, but the database has no instance id (a database from before the first key).
+    BOOST_CHECK(Reload(std::nullopt)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(restored_wallet)
+{
+    BOOST_REQUIRE(ShrincsState::WriteStatelessOnly(file, "restored"));
+    const auto state{Reload(id)};
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(state->StatelessReason(), "restored");
+    BOOST_CHECK(Reload(std::nullopt)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(stateless_only_is_for_good)
+{
+    auto state{Fresh()};
+    ReserveIndex(*state, Key(1), 1);
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    std::optional<uint64_t> index{0};
+    BOOST_CHECK(state->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK(!state->Reserve(Key(1), Message(3), uint64_t{10}, index));
+    const auto loaded{Reload(id)};
+    BOOST_CHECK(loaded->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(loaded->StatelessReason(), "imported");
+}
+
+BOOST_AUTO_TEST_CASE(signature_seen_on_chain)
+{
+    auto state{Fresh()};
+    ReserveIndex(*state, Key(1), 1);
+    ReserveIndex(*state, Key(1), 2);
+    // This wallet's own signatures: below the next index.
+    BOOST_CHECK(!state->SignatureSeen(Key(1), 0));
+    BOOST_CHECK(!state->SignatureSeen(Key(1), 1));
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATEFUL);
+    // One this state would still give out: another copy signed.
+    BOOST_CHECK(state->SignatureSeen(Key(1), 2));
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(!state->SignatureSeen(Key(1), 5));
+
+    // A key this state has never signed with.
+    fs::remove(file);
+    auto other{Fresh()};
+    BOOST_CHECK(other->SignatureSeen(Key(9), 0));
+    BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
+{
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    // The directory holds the state file only: without it, the next write fails.
+    fs::remove(file);
+    fs::remove(dir);
+    std::optional<uint64_t> index;
+    BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(!index);
+    // The one-time key that was not written is not given out later either.
+    fs::create_directories(dir);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(crash_point_argument)
+{
+    BOOST_CHECK(ParseShrincsCrash("before_write:1") == std::make_pair(ShrincsCrashPoint::BEFORE_WRITE, 1));
+    BOOST_CHECK(ParseShrincsCrash("before_rename:3") == std::make_pair(ShrincsCrashPoint::BEFORE_RENAME, 3));
+    BOOST_CHECK(ParseShrincsCrash("before_sign:20") == std::make_pair(ShrincsCrashPoint::BEFORE_SIGN, 20));
+    BOOST_CHECK(ParseShrincsCrash("before_release:2") == std::make_pair(ShrincsCrashPoint::BEFORE_RELEASE, 2));
+    for (const char* bad : {"", "before_write", "before_write:0", "before_write:-1", "after:1", "before_write:x", "before_write:1:2"}) {
+        BOOST_CHECK(!ParseShrincsCrash(bad));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(write_time)
+{
+    auto state{Fresh()};
+    constexpr int RUNS{50};
+    const auto start{SteadyClock::now()};
+    for (int i{0}; i < RUNS; ++i) ReserveIndex(*state, Key(1), i);
+    const auto per_write{Ticks<std::chrono::microseconds>(SteadyClock::now() - start) / RUNS};
+    BOOST_TEST_MESSAGE("SHRINCS state write (tmp, full flush, rename, directory flush): " << per_write << " us");
+    BOOST_CHECK(per_write > 0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+} // namespace wallet

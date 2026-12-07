@@ -43,6 +43,8 @@ struct PQRules {
     bool p2mr_active{false};
     //! The phase of the sunset rules (the "pqsunset" deployment).
     PQSunsetPhase sunset_phase{PQSunsetPhase::NONE};
+    //! Whether OP_CHECKSHRINCS applies in P2MR leaves (the "pqshrincs" deployment).
+    bool shrincs_active{false};
 };
 
 /**

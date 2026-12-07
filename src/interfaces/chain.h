@@ -94,6 +94,8 @@ using SettingsUpdate = std::function<std::optional<interfaces::SettingsAction>(c
 struct NextBlockPQRules {
     bool p2mr_active{false};
     int sunset_phase{0};
+    //! Whether OP_CHECKSHRINCS applies in P2MR leaves (the "pqshrincs" deployment).
+    bool shrincs_active{false};
 };
 
 //! Interface giving clients (wallet processes, maybe other analysis tools in

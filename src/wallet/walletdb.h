@@ -80,12 +80,14 @@ extern const std::string ORDERPOSNEXT;
 extern const std::string POOL;
 extern const std::string PURPOSE;
 extern const std::string SETTINGS;
+extern const std::string SHRINCS_INSTANCE;
 extern const std::string TX;
 extern const std::string WTX_VARIANT;
 extern const std::string VERSION;
 extern const std::string WALLETDESCRIPTOR;
 extern const std::string WALLETDESCRIPTORCKEY;
 extern const std::string WALLETDESCRIPTORKEY;
+extern const std::string WALLETDESCRIPTORSHRINCSCACHE;
 extern const std::string WATCHMETA;
 extern const std::string WATCHS;
 
@@ -260,6 +262,10 @@ public:
     bool WriteDescriptorParentCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorLastHardenedCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorSLHDSACache(const SLHDSAPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
+    bool WriteDescriptorShrincsCache(const ShrincsPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
+    //! The id of the wallet instance whose SHRINCS state file is the one to trust.
+    bool WriteShrincsInstance(const uint256& id);
+    std::optional<uint256> ReadShrincsInstance();
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
 
     bool WriteLockedUTXO(const COutPoint& output);

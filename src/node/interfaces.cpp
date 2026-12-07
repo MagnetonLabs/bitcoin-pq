@@ -803,8 +803,11 @@ public:
         if (!DeploymentEnabled(chainman(), Consensus::DEPLOYMENT_PQ)) return {};
         LOCK(::cs_main);
         const CBlockIndex* tip{chainman().ActiveChain().Tip()};
-        return {.p2mr_active = DeploymentActiveAfter(tip, chainman(), Consensus::DEPLOYMENT_PQ),
-                .sunset_phase = static_cast<int>(GetPQSunsetPhase(tip, chainman()))};
+        const bool p2mr_active{DeploymentActiveAfter(tip, chainman(), Consensus::DEPLOYMENT_PQ)};
+        return {.p2mr_active = p2mr_active,
+                .sunset_phase = static_cast<int>(GetPQSunsetPhase(tip, chainman())),
+                .shrincs_active = p2mr_active && DeploymentEnabled(chainman(), Consensus::DEPLOYMENT_PQ_SHRINCS) &&
+                                  DeploymentActiveAfter(tip, chainman(), Consensus::DEPLOYMENT_PQ_SHRINCS)};
     }
     bool shutdownRequested() override { return ShutdownRequested(m_node); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

@@ -173,6 +173,18 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             internal = data["internal"].get_bool();
         }
 
+        // A SHRINCS key may sign statefully only on the one device that keeps its state. An import
+        // is taken to be a copy, unless the caller says otherwise; then this wallet keeps the state.
+        const bool has_shrincs{parsed_descs.at(0)->ToString().find("shrincs(") != std::string::npos};
+        const bool shrincs_stateful{data.exists("shrincs_stateful") && data["shrincs_stateful"].get_bool()};
+        if (shrincs_stateful && !has_shrincs) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "shrincs_stateful is only for descriptors with shrincs() keys");
+        }
+        if (has_shrincs && !keys.keys.empty()) {
+            const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
+            if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+        }
+
         // Range check
         std::optional<bool> is_ranged;
         int64_t range_start = 0, range_end = 1, next_index = 0;
@@ -340,6 +352,7 @@ RPCMethod importdescriptors()
                                     },
                                     {"internal", RPCArg::Type::BOOL, RPCArg::Default{false}, "Whether matching outputs should be treated as not incoming payments (e.g. change)"},
                                     {"label", RPCArg::Type::STR, RPCArg::Default{""}, "Label to assign to the address, only allowed with internal=false. Disabled for ranged descriptors"},
+                                    {"shrincs_stateful", RPCArg::Type::BOOL, RPCArg::Default{false}, "For a descriptor with SHRINCS private keys: whether this wallet is the one device that signs with them statefully. Without it, the wallet signs with the stateless path only, for good (regtest experiment)"},
                                 },
                             },
                         },

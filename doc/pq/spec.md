@@ -53,7 +53,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are eight differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are nine differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -76,7 +76,10 @@ There are eight differences from Bitcoin Core v32.1 that do not depend on the de
    deployment (pqsunset)" or "Invalid deployment (pqshrincs)". On the other networks both refuse
    to start; this fork says "The pq deployment can only be changed on regtest.", "The pqsunset
    deployment can only be changed on regtest." or "The pqshrincs deployment can only be changed on
-   regtest."
+   regtest." `-p2mrspend` also takes the value `shrincs`, which its help names. The hidden option
+   `-testshrincscrash` exists: no help lists it, a node starts with it, and outside regtest a wallet
+   then refuses to load with "-testshrincscrash is for regtest only". v32.1 refuses to start with
+   it.
 5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
    * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
      with a sum of output amounts above that, with "Transaction output amount must be valid"
@@ -142,6 +145,9 @@ There are eight differences from Bitcoin Core v32.1 that do not depend on the de
    signet or regtest, `loadtxoutset` with a snapshot made for `pqsignet` fails with "The network of the snapshot (pqsignet) does not match the network of this node
    (<network>).", where v32.1 fails with "This snapshot has been created for an unrecognized
    network. This could be a custom signet, a new testnet or possibly caused by data corruption."
+9. `importdescriptors` takes the field `shrincs_stateful` in a request, and its help describes it.
+   With `"shrincs_stateful": true` a request for a descriptor without `shrincs()` keys fails with
+   "shrincs_stateful is only for descriptors with shrincs() keys". v32.1 ignores the field.
 
 ## Part 1: P2MR
 

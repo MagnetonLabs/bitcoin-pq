@@ -41,6 +41,7 @@ void DummyWalletInit::AddWalletOptions(ArgsManager& argsman) const
         "-p2mrspend=<leaf>",
         "-signer=<cmd>",
         "-spendzeroconfchange",
+        "-testshrincscrash=<point>:<n>",
         "-txconfirmtarget=<n>",
         "-wallet=<path>",
         "-walletbroadcast",

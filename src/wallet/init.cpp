@@ -79,7 +79,8 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
     argsman.AddArg("-unsafesqlitesync", "Set SQLite synchronous=OFF to disable waiting for the database to sync to disk. This is unsafe and can cause data loss and corruption. This option is only used by tests to improve their performance (default: false)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
 
     argsman.AddArg("-walletrejectlongchains", strprintf("Wallet will not create transactions that violate mempool chain limits (default: %u)", DEFAULT_WALLET_REJECT_LONG_CHAINS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
-    argsman.AddArg("-p2mrspend=<leaf>", "The kind of leaf that P2MR (BIP 360) outputs are spent through: schnorr or slhdsa (default: schnorr). The fee of a transaction is set for the witness of that leaf, and the wallet signs through no other. P2MR outputs are spent only where the pq deployment is active.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
+    argsman.AddArg("-p2mrspend=<leaf>", "The kind of leaf that P2MR (BIP 360) outputs are spent through: schnorr, slhdsa or shrincs (default: schnorr). The fee of a transaction is set for the witness of that leaf, and the wallet signs through no other. P2MR outputs are spent only where the pq deployment is active, and through the shrincs leaf only where the pqshrincs deployment is active too.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
+    argsman.AddHiddenArgs({"-testshrincscrash=<point>:<n>"});
     argsman.AddArg("-walletcrosschain", strprintf("Allow reusing wallet files across chains (default: %u)", DEFAULT_WALLETCROSSCHAIN), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::WALLET_DEBUG_TEST);
 }
 

@@ -2134,7 +2134,8 @@ public:
             if (!leaf) continue;
             const auto pubkey{leaf->FixedPubKey()};
             if (!pubkey) return {};
-            const int64_t sat_size{SHRINCSDescriptor::SatSize(sig_size(*pubkey))};
+            const int64_t element{static_cast<int64_t>(sig_size(*pubkey))};
+            const int64_t sat_size{GetSizeOfCompactSize(element) + element};
             const int64_t script_size{*leaf->ScriptSize()};
             const int64_t control_size{static_cast<int64_t>(P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * m_depths[pos])};
             max_size = std::max<int64_t>(max_size.value_or(0), sat_size + GetSizeOfCompactSize(script_size) + script_size + GetSizeOfCompactSize(control_size) + control_size);

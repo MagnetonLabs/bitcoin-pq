@@ -35,6 +35,7 @@
 #include <wallet/crypter.h>
 #include <wallet/db.h>
 #include <wallet/scriptpubkeyman.h>
+#include <wallet/shrincsstate.h>
 #include <wallet/transaction.h>
 #include <wallet/types.h>
 #include <wallet/walletutil.h>
@@ -691,21 +692,48 @@ public:
     {
         if (!HaveChain()) return {};
         const interfaces::NextBlockPQRules rules{chain().nextBlockPQRules()};
-        return {.p2mr_active = rules.p2mr_active, .sunset_phase = static_cast<PQSunsetPhase>(rules.sunset_phase)};
+        return {.p2mr_active = rules.p2mr_active, .sunset_phase = static_cast<PQSunsetPhase>(rules.sunset_phase), .shrincs_active = rules.shrincs_active};
     }
 
     /** The kind of leaf that this wallet spends its P2MR outputs through: it signs through no
      *  other, and it sets the fee of a transaction for the witness of this one. From -p2mrspend. */
     common::P2MRLeaf m_p2mr_leaf{common::P2MRLeaf::SCHNORR};
 
+    /** The signing state of this wallet's SHRINCS keys, from the state file beside the database.
+     *  Nothing while the wallet has never made a stateful SHRINCS key and has no state file: it
+     *  then signs with the stateless path only. Set while the wallet loads and by
+     *  MakeShrincsStateful(); not changed or freed after that while the wallet is loaded. */
+    std::unique_ptr<ShrincsState> m_shrincs_state;
+    //! -testshrincscrash, for the state.
+    std::optional<std::pair<ShrincsCrashPoint, int>> m_shrincs_crash;
+
+    //! The state, if there is one.
+    ShrincsState* GetShrincsState() const { return m_shrincs_state.get(); }
+    //! The state file of this wallet; empty for a wallet without a database file.
+    fs::path ShrincsStateFile() const;
+    //! Load the state if the database has an instance id or a state file is there.
+    util::Result<void> LoadShrincsState();
+    /** Let this wallet sign statefully with its SHRINCS keys: write a new instance id to the
+     *  database and make the state file for it, unless the wallet has a state already. */
+    util::Result<void> MakeShrincsStateful() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Make this wallet stateless-only for good (it has a state file from then on). */
+    util::Result<void> MakeShrincsStatelessOnly(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Whether `pubkey` is a SHRINCS key of one of this wallet's descriptors.
+    bool IsMineShrincsKey(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** The chain rule: a stateful signature of a key of this wallet, with a one-time key that the
+     *  state would still give out, makes the wallet stateless-only. */
+    void CheckShrincsSignatures(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
     /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset: then the
      *  SLH-DSA leaf, whatever -p2mrspend says, because Phase B refuses the Schnorr leaf. Nothing
      *  while the P2MR rules are not active: a P2MR output is then one that this wallet does not
-     *  spend. */
+     *  spend. Nothing either for the SHRINCS leaf while pqshrincs is not active: its opcode is
+     *  then OP_SUCCESS129. */
     std::optional<common::P2MRLeaf> P2MRSpendLeaf(const PQRules& rules) const
     {
         // Phase B applies only while the P2MR rules apply too.
         if (rules.sunset_phase == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
+        if (m_p2mr_leaf == common::P2MRLeaf::SHRINCS && !rules.shrincs_active) return std::nullopt;
         return rules.p2mr_active ? std::optional{m_p2mr_leaf} : std::nullopt;
     }
 

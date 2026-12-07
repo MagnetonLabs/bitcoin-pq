@@ -70,13 +70,17 @@ static bool UseMaxSig(const std::optional<CTxIn>& txin, const CCoinControl* coin
  */
 static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::optional<CTxIn>& txin,
                                              const CCoinControl* coin_control, const bool tx_is_segwit,
-                                             const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf) {
+                                             const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf,
+                                             const ShrincsSigSizer* shrincs_sizer = nullptr) {
     std::optional<int64_t> sat_weight;
     if (desc.GetOutputType() == OutputType::P2MR) {
         // The witness of an SLH-DSA leaf is 7,794 bytes larger than that of a Schnorr leaf. The
         // size is that of the kind of leaf that the wallet signs through; it never signs through
         // the other one.
-        if (p2mr_leaf) {
+        if (p2mr_leaf == common::P2MRLeaf::SHRINCS && shrincs_sizer) {
+            // The size of a SHRINCS signature depends on the one-time key it uses.
+            sat_weight = desc.P2MRShrincsSatisfactionWeight(*shrincs_sizer);
+        } else if (p2mr_leaf) {
             sat_weight = desc.MaxP2MRSatisfactionWeight(*p2mr_leaf);
         }
     } else {
@@ -102,12 +106,12 @@ static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::
     return {};
 }
 
-int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control, const std::optional<common::P2MRLeaf> p2mr_leaf)
+int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control, const std::optional<common::P2MRLeaf> p2mr_leaf, const ShrincsSigSizer* shrincs_sizer)
 {
     if (!provider) return -1;
 
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
-        if (const auto weight = MaxInputWeight(*desc, CTxIn{outpoint}, coin_control, true, can_grind_r, p2mr_leaf)) {
+        if (const auto weight = MaxInputWeight(*desc, CTxIn{outpoint}, coin_control, true, can_grind_r, p2mr_leaf, shrincs_sizer)) {
             return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
         }
     }
@@ -118,7 +122,22 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control, const std::optional<common::P2MRLeaf> p2mr_leaf)
 {
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
-    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, p2mr_leaf);
+    const ShrincsSigSizer sizer{MakeShrincsSigSizer(*wallet, coin_control)};
+    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, p2mr_leaf, &sizer);
+}
+
+ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control)
+{
+    const bool from_state{coin_control && coin_control->m_shrincs_size_from_state};
+    const ShrincsState* state{from_state ? wallet.GetShrincsState() : nullptr};
+    return [from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
+        // A transaction signed under the same lock is signed by this wallet with SIGHASH_DEFAULT:
+        // no hash type byte. One signed later may be signed with another hash type: one byte more.
+        if (!from_state) return ShrincsSignatureSize(std::nullopt) + 1;
+        const uint64_t earlier{used[pubkey]++};
+        const std::optional<uint64_t> next{state ? state->NextIndex(pubkey) : std::nullopt};
+        return ShrincsSignatureSize(next ? std::optional{*next + earlier} : std::nullopt);
+    };
 }
 
 /** The rules that the transaction of coin_control is made under, or else those for the next block. */
@@ -144,7 +163,8 @@ static std::unique_ptr<Descriptor> GetDescriptor(const CWallet* wallet, const CC
 /** Infer the maximum size of this input after it will be signed. */
 static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const CCoinControl* coin_control,
                                                   const CTxIn& txin, const CTxOut& txo, const bool tx_is_segwit,
-                                                  const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf)
+                                                  const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf,
+                                                  const ShrincsSigSizer& shrincs_sizer)
 {
     // If weight was provided, use that.
     std::optional<int64_t> weight;
@@ -154,7 +174,7 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
 
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
-    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, p2mr_leaf);
+    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, p2mr_leaf, &shrincs_sizer);
 
     return {};
 }
@@ -179,8 +199,10 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
 
     // Add the size of the transaction inputs as if they were signed.
     const std::optional<common::P2MRLeaf> p2mr_leaf{wallet->P2MRSpendLeaf(RulesFor(*wallet, coin_control))};
+    // Two inputs of one SHRINCS key use two one-time keys, one after the other.
+    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(*wallet, coin_control)};
     for (uint32_t i = 0; i < txouts.size(); i++) {
-        const auto txin_weight = GetSignedTxinWeight(wallet, coin_control, tx.vin[i], txouts[i], is_segwit, wallet->CanGrindR(), p2mr_leaf);
+        const auto txin_weight = GetSignedTxinWeight(wallet, coin_control, tx.vin[i], txouts[i], is_segwit, wallet->CanGrindR(), p2mr_leaf, shrincs_sizer);
         if (!txin_weight) return TxSize{-1, -1};
         assert(*txin_weight > -1);
         weight += *txin_weight;
@@ -292,6 +314,9 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
     // In Phase B of pqsunset, a coin outside P2MR cannot be spent.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
+    // Each further coin of a SHRINCS key is sized one one-time key later: whichever of them the
+    // transaction takes, no input is then larger than its size.
+    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(wallet, &coin_control)};
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
         if (input_bytes != -1) {
@@ -301,7 +326,8 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
         if (auto txo = wallet.GetTXO(outpoint)) {
             txout = txo->GetTxOut();
             if (input_bytes == -1) {
-                input_bytes = CalculateMaximumSignedInputSize(txout, &wallet, &coin_control, p2mr_leaf);
+                const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(txout.scriptPubKey)};
+                input_bytes = CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), can_grind_r, &coin_control, p2mr_leaf, &shrincs_sizer);
             }
             const CWalletTx& parent_tx = txo->GetWalletTx();
             if (wallet.GetTxDepthInMainChain(parent_tx) == 0) {
@@ -366,6 +392,9 @@ CoinsResult AvailableCoins(const CWallet& wallet,
     std::vector<COutPoint> outpoints;
 
     std::set<Txid> trusted_parents;
+    // Each further coin of a SHRINCS key is sized one one-time key later: whichever of them a
+    // transaction takes, no input is then larger than its size.
+    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(wallet, coinControl)};
     // Cache for whether each tx passes the tx level checks (first bool), and whether the transaction is "safe" (second bool)
     std::unordered_map<Txid, std::pair<bool, bool>, SaltedTxidHasher> tx_safe_cache;
     for (const auto& [outpoint, txo] : wallet.GetTXOs()) {
@@ -481,7 +510,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
         std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, p2mr_leaf);
+        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, p2mr_leaf, &shrincs_sizer);
         // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
         // it is safe to assume that this input is solvable if input_bytes is greater than -1.
         bool solvable = input_bytes > -1;
@@ -1198,7 +1227,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     coin_selection_params.change_output_size = GetSerializeSize(change_prototype_txout);
 
     // Get size of spending the change output
-    int change_spend_size = CalculateMaximumSignedInputSize(change_prototype_txout, &wallet, /*coin_control=*/nullptr, p2mr_leaf);
+    // The change of a SHRINCS wallet is spent through a key that has not signed yet.
+    int change_spend_size = CalculateMaximumSignedInputSize(change_prototype_txout, &wallet, /*coin_control=*/p2mr_leaf == common::P2MRLeaf::SHRINCS ? &coin_control : nullptr, p2mr_leaf);
     // If the wallet doesn't know how to sign change output, assume p2sh-p2wpkh
     // as lower-bound to allow BnB to do its thing
     if (change_spend_size == -1) {
@@ -1529,6 +1559,28 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     CCoinControl coin_control{coin_control_in};
     if (!coin_control.m_pq_rules) coin_control.m_pq_rules = wallet.GetPQRules();
 
+    // A SHRINCS signature uses a one-time key whether or not its transaction leaves. The candidate
+    // transactions below are therefore made unsigned, sized for the one-time keys the state gives
+    // next, and only the one that is kept is signed, still under this hold of cs_wallet.
+    const bool shrincs_sign{sign && wallet.P2MRSpendLeaf(*coin_control.m_pq_rules) == common::P2MRLeaf::SHRINCS};
+    if (shrincs_sign) {
+        coin_control.m_shrincs_size_from_state = true;
+        sign = false;
+    }
+    const auto sign_shrincs{[&](util::Result<CreatedTransactionResult> res) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) -> util::Result<CreatedTransactionResult> {
+        if (!res || !shrincs_sign) return res;
+        const TxSize estimate{CalculateMaximumSignedTxSize(*res->tx, &wallet, &coin_control)};
+        CMutableTransaction mtx{*res->tx};
+        if (!wallet.SignTransaction(mtx, coin_control.m_pq_rules)) {
+            return util::Error{_("Signing transaction failed")};
+        }
+        // The fee was set for the estimate: the signed transaction must not be larger.
+        if (estimate.vsize < 0 || GetVirtualTransactionSize(CTransaction(mtx)) > estimate.vsize) {
+            return util::Error{Untranslated(STR_INTERNAL_BUG("Signed transaction is larger than its fee was set for"))};
+        }
+        return CreatedTransactionResult(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
+    }};
+
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign);
     TRACEPOINT(coin_selection, normal_create_tx_internal,
            wallet.GetName().c_str(),
@@ -1560,10 +1612,10 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         if (txr_grouped) {
             wallet.WalletLogPrintf("Fee non-grouped = %lld, grouped = %lld, using %s\n",
                 txr_ungrouped.fee, txr_grouped->fee, use_aps ? "grouped" : "non-grouped");
-            if (use_aps) return txr_grouped;
+            if (use_aps) return sign_shrincs(std::move(txr_grouped));
         }
     }
-    return res;
+    return sign_shrincs(std::move(res));
 }
 
 util::Result<CreatedTransactionResult> FundTransaction(CWallet& wallet, const CMutableTransaction& tx, const std::vector<CRecipient>& vecSend, std::optional<unsigned int> change_pos, bool lockUnspents, CCoinControl coinControl)
