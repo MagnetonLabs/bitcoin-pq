@@ -12,8 +12,8 @@
 #include <util/fs.h>
 #include <util/result.h>
 
-#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -28,12 +28,13 @@ namespace wallet {
 enum class ShrincsCrashPoint : uint8_t {
     BEFORE_WRITE,   //!< The wallet has decided to sign; the state file is not touched yet.
     BEFORE_RENAME,  //!< The new state is in the temporary file, flushed; the state file is the old one.
-    BEFORE_SIGN,    //!< The new state file is in place and flushed; no signature exists yet.
+    BEFORE_DATABASE, //!< The new state file is in place and flushed; the database has the old generation.
+    BEFORE_SIGN,    //!< The new state file and the database's generation are on the disk; no signature exists yet.
     BEFORE_RELEASE, //!< The signature exists in memory; it has not left the signer.
 };
 
 /** "<point>:<n>": stop at the n-th time (n >= 1) a signature reaches the point. Points:
- *  before_write, before_rename, before_sign, before_release. */
+ *  before_write, before_rename, before_database, before_sign, before_release. */
 std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_view arg);
 
 /**
@@ -48,6 +49,10 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
  *
  * A one-time key is used only after the state that records it as used is on the disk: Reserve()
  * writes first, and only then gives the index to the signer.
+ *
+ * Every write raises the file's generation by 1. Before a signature, the wallet database records
+ * the generation too, after the state file is on the disk. A state file whose generation is below
+ * the database's has gone back in time on its own: the wallet loads it stateless-only.
  */
 class ShrincsState final : public ShrincsStateKeeper
 {
@@ -66,11 +71,12 @@ public:
 
     /**
      * The state in `file`, of the wallet instance whose database holds `instance_id` (nothing if
-     * the database holds none). Stateless-only, and written so, if the file is missing, cannot be
-     * read, fails its checksum, or has another instance id. Fails only if a stateless-only state
-     * that it has to write cannot be written.
+     * the database holds none) and generation `database_generation` (0 if it holds none).
+     * Stateless-only, and written so, if the file is missing, cannot be read, fails its checksum,
+     * has another instance id, or has a generation below the database's. Fails only if a
+     * stateless-only state that it has to write cannot be written.
      */
-    static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id);
+    static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation = 0);
 
     /** Write a stateless-only state to `file` for a wallet that has not been loaded yet (one that
      *  restorewallet has just copied). */
@@ -79,6 +85,12 @@ public:
     Mode GetMode() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     std::string StatelessReason() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     const uint256& InstanceId() const { return m_instance_id; }
+    //! The generation of the last write.
+    uint64_t Generation() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** How Reserve() records a generation in the wallet database, after the state file is on the
+     *  disk and before it gives out a one-time key; false if the record could not be committed.
+     *  Without it, Reserve() records nothing. */
+    void SetGenerationRecord(std::function<bool(uint64_t)> record) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     const fs::path& File() const { return m_file; }
 
     //! The one-time key the next signature of `pubkey` will use; nothing for the stateless path.
@@ -114,8 +126,8 @@ public:
     ~ShrincsState();
 
 private:
-    ShrincsState(fs::path file, const uint256& instance_id, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)
-        : m_file{std::move(file)}, m_instance_id{instance_id}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
+    ShrincsState(fs::path file, const uint256& instance_id, uint64_t generation, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)
+        : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
 
     //! Write the state; with `signing`, stop at the crash points of a write.
     bool WriteLocked(bool signing) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
@@ -124,6 +136,8 @@ private:
     mutable Mutex m_mutex;
     const fs::path m_file;
     const uint256 m_instance_id;
+    uint64_t m_generation GUARDED_BY(m_mutex);
+    std::function<bool(uint64_t)> m_record_generation GUARDED_BY(m_mutex);
     Mode m_mode GUARDED_BY(m_mutex){Mode::STATEFUL};
     std::string m_reason GUARDED_BY(m_mutex);
     std::map<ShrincsPubKey, uint64_t> m_next GUARDED_BY(m_mutex);

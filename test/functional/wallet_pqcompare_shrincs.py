@@ -72,7 +72,7 @@ SIGNING_CALLS = {
     "signrawtransactionwithwallet": "hex", "walletprocesspsbt": "psbt",
 }
 SHRINCS_INACTIVE = "pqshrincs is not active for the next block"
-CRASH_POINTS = ["before_write", "before_rename", "before_sign", "before_release"]
+CRASH_POINTS = ["before_write", "before_rename", "before_database", "before_sign", "before_release"]
 
 
 def shrincs_signatures(tx):
@@ -93,10 +93,15 @@ def read_state(path):
     body, checksum = data[:-32], data[-32:]
     assert_equal(sha256(body), checksum)
     magic, version = struct.unpack_from("<IB", body, 0)
-    assert_equal((magic, version), (0x53524853, 1))
+    assert_equal(magic, 0x53524853)
+    assert version in (1, 2)
     pos = 5
     instance_id = body[pos:pos + 32]
     pos += 32
+    generation = None
+    if version == 2:
+        (generation,) = struct.unpack_from("<Q", body, pos)
+        pos += 8
     mode = body[pos]
     pos += 1
     reason_len = body[pos]
@@ -114,7 +119,7 @@ def read_state(path):
         nexts[pubkey.hex()] = nxt
         pos += 56
     assert_equal(pos, len(body))
-    return {"instance_id": instance_id.hex(), "mode": ["stateful", "stateless-only"][mode], "reason": reason, "next": nexts}
+    return {"instance_id": instance_id.hex(), "generation": generation, "mode": ["stateful", "stateless-only"][mode], "reason": reason, "next": nexts}
 
 
 class ReuseOracle:
@@ -531,6 +536,43 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             row = self.measure("fix", f"state_file_alone_{variant}", s.w, res["txid"])
             assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
 
+    def test_state_file_alone_signature_outside_wallet(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for variant in ("signraw", "psbt", "removeprunedfunds"):
+            self.log.info(f"The state file alone put back after a signature that is not among the wallet's transactions ({variant}): stateless-only, no reuse")
+            name = f"outside_{variant}"
+            if variant == "removeprunedfunds":
+                self.restart0([], extra=["-deprecatedrpc=removeprunedfunds"])
+            s = Signer(self, self.nodes[0], name)
+            self.fund_many(s.w.getnewaddress("", "p2mr"), 6)
+            self.mine()
+            self.nodes[0].unloadwallet(name)
+            old = s.state_file().read_bytes()
+            self.nodes[0].loadwallet(name)
+            x = self.coin(s.w)
+            if variant == "signraw":
+                kept = self.signraw(s, x, dest)
+            elif variant == "psbt":
+                psbt = s.w.walletcreatefundedpsbt([x], [{dest: 0.005}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})["psbt"]
+                kept = s.w.walletprocesspsbt(psbt)["hex"]
+            else:
+                txid = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[x])["txid"]
+                self.mine()
+                s.w.removeprunedfunds(txid)
+            assert_equal(s.state()["next"], {s.pubkey(0, 0).hex(): 1})
+            self.nodes[0].unloadwallet(name)
+            s.state_file().write_bytes(old)
+            self.nodes[0].loadwallet(name)
+            assert_equal(s.state()["mode"], "stateless-only")
+            reuses_before = len(self.oracle.reuses)
+            res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude={(x["txid"], x["vout"])})])
+            if variant != "removeprunedfunds":
+                self.nodes[0].sendrawtransaction(kept)
+            self.mine()
+            row = self.measure("fix2", f"state_file_alone_{variant}", s.w, res["txid"])
+            assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
+        self.restart0([])
+
     def test_two_copies_one_node(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         self.log.info("One key imported with shrincs_stateful into two wallets of one node: both stateless-only, no reuse")
@@ -761,7 +803,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         s.rebind(self.nodes[0])
         # The state on the disk: the one-time keys of the signatures that left, and the one being
         # signed if the state had reached the disk.
-        written = point in ("before_sign", "before_release")
+        written = point in ("before_database", "before_sign", "before_release")
         after = s.state()["next"].get(key, 0)
         assert_equal(after, before + len(left) + (1 if written else 0))
         assert_equal(s.state()["mode"], "stateful")
@@ -1115,6 +1157,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_keys_per_call()
         self.test_migrate_destination()
         self.test_state_file_rolled_back_alone()
+        self.test_state_file_alone_signature_outside_wallet()
         self.test_two_copies_one_node()
         self.test_signature_seen_just_before_signing()
         self.test_locked_sendall()

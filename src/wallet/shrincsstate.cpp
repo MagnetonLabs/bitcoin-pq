@@ -26,14 +26,15 @@
 
 namespace wallet {
 namespace {
-//! "SHRS", then a version byte.
+//! "SHRS", then a version byte. Version 2 added the generation.
 constexpr uint32_t FILE_MAGIC{0x53524853};
-constexpr uint8_t FILE_VERSION{1};
+constexpr uint8_t FILE_VERSION{2};
 //! No real state comes near this size: 48 + 8 bytes per key.
 constexpr uint64_t MAX_FILE_SIZE{64 << 20};
 
 struct FileContents {
     uint256 instance_id;
+    uint64_t generation{0};
     ShrincsState::Mode mode{ShrincsState::Mode::STATEFUL};
     std::string reason{};
     std::map<ShrincsPubKey, uint64_t> next{};
@@ -42,7 +43,7 @@ struct FileContents {
 std::vector<unsigned char> Serialize(const FileContents& contents)
 {
     DataStream stream;
-    stream << FILE_MAGIC << FILE_VERSION << contents.instance_id << static_cast<uint8_t>(contents.mode) << contents.reason;
+    stream << FILE_MAGIC << FILE_VERSION << contents.instance_id << contents.generation << static_cast<uint8_t>(contents.mode) << contents.reason;
     WriteCompactSize(stream, contents.next.size());
     for (const auto& [pubkey, next] : contents.next) stream << pubkey << next;
     HashWriter hasher;
@@ -80,7 +81,7 @@ std::optional<FileContents> Read(const fs::path& file)
         uint32_t magic;
         uint8_t version, mode;
         FileContents contents;
-        stream >> magic >> version >> contents.instance_id >> mode >> contents.reason;
+        stream >> magic >> version >> contents.instance_id >> contents.generation >> mode >> contents.reason;
         if (magic != FILE_MAGIC || version != FILE_VERSION || mode > static_cast<uint8_t>(ShrincsState::Mode::STATELESS_ONLY)) return std::nullopt;
         contents.mode = static_cast<ShrincsState::Mode>(mode);
         const uint64_t count{ReadCompactSize(stream)};
@@ -160,6 +161,7 @@ const char* PointName(ShrincsCrashPoint point)
     switch (point) {
     case ShrincsCrashPoint::BEFORE_WRITE: return "before_write";
     case ShrincsCrashPoint::BEFORE_RENAME: return "before_rename";
+    case ShrincsCrashPoint::BEFORE_DATABASE: return "before_database";
     case ShrincsCrashPoint::BEFORE_SIGN: return "before_sign";
     case ShrincsCrashPoint::BEFORE_RELEASE: return "before_release";
     }
@@ -173,7 +175,7 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
     if (parts.size() != 2) return std::nullopt;
     const auto n{ToIntegral<int>(parts[1])};
     if (!n || *n < 1) return std::nullopt;
-    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE}) {
+    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_DATABASE, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE}) {
         if (parts[0] == PointName(point)) return std::make_pair(point, *n);
     }
     return std::nullopt;
@@ -254,14 +256,14 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path&
     if (fs::exists(file)) {
         return util::Error{Untranslated(strprintf("The SHRINCS state file %s exists already", fs::PathToString(file)))};
     }
-    const FileContents contents{.instance_id = instance_id};
+    const FileContents contents{.instance_id = instance_id, .generation = 1};
     if (!WriteTemp(file, contents) || !CommitTemp(file)) {
         return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
     }
-    return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, Mode::STATEFUL, "", {})};
+    return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, contents.generation, Mode::STATEFUL, "", {})};
 }
 
-util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id)
+util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation)
 {
     const uint256 id{instance_id.value_or(uint256{})};
     const bool exists{fs::exists(file)};
@@ -272,26 +274,34 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
     } else if (!contents) {
         reason = "the SHRINCS state file cannot be read";
     } else if (contents->mode == Mode::STATELESS_ONLY) {
-        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATELESS_ONLY, contents->reason, contents->next)};
+        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, contents->generation, Mode::STATELESS_ONLY, contents->reason, contents->next)};
     } else if (!instance_id) {
         reason = "the wallet database has no SHRINCS instance id, but a SHRINCS state file is there";
     } else if (contents->instance_id != *instance_id) {
         reason = "the SHRINCS state file is of another wallet instance";
+    } else if (contents->generation < database_generation) {
+        // The database recorded a later state before a signature: this file is an older copy,
+        // and may give out one-time keys that have signed.
+        reason = strprintf("the SHRINCS state file is older than the wallet database (generation %u, the database has %u)", contents->generation, database_generation);
     } else {
-        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATEFUL, "", contents->next)};
+        // A file ahead of the database is allowed: the process stopped between the two writes,
+        // or the database alone went back. The file is the authority.
+        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, contents->generation, Mode::STATEFUL, "", contents->next)};
     }
     // Stateless-only, and written so: the state that was there is not trusted again.
     LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
-    const FileContents stateless{.instance_id = id, .mode = Mode::STATELESS_ONLY, .reason = reason};
+    const uint64_t generation{std::max(contents ? contents->generation : 0, database_generation) + 1};
+    const FileContents stateless{.instance_id = id, .generation = generation, .mode = Mode::STATELESS_ONLY, .reason = reason};
     if (!WriteTemp(file, stateless) || !CommitTemp(file)) {
         return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
     }
-    return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATELESS_ONLY, reason, {})};
+    return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, generation, Mode::STATELESS_ONLY, reason, {})};
 }
 
 bool ShrincsState::WriteStatelessOnly(const fs::path& file, const std::string& reason)
 {
     FileContents contents;
+    contents.generation = 1;
     contents.mode = Mode::STATELESS_ONLY;
     contents.reason = reason;
     return WriteTemp(file, contents) && CommitTemp(file);
@@ -301,6 +311,18 @@ ShrincsState::Mode ShrincsState::GetMode() const
 {
     LOCK(m_mutex);
     return m_mode;
+}
+
+uint64_t ShrincsState::Generation() const
+{
+    LOCK(m_mutex);
+    return m_generation;
+}
+
+void ShrincsState::SetGenerationRecord(std::function<bool(uint64_t)> record)
+{
+    LOCK(m_mutex);
+    m_record_generation = std::move(record);
 }
 
 std::string ShrincsState::StatelessReason() const
@@ -375,6 +397,13 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     // the new state or the old one, and either is safe while no signature with this key exists.
     m_next[pubkey] = next + 1;
     if (!WriteLocked(/*signing=*/true)) return false;
+    MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
+    // The database learns the generation only after the file is on the disk: it is never ahead
+    // of a file that this process wrote. If it cannot record it, no signature.
+    if (m_record_generation && !m_record_generation(m_generation)) {
+        LogError("SHRINCS state: cannot record generation %u in the wallet database; no signature", m_generation);
+        return false;
+    }
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
     index = next;
@@ -397,7 +426,9 @@ void ShrincsState::SetCrashPoint(ShrincsCrashPoint point, int n)
 bool ShrincsState::WriteLocked(bool signing)
 {
     AssertLockHeld(m_mutex);
-    const FileContents contents{.instance_id = m_instance_id, .mode = m_mode, .reason = m_reason, .next = m_next};
+    // The generation counts as used also if the write fails, like the one-time key.
+    ++m_generation;
+    const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
     if (!WriteTemp(m_file, contents)) return false;
     if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
     return CommitTemp(m_file);

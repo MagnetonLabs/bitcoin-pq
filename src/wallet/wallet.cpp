@@ -2273,12 +2273,13 @@ util::Result<void> CWallet::LoadShrincsState()
 {
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return {};
-    const std::optional<uint256> instance_id{WalletBatch(GetDatabase()).ReadShrincsInstance()};
+    WalletBatch batch{GetDatabase()};
+    const std::optional<uint256> instance_id{batch.ReadShrincsInstance()};
     if (!instance_id && !fs::exists(file)) return {};
-    auto state{ShrincsState::Load(file, instance_id)};
+    // A database without the record has seen no signature after a recorded generation: 0.
+    auto state{ShrincsState::Load(file, instance_id, batch.ReadShrincsGeneration().value_or(0))};
     if (!state) return util::Error{util::ErrorString(state)};
-    m_shrincs_state = std::move(*state);
-    if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    SetUpShrincsState(std::move(*state));
     {
         // A state file put back on its own may give out one-time keys that this wallet's own
         // transactions show as used. They are checked before anything can be signed.
@@ -2290,6 +2291,17 @@ util::Result<void> CWallet::LoadShrincsState()
     }
     WalletLogPrintf("SHRINCS state: %s%s\n", m_shrincs_state->GetMode() == ShrincsState::Mode::STATEFUL ? "stateful" : "stateless-only: ", m_shrincs_state->StatelessReason());
     return {};
+}
+
+void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state)
+{
+    m_shrincs_state = std::move(state);
+    if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    // Each signature's generation is committed to the database (synchronously, like every wallet
+    // database write) after the state file is on the disk and before the one-time key is used.
+    m_shrincs_state->SetGenerationRecord([this](uint64_t generation) {
+        return WalletBatch(GetDatabase()).WriteShrincsGeneration(generation);
+    });
 }
 
 util::Result<void> CWallet::MakeShrincsStateful()
@@ -2308,8 +2320,7 @@ util::Result<void> CWallet::MakeShrincsStateful()
     if (!WalletBatch(GetDatabase()).WriteShrincsInstance(id)) return util::Error{Untranslated("Cannot write the SHRINCS instance id")};
     auto state{ShrincsState::Create(file, id)};
     if (!state) return util::Error{util::ErrorString(state)};
-    m_shrincs_state = std::move(*state);
-    if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    SetUpShrincsState(std::move(*state));
     ClaimShrincsKeys();
     return {};
 }

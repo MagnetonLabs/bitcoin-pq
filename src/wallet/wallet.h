@@ -715,6 +715,8 @@ public:
     fs::path ShrincsStateFile() const;
     //! Load the state if the database has an instance id or a state file is there.
     util::Result<void> LoadShrincsState();
+    //! Make `state` this wallet's state, with its crash point and the database record of its generation.
+    void SetUpShrincsState(std::unique_ptr<ShrincsState> state);
     /** Let this wallet sign statefully with its SHRINCS keys: write a new instance id to the
      *  database and make the state file for it, unless the wallet has a state already. */
     util::Result<void> MakeShrincsStateful() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
