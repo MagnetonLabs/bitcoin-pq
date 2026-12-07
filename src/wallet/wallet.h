@@ -728,6 +728,8 @@ public:
     /** Register this wallet's SHRINCS keys and instance with the other stateful wallets of this
      *  process (ShrincsState::Claim). */
     void ClaimShrincsKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Whether this wallet holds the private key of the SHRINCS key `pubkey`.
+    bool HasShrincsPrivateKey(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** While this wallet signs statefully, wait until it has processed every notification queued
      *  so far: a copy's signature that is already in the mempool then reaches the chain rule
      *  before this wallet signs. Every route that signs statefully calls this before it takes

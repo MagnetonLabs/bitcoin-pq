@@ -2354,6 +2354,17 @@ void CWallet::ClaimShrincsKeys()
     m_shrincs_state->Claim(pubkeys);
 }
 
+bool CWallet::HasShrincsPrivateKey(const ShrincsPubKey& pubkey) const
+{
+    AssertLockHeld(cs_wallet);
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return false;
+    for (const auto& [_, spk_man] : m_spk_managers) {
+        const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man.get())};
+        if (desc_spk_man && desc_spk_man->HasShrincsPubKey(pubkey) && desc_spk_man->HavePrivateKeys()) return true;
+    }
+    return false;
+}
+
 void CWallet::SyncForShrincsSigning() const
 {
     AssertLockNotHeld(cs_wallet);
