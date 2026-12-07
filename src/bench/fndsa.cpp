@@ -5,7 +5,10 @@
 #include <bench/bench.h>
 #include <bench/data/fndsa_512_verify.raw.h>
 #include <crypto/fndsa.h>
+#include <crypto/fndsa_sign.h>
+#include <crypto/sha3.h>
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <span>
@@ -23,7 +26,7 @@ struct Signed {
  * Falcon-512 Verify (padded format) of 128 signatures of different 32-byte messages, in turn, under
  * one public key, from the encoded key and signature, as a signature check in a script does. No
  * signature cache is involved. The signatures were made by the test framework's Python signer
- * (write_bench_data in test/functional/test_framework/fndsa.py): there is no C++ signer.
+ * (write_bench_data in test/functional/test_framework/fndsa.py).
  */
 static void FNDSAVerify(benchmark::Bench& bench)
 {
@@ -45,4 +48,60 @@ static void FNDSAVerify(benchmark::Bench& bench)
     });
 }
 
+
+/** Fill `out` with bytes that differ in every call (SHAKE256 of a counter); not a random source. */
+static void NextBytes(uint64_t& counter, std::span<unsigned char> out)
+{
+    unsigned char ctr[8];
+    for (int i = 0; i < 8; ++i) ctr[i] = static_cast<unsigned char>(counter >> (8 * i));
+    ++counter;
+    SHAKE256().Write(ctr).Squeeze(out);
+}
+
+/**
+ * Falcon-512 key generation from a 48-byte seed (a different seed in every iteration), with the
+ * reference implementation's emulated floating point, including the encoding of both keys.
+ */
+static void FNDSAKeyGen(benchmark::Bench& bench)
+{
+    uint64_t counter{0};
+    std::array<unsigned char, fndsa::KEYGEN_SEED_SIZE> seed;
+    std::array<unsigned char, fndsa::SECRET_KEY_SIZE> sk;
+    std::array<unsigned char, fndsa::PUBLIC_KEY_SIZE> pk;
+    bench.unit("key").run([&] {
+        NextBytes(counter, seed);
+        fndsa::KeyGen(seed, sk, pk);
+        assert(pk[0] == fndsa::PUBLIC_KEY_HEADER);
+    });
+}
+
+/**
+ * Falcon-512 signing (padded format) of a different 32-byte message in every iteration, with a
+ * different nonce and sampler seed each time, from the encoded secret key: each signature decodes
+ * f, g and F, recomputes G and builds the tree, as the wallet does. Emulated floating point. The
+ * randomness is not drawn from the operating system here.
+ */
+static void FNDSASign(benchmark::Bench& bench)
+{
+    uint64_t counter{0};
+    std::array<unsigned char, fndsa::KEYGEN_SEED_SIZE> kg_seed{};
+    std::array<unsigned char, fndsa::SECRET_KEY_SIZE> sk;
+    std::array<unsigned char, fndsa::PUBLIC_KEY_SIZE> pk;
+    fndsa::KeyGen(kg_seed, sk, pk);
+    std::array<unsigned char, 32> msg;
+    std::array<unsigned char, fndsa::NONCE_SIZE> nonce;
+    std::array<unsigned char, fndsa::SIGN_SEED_SIZE> seed;
+    std::array<unsigned char, fndsa::SIGNATURE_SIZE> sig;
+    bench.unit("signature").run([&] {
+        NextBytes(counter, msg);
+        NextBytes(counter, nonce);
+        NextBytes(counter, seed);
+        const bool ok{fndsa::Sign(sk, msg, nonce, seed, sig)};
+        assert(ok);
+    });
+    assert(fndsa::Verify(msg, sig, pk));
+}
+
+BENCHMARK(FNDSAKeyGen);
+BENCHMARK(FNDSASign);
 BENCHMARK(FNDSAVerify);
