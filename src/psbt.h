@@ -121,6 +121,11 @@ inline constexpr uint64_t PSBT_IN_PQ_P2MR_LEAF_SCRIPT{0x00};
 inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_SIG{0x01};
 inline constexpr uint64_t PSBT_IN_PQ_SLHDSA_DERIVATION{0x02};
 inline constexpr uint64_t PSBT_IN_PQ_P2MR_MERKLE_ROOT{0x03};
+// The SHRINCS fields are for the experimental pqshrincs deployment (regtest only) and are not in
+// doc/pq/spec.md. Key data: the 48-byte public key, then (signature) the leaf hash. Values: as the
+// SLH-DSA fields' (the signature with a hash type byte if not SIGHASH_DEFAULT; the derivation).
+inline constexpr uint64_t PSBT_IN_PQ_SHRINCS_SIG{0x04};
+inline constexpr uint64_t PSBT_IN_PQ_SHRINCS_DERIVATION{0x05};
 
 // Subtypes of the "bitcoin-pq" fields of an output
 inline constexpr uint64_t PSBT_OUT_PQ_P2MR_TREE{0x00};
@@ -141,6 +146,10 @@ struct PSBTP2MRInputFields {
     std::map<std::pair<SLHDSAPubKey, uint256>, std::vector<unsigned char>> slhdsa_sigs;
     //! SLH-DSA public key -> (hashes of the leaves it is in, where it is derived from)
     std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_derivations;
+    //! (SHRINCS public key, leaf hash) -> signature, with the hash type byte if there is one
+    std::map<std::pair<ShrincsPubKey, uint256>, std::vector<unsigned char>> shrincs_sigs;
+    //! SHRINCS public key -> (hashes of the leaves it is in, where it is derived from)
+    std::map<ShrincsPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> shrincs_derivations;
 };
 
 /** What the "bitcoin-pq" fields of a PSBT output say; see PSBTP2MRInputFields. */
