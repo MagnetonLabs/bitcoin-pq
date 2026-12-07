@@ -126,10 +126,12 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, 
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, p2mr_leaf, &sizer);
 }
 
+const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger than its fee was set for: a SHRINCS key of this wallet turned stateless-only while it was signed. Nothing was sent; make the transaction again"};
+
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control)
 {
     const bool from_state{coin_control && coin_control->m_shrincs_size_from_state};
-    const ShrincsState* state{from_state ? wallet.GetShrincsState() : nullptr};
+    ShrincsState* state{from_state ? wallet.GetShrincsState() : nullptr};
     return [&wallet, from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
         // A transaction signed under the same lock is signed by this wallet with SIGHASH_DEFAULT:
         // no hash type byte. One signed later may be signed with another hash type: one byte more.
@@ -137,6 +139,9 @@ ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* c
         // A key whose private key this wallet does not hold is signed elsewhere, later.
         if (!WITH_LOCK(wallet.cs_wallet, return wallet.HasShrincsPrivateKey(pubkey))) return ShrincsSignatureSize(std::nullopt) + 1;
         const uint64_t earlier{used[pubkey]++};
+        // The key is checked against the other stateful wallets of this process before its size is
+        // read: a match found only when it signs would make the signature stateless, and larger.
+        if (state) state->Claim({pubkey});
         const std::optional<uint64_t> next{state ? state->NextIndex(pubkey) : std::nullopt};
         return ShrincsSignatureSize(next ? std::optional{*next + earlier} : std::nullopt);
     };
@@ -1578,7 +1583,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         }
         // The fee was set for the estimate: the signed transaction must not be larger.
         if (estimate.vsize < 0 || GetVirtualTransactionSize(CTransaction(mtx)) > estimate.vsize) {
-            return util::Error{Untranslated(STR_INTERNAL_BUG("Signed transaction is larger than its fee was set for"))};
+            return util::Error{Untranslated(SHRINCS_SIGNED_TOO_LARGE)};
         }
         return CreatedTransactionResult(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
     }};

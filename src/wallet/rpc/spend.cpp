@@ -102,7 +102,9 @@ std::set<int> InterpretSubtractFeeFromOutputInstructions(const UniValue& sffo_in
 }
 
 /** Sign, and send unless options say otherwise, a transaction that was funded under `rules`. */
-static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, CMutableTransaction& rawTx, const PQRules& rules)
+/** Sign, and send or return, rawTx. With `max_vsize`, a signed transaction larger than that is
+ *  refused before it is sent or returned: its fee was set for that size. */
+static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, CMutableTransaction& rawTx, const PQRules& rules, std::optional<int64_t> max_vsize = std::nullopt)
 {
     bool can_anti_fee_snipe = !options.exists("locktime");
 
@@ -135,6 +137,9 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     const bool filled{complete};
     complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active);
     if (rules.sunset_phase == PQSunsetPhase::B) complete = complete && filled;
+    if (max_vsize && complete && GetVirtualTransactionSize(CTransaction(mtx)) > *max_vsize) {
+        throw JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+    }
 
     UniValue result(UniValue::VOBJ);
 
@@ -1634,7 +1639,9 @@ RPCMethod sendall()
                 }
             }
 
-            return FinishTransaction(pwallet, options, rawTx, rules);
+            // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
+            // through the stateless path: the signed size is checked as CreateTransaction checks it.
+            return FinishTransaction(pwallet, options, rawTx, rules, pwallet->GetShrincsState() ? std::optional{tx_size.vsize} : std::nullopt);
         }
     };
 }

@@ -38,6 +38,8 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, con
  *  (CCoinControl::m_shrincs_size_from_state) and the wallet has a state, with each further
  *  signature of a key one one-time key later; otherwise the stateless path. */
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control);
+//! The refusal when a signed transaction with SHRINCS inputs is larger than its fee was set for.
+extern const char* const SHRINCS_SIGNED_TOO_LARGE;
 struct TxSize {
     int64_t vsize{-1};
     int64_t weight{-1};
