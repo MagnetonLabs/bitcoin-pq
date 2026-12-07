@@ -234,6 +234,12 @@ struct Descriptor {
      */
     virtual std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const { return {}; }
 
+    /** Whether provider has the private keys of every leaf of one kind of a P2MR (BIP 360) tree.
+     *
+     * @return False for a descriptor that is not mr(), and for a tree without such a leaf.
+     */
+    virtual bool HaveP2MRLeafPrivateKeys(common::P2MRLeaf leaf, const SigningProvider& provider) const { return false; }
+
     /** The size of a satisfaction of a P2MR (BIP 360) output through a shrincs() leaf, in weight
      *  units, when the signature of a leaf's key has the size that sig_size gives for that key
      *  (the witness element: with a hash type byte if the signer adds one).

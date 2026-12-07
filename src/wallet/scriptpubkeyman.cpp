@@ -22,6 +22,7 @@
 #include <util/translation.h>
 
 #include <optional>
+#include <set>
 
 using common::PSBTError;
 using util::ToString;
@@ -1356,11 +1357,37 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     return out_keys;
 }
 
+namespace {
+/** Which private keys a wallet holds, also while it is locked, by their identifiers. GetKey says
+ *  only whether a key is held and gives no key back: enough for the slh() and shrincs() keys of a
+ *  P2MR descriptor, whose HavePrivateKeys() asks no more. */
+class HeldKeyIDs final : public SigningProvider
+{
+    std::set<CKeyID> m_ids;
+
+public:
+    explicit HeldKeyIDs(std::set<CKeyID> ids) : m_ids{std::move(ids)} {}
+    bool HaveKey(const CKeyID& keyid) const override { return m_ids.contains(keyid); }
+    bool GetKey(const CKeyID& keyid, CKey& key) const override { return m_ids.contains(keyid); }
+};
+} // namespace
+
 bool DescriptorScriptPubKeyMan::SignsThroughSLHDSA(common::P2MRLeaf leaf) const
 {
     if (leaf != common::P2MRLeaf::SHRINCS) return leaf == common::P2MRLeaf::SLHDSA;
     LOCK(cs_desc_man);
-    return P2MRLeafForTree(leaf, m_wallet_descriptor.descriptor->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value()) == common::P2MRLeaf::SLHDSA;
+    const Descriptor& desc{*m_wallet_descriptor.descriptor};
+    // A descriptor imported with the private key of its slh() leaf and only the public key of its
+    // shrincs() leaf is signed through the SLH-DSA leaf: the wallet cannot sign through the other.
+    bool slhdsa_key_only{false};
+    if (!m_map_keys.empty() || !m_map_crypted_keys.empty()) {
+        std::set<CKeyID> ids;
+        for (const auto& [id, _] : m_map_keys) ids.insert(id);
+        for (const auto& [id, _] : m_map_crypted_keys) ids.insert(id);
+        const HeldKeyIDs held{std::move(ids)};
+        slhdsa_key_only = desc.HaveP2MRLeafPrivateKeys(common::P2MRLeaf::SLHDSA, held) && !desc.HaveP2MRLeafPrivateKeys(common::P2MRLeaf::SHRINCS, held);
+    }
+    return P2MRLeafForTree(leaf, desc.MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value(), slhdsa_key_only) == common::P2MRLeaf::SLHDSA;
 }
 
 std::unique_ptr<SigningProvider> DescriptorScriptPubKeyMan::GetSolvingProvider(const CScript& script) const

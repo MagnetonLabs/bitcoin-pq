@@ -2126,6 +2126,17 @@ public:
         return MaxWitnessSize(/*use_max_sig=*/true, leaf);
     }
 
+    bool HaveP2MRLeafPrivateKeys(common::P2MRLeaf kind, const SigningProvider& provider) const override
+    {
+        bool any{false};
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            if (LeafKind(pos) != kind) continue;
+            if (!m_subdescriptor_args[pos]->HavePrivateKeys(provider)) return false;
+            any = true;
+        }
+        return any;
+    }
+
     std::optional<int64_t> P2MRShrincsSatisfactionWeight(const std::function<size_t(const ShrincsPubKey&)>& sig_size) const override
     {
         std::optional<int64_t> max_size;

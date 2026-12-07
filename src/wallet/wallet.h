@@ -773,8 +773,14 @@ public:
      *  is then one that this wallet does not spend. Nothing either for the SHRINCS leaf while
      *  pqshrincs is not active: its opcode is then OP_SUCCESS129.
      *
-     *  The SHRINCS leaf named here is the SLH-DSA leaf for a coin whose tree has no SHRINCS leaf:
-     *  each input is sized and signed through the leaf of its own tree (P2MRLeafForTree). */
+     *  The SHRINCS leaf named here is the SLH-DSA leaf for a coin whose tree has no SHRINCS leaf,
+     *  or whose SHRINCS private key the wallet does not hold while it holds the SLH-DSA one: each
+     *  input is sized and signed through the leaf of its own tree (P2MRSpendLeafFor). */
+    /** The kind of leaf through which this wallet signs and sizes an input that spends the P2MR
+     *  output `script`, when it spends P2MR outputs through `leaf` (P2MRSpendLeaf()): the SLH-DSA
+     *  leaf in place of the SHRINCS leaf where the descriptor of the output signs through it
+     *  (DescriptorScriptPubKeyMan::SignsThroughSLHDSA). */
+    std::optional<common::P2MRLeaf> P2MRSpendLeafFor(const CScript& script, std::optional<common::P2MRLeaf> leaf) const;
     std::optional<common::P2MRLeaf> P2MRSpendLeaf(const PQRules& rules) const
     {
         // Phase B applies only while the P2MR rules apply too.

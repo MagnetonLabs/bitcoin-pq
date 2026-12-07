@@ -1662,7 +1662,10 @@ SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr
 
 1. **The leaf is chosen per input.** A coin whose tree has a SHRINCS leaf is sized and signed
    through it; a coin whose tree has none (the two-leaf tree `{Schnorr, SLH-DSA}`) through its
-   SLH-DSA leaf. One transaction can spend both kinds of coin.
+   SLH-DSA leaf, and so is a coin whose descriptor gives the wallet the private key of its SLH-DSA
+   leaf and not that of its SHRINCS leaf (an import of `mr(pk(XPRV/...),{shrincs(HEX),slh(XPRV/...)})`).
+   A wallet that holds neither key (watch-only) sizes the SHRINCS leaf. One transaction can spend
+   both kinds of coin.
 2. **Stateful or stateless.** A wallet that opted in with `shrincs_stateful` (Wallet: SHRINCS keys
    above) and whose state file it trusts signs with the next one-time key; every other SHRINCS
    signature is stateless (5,777 bytes). A transaction that is signed in the call that funds it
@@ -1684,7 +1687,7 @@ SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr
    same signature, bit for bit, and uses no further key. After the wallet is loaded again it signs
    that transaction with the next one-time key: another signature, and one more key used.
 4. **In Phase B of `pqsunset`** the wallet signs a coin through its SHRINCS leaf when its tree has
-   one and `pqshrincs` is active, and otherwise through its SLH-DSA leaf, whatever `-p2mrspend`
+   one (as item 1 says) and `pqshrincs` is active, and otherwise through its SLH-DSA leaf, whatever `-p2mrspend`
    says, as the first item of The wallet in Phase B (Part 4) says too. The check of a Phase B
    transaction before it is reported complete includes the `OP_CHECKSHRINCS` rules.
 5. **The graphical interface always signs statelessly.** One value in the wallet interface that

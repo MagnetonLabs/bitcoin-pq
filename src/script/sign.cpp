@@ -758,10 +758,26 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     if (sigdata.p2mr_spenddata.scripts.empty()) return false;
     sigdata.p2mr_spenddata.merkle_root = merkle_root;
 
-    // A tree without a SHRINCS leaf is spent through its SLH-DSA leaf in place of it.
-    kind = P2MRLeafForTree(*kind, std::ranges::any_of(sigdata.p2mr_spenddata.scripts, [](const auto& entry) {
+    // A tree without a SHRINCS leaf is spent through its SLH-DSA leaf in place of it, and so is one
+    // whose SHRINCS private key the provider does not have while it has that of the SLH-DSA leaf.
+    const bool tree_has_shrincs_leaf{std::ranges::any_of(sigdata.p2mr_spenddata.scripts, [](const auto& entry) {
         return entry.first.second == TAPROOT_LEAF_TAPSCRIPT && IsP2MRShrincsLeaf(entry.first.first);
-    }));
+    })};
+    bool have_shrincs_key{false}, have_slhdsa_key{false};
+    if (*kind == P2MRLeaf::SHRINCS && tree_has_shrincs_leaf) {
+        for (const auto& [leaf, _] : own.scripts) {
+            const auto& [script, leaf_version] = leaf;
+            if (leaf_version != TAPROOT_LEAF_TAPSCRIPT) continue;
+            if (IsP2MRShrincsLeaf(script)) {
+                ShrincsKey key;
+                have_shrincs_key = have_shrincs_key || provider.GetShrincsKey(ShrincsPubKey{std::span{script}.subspan<1, ShrincsPubKey::SIZE>()}, key);
+            } else if (IsP2MRKeyLeaf(script, OP_CHECKSLHDSA)) {
+                SLHDSAKey key;
+                have_slhdsa_key = have_slhdsa_key || provider.GetSLHDSAKey(SLHDSAPubKey{std::span{script}.subspan<1, SLHDSAPubKey::SIZE>()}, key);
+            }
+        }
+    }
+    kind = P2MRLeafForTree(*kind, tree_has_shrincs_leaf, /*slhdsa_key_only=*/have_slhdsa_key && !have_shrincs_key);
 
     //! Leaves of the kind to sign through: (size of the control block, leaf hash, leaf).
     std::vector<std::tuple<size_t, uint256, const Leaf*>> candidates;

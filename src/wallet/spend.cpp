@@ -125,7 +125,7 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, 
 {
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
     const ShrincsSigSizer sizer{MakeShrincsSigSizer(*wallet, coin_control)};
-    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, p2mr_leaf, &sizer);
+    return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, wallet->P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf), &sizer);
 }
 
 const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger than its fee was set for: a SHRINCS key of this wallet turned stateless-only while it was signed. Nothing was sent; make the transaction again"};
@@ -184,7 +184,7 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
 
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
-    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, p2mr_leaf, &shrincs_sizer);
+    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, wallet->P2MRSpendLeafFor(txo.scriptPubKey, p2mr_leaf), &shrincs_sizer);
 
     return {};
 }
@@ -337,7 +337,7 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
             txout = txo->GetTxOut();
             if (input_bytes == -1) {
                 const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(txout.scriptPubKey)};
-                input_bytes = CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), can_grind_r, &coin_control, p2mr_leaf, &shrincs_sizer);
+                input_bytes = CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), can_grind_r, &coin_control, wallet.P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf), &shrincs_sizer);
             }
             const CWalletTx& parent_tx = txo->GetWalletTx();
             if (wallet.GetTxDepthInMainChain(parent_tx) == 0) {
@@ -520,7 +520,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
         std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, p2mr_leaf, &shrincs_sizer);
+        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, wallet.P2MRSpendLeafFor(output.scriptPubKey, p2mr_leaf), &shrincs_sizer);
         // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
         // it is safe to assume that this input is solvable if input_bytes is greater than -1.
         bool solvable = input_bytes > -1;

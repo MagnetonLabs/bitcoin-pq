@@ -27,6 +27,7 @@ from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.messages import COIN, tx_from_hex
 from test_framework.script import OP_CHECKSHRINCS, OP_CHECKSLHDSA
+from test_framework.shrincs import derive_from_bip32_child as shrincs_from_bip32_child
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -444,6 +445,57 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
         self.mine()
         assert_equal(wallet.gettransaction(result["txid"])["confirmations"], 1)
+
+        self.log.info("A three-leaf coin whose SHRINCS private key the wallet does not hold is spent in Phase B through its SLH-DSA leaf, whose key it holds")
+        node.createwallet("shrincs_public", blank=True)
+        public = node.get_wallet_rpc("shrincs_public")
+        self.mr.sendtoaddress(self.import_public_shrincs(public), Decimal("1"))
+        self.mine()
+        result = public.sendall(recipients=[self.destination], fee_rate=FEE_RATE)
+        assert result["complete"]
+        self.check_slhdsa_spend(node, public, result["txid"])
+        self.mine()
+        assert_equal(public.gettransaction(result["txid"])["confirmations"], 1)
+
+        self.log.info("The same with -p2mrspend=shrincs outside Phase B (node 1, without pqsunset)")
+        node_off = self.nodes[1]
+        self.restart_node(1, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=shrincs"])
+        off = node_off.get_wallet_rpc(self.default_wallet_name)
+        node_off.createwallet("shrincs_public", blank=True)
+        public = node_off.get_wallet_rpc("shrincs_public")
+        off.sendtoaddress(self.import_public_shrincs(public), Decimal("1"))
+        self.generatetoaddress(node_off, 1, off.getnewaddress(), sync_fun=self.no_op)
+        result = public.sendall(recipients=[off.getnewaddress()], fee_rate=FEE_RATE)
+        assert result["complete"]
+        self.check_slhdsa_spend(node_off, public, result["txid"])
+        self.generatetoaddress(node_off, 1, off.getnewaddress(), sync_fun=self.no_op)
+        assert_equal(public.gettransaction(result["txid"])["confirmations"], 1)
+
+    def import_public_shrincs(self, wallet):
+        """Import mr({pk(K),{shrincs(S),slh(H)}}) with the private keys of K and H and only the public
+        key of S, which a wallet with private keys accepts with a warning. Return its first address."""
+        master = ExtendedPrivateKey.from_seed(random.randbytes(32))
+        other = ExtendedPrivateKey.from_seed(random.randbytes(32))
+        shrincs_pubkey = shrincs_from_bip32_child(other.derive_path("360h/1h/3h/0h/0h").key.get_bytes())[1].hex()
+        fp, account = master._fingerprint().hex(), master.derive_path("360h/1h/0h").to_string()
+        request = []
+        for internal in (0, 1):
+            pk = f"pk([{fp}/360h/1h/0h]{account}/{internal}/*)"
+            slh = f"slh({master.to_string()}/360h/1h/1h/{internal}h/*h)"
+            request.append({"desc": descsum_create(f"mr({{{pk},{{shrincs({shrincs_pubkey}),{slh}}}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]})
+        for r in wallet.importdescriptors(request):
+            assert r["success"], r
+            assert any("Not all private keys provided" in w for w in r["warnings"]), r
+        return wallet.getnewaddress("", "p2mr")
+
+    def check_slhdsa_spend(self, node, wallet, txid):
+        """The one input of `txid` is signed through the SLH-DSA leaf at depth 2, and its fee is at
+        least the fee rate times its size."""
+        tx = tx_from_hex(wallet.gettransaction(txid)["hex"])
+        ((sig, leaf, control),) = [wit.scriptWitness.stack for wit in tx.wit.vtxinwit]
+        assert_equal((leaf[-1], len(sig), len(control)), (OP_CHECKSLHDSA, SLHDSA_SIGNATURE_SIZE, 65))
+        entry = node.getmempoolentry(txid)
+        assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
 
 
 if __name__ == '__main__':

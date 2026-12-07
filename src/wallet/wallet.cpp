@@ -2451,6 +2451,16 @@ void CWallet::ClaimShrincsKeys()
     m_shrincs_state->Claim(pubkeys);
 }
 
+std::optional<common::P2MRLeaf> CWallet::P2MRSpendLeafFor(const CScript& script, std::optional<common::P2MRLeaf> leaf) const
+{
+    if (leaf != common::P2MRLeaf::SHRINCS || !script.IsPayToMerkleRoot()) return leaf;
+    for (const ScriptPubKeyMan* spk_man : GetScriptPubKeyMans(script)) {
+        const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man)};
+        if (desc_spk_man && desc_spk_man->SignsThroughSLHDSA(*leaf)) return common::P2MRLeaf::SLHDSA;
+    }
+    return leaf;
+}
+
 bool CWallet::HasShrincsPrivateKey(const ShrincsPubKey& pubkey) const
 {
     AssertLockHeld(cs_wallet);

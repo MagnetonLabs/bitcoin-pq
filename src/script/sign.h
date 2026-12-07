@@ -78,11 +78,13 @@ script_verify_flags SignerScriptVerifyFlags(std::optional<P2MRLeaf> leaf);
 
 /** The kind of leaf that an input spending a P2MR output is signed and sized through, when
  *  `chosen` is the kind asked for: the SLH-DSA leaf in place of the SHRINCS leaf of a tree that has
- *  no SHRINCS leaf. The choice is made per input: one transaction may spend coins of both kinds of
- *  tree. */
-constexpr P2MRLeaf P2MRLeafForTree(P2MRLeaf chosen, bool tree_has_shrincs_leaf)
+ *  no SHRINCS leaf, and of one whose SHRINCS private key the signer does not hold while it holds
+ *  the private key of its SLH-DSA leaf (`slhdsa_key_only`). A signer that holds neither (a
+ *  watch-only wallet) sizes for the SHRINCS leaf, for whoever holds its key. The choice is made per
+ *  input: one transaction may spend coins of both kinds of tree. */
+constexpr P2MRLeaf P2MRLeafForTree(P2MRLeaf chosen, bool tree_has_shrincs_leaf, bool slhdsa_key_only = false)
 {
-    return chosen == P2MRLeaf::SHRINCS && !tree_has_shrincs_leaf ? P2MRLeaf::SLHDSA : chosen;
+    return chosen == P2MRLeaf::SHRINCS && (!tree_has_shrincs_leaf || slhdsa_key_only) ? P2MRLeaf::SLHDSA : chosen;
 }
 
 /** Interface for signature creators. */
