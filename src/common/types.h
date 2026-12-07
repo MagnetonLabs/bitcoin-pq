@@ -73,6 +73,13 @@ struct PSBTFillOptions {
      * is never completed through the Schnorr leaf, also not with a signature already in the PSBT.
      */
     bool pq_sunset{false};
+
+    /**
+     * Whether OP_CHECKFNDSA is defined for the next block (the pq and pqfndsa deployments are both
+     * active). If so, a final witness through a Falcon-512 leaf is checked with the opcode defined;
+     * without it the opcode is OP_SUCCESS, which the mempool refuses.
+     */
+    bool fndsa_active{false};
 };
 
 } // namespace common

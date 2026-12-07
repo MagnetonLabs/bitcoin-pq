@@ -1608,6 +1608,12 @@ bool DescriptorScriptPubKeyMan::GetDescriptorString(std::string& out, const bool
     return m_wallet_descriptor.descriptor->ToNormalizedString(provider, out, &m_wallet_descriptor.cache);
 }
 
+bool DescriptorScriptPubKeyMan::HasFNDSALeaf() const
+{
+    LOCK(cs_desc_man);
+    return m_wallet_descriptor.descriptor->MaxP2MRSatisfactionWeight(common::P2MRLeaf::FNDSA).has_value();
+}
+
 void DescriptorScriptPubKeyMan::UpgradeDescriptorCache()
 {
     LOCK(cs_desc_man);

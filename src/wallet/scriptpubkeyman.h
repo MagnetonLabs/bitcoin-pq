@@ -408,6 +408,9 @@ public:
 
     [[nodiscard]] bool GetDescriptorString(std::string& out, bool priv) const;
 
+    //! Whether the descriptor is mr() with a leaf <Falcon-512 key> OP_CHECKFNDSA.
+    bool HasFNDSALeaf() const;
+
     void UpgradeDescriptorCache();
 };
 

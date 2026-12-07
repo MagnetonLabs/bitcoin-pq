@@ -1684,7 +1684,7 @@ bool PSBTInputSigned(const PSBTInput& input);
  * next block is in Phase B of pqsunset: with it, an input with an ECDSA or Schnorr signature never
  * verifies.
  */
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false, bool pq_sunset = false);
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false, bool pq_sunset = false, bool fndsa_active = false);
 
 /** Signs a PSBTInput, verifying that all provided data matches what is being signed.
  *
@@ -1712,7 +1712,7 @@ void UpdatePSBTOutput(const SigningProvider& provider, PartiallySignedTransactio
  * @param[in] p2mr_active Whether the P2MR rules apply to the next block (see PSBTInputSignedAndVerified)
  * return True if the PSBT is now complete, false otherwise
  */
-bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active = false);
+bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active = false, bool fndsa_active = false);
 
 /**
  * Finalizes a PSBT if possible, and extracts it to a CMutableTransaction if it could be finalized.
@@ -1722,7 +1722,7 @@ bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active = false);
  * @param[in]  p2mr_active Whether the P2MR rules apply to the next block (see PSBTInputSignedAndVerified)
  * @return True if we successfully extracted the transaction, false otherwise
  */
-bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active = false);
+bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active = false, bool fndsa_active = false);
 
 /**
  * Combines PSBTs with the same underlying transaction, resulting in a single PSBT with all partial signatures from each input.

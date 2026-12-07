@@ -745,7 +745,7 @@ bool PSBTInputSigned(const PSBTInput& input)
     return !input.final_script_sig.empty() || !input.final_script_witness.IsNull();
 }
 
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset)
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset, bool fndsa_active)
 {
     CTxOut utxo;
     assert(input_index < psbt.inputs.size());
@@ -773,7 +773,8 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
     }
     const CMutableTransaction& tx = *unsigned_tx;
     // p2mr_active only changes the result for an input that spends a P2MR output.
-    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
+    // fndsa_active defines OP_CHECKFNDSA, as the mempool does while the pqfndsa deployment is active.
+    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset) | (p2mr_active && fndsa_active ? SCRIPT_VERIFY_FNDSA : script_verify_flags{})};
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
@@ -857,7 +858,7 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     }
     const CMutableTransaction& tx = *unsigned_tx;
 
-    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active)) {
+    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active, /*pq_sunset=*/false, options.fndsa_active)) {
         return {};
     }
 
@@ -1038,7 +1039,7 @@ void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx)
     }
 }
 
-bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active)
+bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active, bool fndsa_active)
 {
     // Finalize input signatures -- in case we have partial signatures that add up to a complete
     //   signature, but have not combined them yet (e.g. because the combiner that created this
@@ -1052,18 +1053,18 @@ bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active)
     const PrecomputedTransactionData& txdata = *txdata_res;
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
         PSBTInput& input = psbtx.inputs.at(i);
-        const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.sighash_type = input.sighash_type, .finalize = true, .p2mr_active = p2mr_active}, /*out_sigdata=*/nullptr);
+        const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.sighash_type = input.sighash_type, .finalize = true, .p2mr_active = p2mr_active, .fndsa_active = fndsa_active}, /*out_sigdata=*/nullptr);
         complete &= sign_result.has_value();
     }
 
     return complete;
 }
 
-bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active)
+bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active, bool fndsa_active)
 {
     // It's not safe to extract a PSBT that isn't finalized, and there's no easy way to check
     //   whether a PSBT is finalized without finalizing it, so we just do this.
-    if (!FinalizePSBT(psbtx, p2mr_active)) {
+    if (!FinalizePSBT(psbtx, p2mr_active, fndsa_active)) {
         return false;
     }
 

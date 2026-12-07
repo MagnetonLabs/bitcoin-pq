@@ -2226,6 +2226,13 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     return valid;
 }
 
+std::optional<bilingual_str> CWallet::P2MRSpendLeafError(const PQRules& rules) const
+{
+    if (!rules.p2mr_active || rules.sunset_phase == PQSunsetPhase::B || m_p2mr_leaf != common::P2MRLeaf::FNDSA || rules.fndsa_active) return std::nullopt;
+    if (!GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/false) && !GetScriptPubKeyMan(OutputType::P2MR, /*internal=*/true)) return std::nullopt;
+    return Untranslated("-p2mrspend=fndsa: the pqfndsa deployment is not active for the next block, and the wallet neither signs through the Falcon-512 leaf nor sets a fee for it until it is");
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in) const
 {
     // The leaf and the check below follow the same rules: in Phase B of pqsunset the leaf is the
@@ -2313,6 +2320,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
     options.pq_sunset = pq_sunset;
+    options.fndsa_active = rules.fndsa_active;
     // Get all of the previous transactions
     for (PSBTInput& input : psbtx.inputs) {
         if (PSBTInputSigned(input)) {
@@ -2356,7 +2364,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, options.fndsa_active);
     }
 
     return {};
@@ -2731,6 +2739,14 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+std::optional<std::string_view> CWallet::FNDSAAddressError(const OutputType type, const bool internal) const
+{
+    if (type != OutputType::P2MR) return std::nullopt;
+    const auto* spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(GetScriptPubKeyMan(type, internal))};
+    if (!spk_man || !spk_man->HasFNDSALeaf() || GetPQRules().fndsa_active) return std::nullopt;
+    return FNDSA_ADDRESS_ERROR;
+}
+
 std::optional<std::string_view> CWallet::PQSunsetAddressError(const OutputType type, const bool internal) const
 {
     // While the next block is in Phase A or Phase B of pqsunset, P2MR is the only address type of
@@ -2745,6 +2761,9 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
 {
     LOCK(cs_wallet);
     if (const auto error{PQSunsetAddressError(type, /*internal=*/false)}) {
+        return util::Error{Untranslated(std::string{*error})};
+    }
+    if (const auto error{FNDSAAddressError(type, /*internal=*/false)}) {
         return util::Error{Untranslated(std::string{*error})};
     }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
@@ -2832,6 +2851,10 @@ util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool int
     m_spk_man = pwallet->GetScriptPubKeyMan(type, internal);
     if (!m_spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
+    }
+    // Change and addresses from the key pool too.
+    if (const auto error{pwallet->FNDSAAddressError(type, internal)}) {
+        return util::Error{Untranslated(std::string{*error})};
     }
 
     if (nIndex == -1) {
@@ -3142,6 +3165,8 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             wallet->m_p2mr_leaf = common::P2MRLeaf::SCHNORR;
         } else if (*arg == "slhdsa") {
             wallet->m_p2mr_leaf = common::P2MRLeaf::SLHDSA;
+        } else if (*arg == "fndsa") {
+            wallet->m_p2mr_leaf = common::P2MRLeaf::FNDSA;
         } else {
             error = Untranslated(strprintf("Unknown -p2mrspend value '%s'", *arg));
             return false;

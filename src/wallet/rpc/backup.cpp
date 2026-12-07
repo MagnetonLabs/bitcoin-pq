@@ -4,6 +4,7 @@
 
 #include <chain.h>
 #include <clientversion.h>
+#include <common/types.h>
 #include <core_io.h>
 #include <hash.h>
 #include <interfaces/chain.h>
@@ -25,6 +26,7 @@
 #include <wallet/rpc/util.h>
 #include <wallet/wallet.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <tuple>
@@ -164,6 +166,11 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         auto parsed_descs = Parse(descriptor, keys, error, /* require_checksum = */ true, /*allow_p2mr=*/wallet.IsP2MRActive());
         if (parsed_descs.empty()) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, error);
+        }
+        // Anyone can spend from an address with a Falcon-512 leaf until OP_CHECKFNDSA is defined.
+        const bool fndsa_leaf{std::ranges::any_of(parsed_descs, [](const auto& desc) { return desc->MaxP2MRSatisfactionWeight(common::P2MRLeaf::FNDSA).has_value(); })};
+        if (fndsa_leaf && !wallet.GetPQRules().fndsa_active) {
+            throw JSONRPCError(RPC_WALLET_ERROR, std::string{FNDSA_IMPORT_ERROR});
         }
         std::optional<bool> internal;
         if (data.exists("internal")) {
