@@ -90,6 +90,11 @@ typedef enum ScriptError_t
     /* Phase B of pqsunset */
     SCRIPT_ERR_SIG_SUNSET,
 
+    /* OP_CHECKFNDSA (pqfndsa) */
+    SCRIPT_ERR_FNDSA_SIG_SIZE,
+    SCRIPT_ERR_FNDSA_SIG_HASHTYPE,
+    SCRIPT_ERR_FNDSA_SIG,
+
     /* Constant scriptCode */
     SCRIPT_ERR_OP_CODESEPARATOR,
     SCRIPT_ERR_SIG_FINDANDDELETE,

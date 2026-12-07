@@ -8,6 +8,7 @@
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
+#include <crypto/fndsa.h>
 #include <crypto/slhdsa.h>
 #include <prevector.h>
 #include <pubkey.h>
@@ -406,11 +407,62 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
 static_assert(SLHDSA_PUBKEY_SIZE == slhdsa::PUBLIC_KEY_SIZE);
 static_assert(SLHDSA_SIGNATURE_SIZE == slhdsa::SIGNATURE_SIZE);
 
+static_assert(FNDSA_PUBKEY_SIZE == fndsa::PUBLIC_KEY_SIZE);
+static_assert(FNDSA_SIGNATURE_SIZE == fndsa::SIGNATURE_SIZE);
+
 /** Whether a stack element is too large to be copied or hashed. Only a script in which OP_CHECKSLHDSA
- *  is defined can have such an element on its stack: a signature for that opcode. */
+ *  or OP_CHECKFNDSA is defined can have such an element on its stack: a signature for that opcode,
+ *  or a Falcon-512 public key that OP_CHECKFNDSA takes as soon as it is pushed. */
 static bool IsLargeElement(const valtype& elem, const ScriptExecutionData& execdata)
 {
-    return execdata.m_slhdsa_active && elem.size() > MAX_SCRIPT_ELEMENT_SIZE;
+    return (execdata.m_slhdsa_active || execdata.m_fndsa_active) && elem.size() > MAX_SCRIPT_ELEMENT_SIZE;
+}
+
+/** Validation weight of one OP_CHECKFNDSA check with a non-empty signature: as many units as the
+ *  signature has bytes, as for OP_CHECKSLHDSA, and at least as much as a check of BIP 342. */
+static int64_t FNDSAValidationWeight(size_t sig_size)
+{
+    return std::max<int64_t>(VALIDATION_WEIGHT_PER_SIGOP_PASSED, sig_size);
+}
+
+/** Helper for OP_CHECKFNDSA. The return value and success are as for EvalChecksig. */
+static bool EvalCheckFNDSA(const valtype& sig, const valtype& pubkey, ScriptExecutionData& execdata, script_verify_flags flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* serror, bool& success)
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+
+    // The validation sequence is the one of EvalCheckSLHDSA.
+    success = !sig.empty();
+    if (success) {
+        assert(execdata.m_validation_weight_left_init);
+        execdata.m_validation_weight_left -= FNDSAValidationWeight(sig.size());
+        if (execdata.m_validation_weight_left < 0) {
+            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+        }
+    }
+    if (pubkey.size() == 0) {
+        return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+    } else if (pubkey.size() == FNDSA_PUBKEY_SIZE) {
+        if (success && !checker.CheckFNDSASignature(sig, pubkey, sigversion, execdata, serror)) {
+            return false; // serror is set
+        }
+    } else {
+        // Public keys of other sizes are reserved for future signature schemes.
+        if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+        }
+    }
+
+    return true;
+}
+
+/** Whether a push of `size` bytes, read from `script` just before `pc`, is the public key of an
+ *  OP_CHECKFNDSA: the script is a P2MR leaf with OP_CHECKFNDSA defined, the push has exactly the
+ *  size of a Falcon-512 public key, and the next opcode is OP_CHECKFNDSA. Any push encoding counts. */
+static bool IsFNDSAPubKeyPush(size_t size, const CScript& script, CScript::const_iterator pc, SigVersion sigversion, const ScriptExecutionData& execdata)
+{
+    if (sigversion != SigVersion::TAPSCRIPT || !execdata.m_fndsa_active || size != FNDSA_PUBKEY_SIZE) return false;
+    opcodetype next;
+    return script.GetOp(pc, next) && next == OP_CHECKFNDSA;
 }
 
 /** Helper for OP_CHECKSLHDSA. The return value and success are as for EvalChecksig. */
@@ -507,7 +559,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
             //
             if (!script.GetOp(pc, opcode, vchPushValue))
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
-            if (vchPushValue.size() > MAX_SCRIPT_ELEMENT_SIZE)
+            if (vchPushValue.size() > MAX_SCRIPT_ELEMENT_SIZE && !IsFNDSAPubKeyPush(vchPushValue.size(), script, pc, sigversion, execdata))
                 return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
 
             if (sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0) {
@@ -522,7 +574,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 (opcode == OP_SUBSTR && !(sigversion == SigVersion::TAPSCRIPT && execdata.m_slhdsa_active)) ||
                 opcode == OP_LEFT ||
                 opcode == OP_RIGHT ||
-                opcode == OP_INVERT ||
+                (opcode == OP_INVERT && !(sigversion == SigVersion::TAPSCRIPT && execdata.m_fndsa_active)) ||
                 opcode == OP_AND ||
                 opcode == OP_OR ||
                 opcode == OP_XOR ||
@@ -1174,6 +1226,25 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
 
                     bool success = true;
                     if (!EvalCheckSLHDSA(sig, pubkey, execdata, flags, checker, sigversion, serror, success)) return false;
+                    popstack(stack);
+                    popstack(stack);
+                    stack.push_back(success ? vchTrue : vchFalse);
+                }
+                break;
+
+                case OP_CHECKFNDSA:
+                {
+                    // Only defined in a P2MR leaf while the Falcon-512 rules are active. Elsewhere this
+                    // opcode is OP_INVERT, which was rejected above, or OP_SUCCESS131.
+                    if (sigversion != SigVersion::TAPSCRIPT || !execdata.m_fndsa_active) return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
+
+                    // (sig pubkey -- bool)
+                    if (stack.size() < 2) return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
+                    const valtype& sig = stacktop(-2);
+                    const valtype& pubkey = stacktop(-1);
+
+                    bool success = true;
+                    if (!EvalCheckFNDSA(sig, pubkey, execdata, flags, checker, sigversion, serror, success)) return false;
                     popstack(stack);
                     popstack(stack);
                     stack.push_back(success ? vchTrue : vchFalse);
@@ -1882,6 +1953,35 @@ bool GenericTransactionSignatureChecker<T>::CheckSLHDSASignature(std::span<const
 }
 
 template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyFNDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    // Falcon-512 Verify (Algorithm 16 of the specification v1.2), padded format.
+    return fndsa::Verify(sighash, sig, pubkey);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckFNDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+    // The caller is responsible for the size of the public key, and for empty signatures.
+    assert(pubkey.size() == FNDSA_PUBKEY_SIZE);
+    if (sig.size() != FNDSA_SIGNATURE_SIZE && sig.size() != FNDSA_SIGNATURE_SIZE + 1) return set_error(serror, SCRIPT_ERR_FNDSA_SIG_SIZE);
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == FNDSA_SIGNATURE_SIZE + 1) {
+        hashtype = SpanPopBack(sig);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_FNDSA_SIG_HASHTYPE);
+    }
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashSchnorr(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb, FNDSA_KEY_VERSION)) {
+        return set_error(serror, SCRIPT_ERR_FNDSA_SIG_HASHTYPE);
+    }
+    if (!VerifyFNDSASignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_FNDSA_SIG);
+    return true;
+}
+
+template <class T>
 bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
 {
     // There are two kinds of nLockTime: lock-by-blockheight
@@ -1974,6 +2074,8 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
     std::vector<valtype> stack{stack_span.begin(), stack_span.end()};
     //! Whether the script has an OP_CHECKSLHDSA opcode, executed or not.
     bool has_checkslhdsa{false};
+    //! Whether the script has an OP_CHECKFNDSA opcode, executed or not.
+    bool has_checkfndsa{false};
 
     if (sigversion == SigVersion::TAPSCRIPT) {
         // OP_SUCCESSx processing overrides everything, including stack element size limits
@@ -1987,6 +2089,10 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
             // New opcodes will be listed here. May use a different sigversion to modify existing opcodes.
             if (execdata.m_slhdsa_active && opcode == OP_CHECKSLHDSA) {
                 has_checkslhdsa = true;
+                continue;
+            }
+            if (execdata.m_fndsa_active && opcode == OP_CHECKFNDSA) {
+                has_checkfndsa = true;
                 continue;
             }
             if (IsOpSuccess(opcode)) {
@@ -2008,6 +2114,8 @@ static bool ExecuteWitnessScript(const std::span<const valtype>& stack_span, con
     for (const valtype& elem : stack) {
         if (elem.size() <= MAX_SCRIPT_ELEMENT_SIZE) continue;
         if (has_checkslhdsa && (elem.size() == SLHDSA_SIGNATURE_SIZE || elem.size() == SLHDSA_SIGNATURE_SIZE + 1)) continue;
+        // The same for OP_CHECKFNDSA and its signatures. Its public key is pushed by the script.
+        if (has_checkfndsa && (elem.size() == FNDSA_SIGNATURE_SIZE || elem.size() == FNDSA_SIGNATURE_SIZE + 1)) continue;
         return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
@@ -2193,6 +2301,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             execdata.m_validation_weight_left_init = true;
             // P2MR leaves are the only scripts in which OP_CHECKSLHDSA is defined.
             execdata.m_slhdsa_active = (flags & SCRIPT_VERIFY_SLHDSA) != 0;
+            execdata.m_fndsa_active = (flags & SCRIPT_VERIFY_FNDSA) != 0;
             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
         }
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
@@ -2405,6 +2514,7 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(P2MR),
         FLAG_NAME(SLHDSA),
         FLAG_NAME(PQ_SUNSET),
+        FLAG_NAME(FNDSA),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

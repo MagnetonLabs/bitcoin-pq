@@ -31,6 +31,7 @@ add_executable(test_bitcoin
   caches_tests.cpp
   chain_tests.cpp
   chainstate_write_tests.cpp
+  checkfndsa_tests.cpp
   checkqueue_tests.cpp
   checkslhdsa_tests.cpp
   cluster_linearize_tests.cpp
@@ -160,6 +161,7 @@ target_json_data_sources(test_bitcoin
   data/blockfilters.json
   data/fndsa_512_kat.json
   data/fndsa_512_python.json
+  data/fndsa_512_script.json
   data/key_io_invalid.json
   data/key_io_valid.json
   data/script_tests.json

@@ -1540,6 +1540,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_PQ);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_PQ_SUNSET);
+    SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_PQ_FNDSA);
     return softforks;
 }
 } // anon namespace

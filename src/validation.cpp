@@ -761,6 +761,15 @@ private:
         return *m_pqsunset_phase;
     }
 
+    /** Whether OP_CHECKFNDSA is defined for the next block: the pq and pqfndsa deployments are both active. */
+    bool NextBlockFNDSAActive() EXCLUSIVE_LOCKS_REQUIRED(cs_main)
+    {
+        AssertLockHeld(cs_main);
+        const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
+        const ChainstateManager& chainman{m_active_chainstate.m_chainman};
+        return DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ) && DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ_FNDSA);
+    }
+
     // Fields below are per *sub*package state and must be reset prior to subsequent
     // AcceptSingleTransaction and AcceptMultipleTransactions invocations
     struct SubPackageState {
@@ -925,7 +934,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     // Check for non-standard witnesses.
-    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view)) {
+    if (tx.HasWitness() && m_pool.m_opts.require_standard && !IsWitnessStandard(tx, m_view, /*fndsa_active=*/NextBlockFNDSAActive())) {
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-nonstandard");
     }
 
@@ -1163,7 +1172,8 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     // The post-quantum rules, and Phase B of pqsunset, are only applied once they are active for
     // the next block.
     const script_verify_flags scriptVerifyFlags{StandardScriptVerifyFlags(/*p2mr_active=*/DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman, Consensus::DEPLOYMENT_PQ),
-                                                                          /*pq_sunset=*/NextBlockPQSunsetPhase() == PQSunsetPhase::B)};
+                                                                          /*pq_sunset=*/NextBlockPQSunsetPhase() == PQSunsetPhase::B) |
+                                                 (NextBlockFNDSAActive() ? SCRIPT_VERIFY_FNDSA : script_verify_flags{})};
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2323,6 +2333,11 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
     // Enforce the post-quantum rules: P2MR (BIP 360) and OP_CHECKSLHDSA
     if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQ)) {
         flags |= SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SLHDSA;
+    }
+
+    // Experimental OP_CHECKFNDSA, only while the post-quantum rules are active too
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQ) && DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_PQ_FNDSA)) {
+        flags |= SCRIPT_VERIFY_FNDSA;
     }
 
     // Phase B of the sunset rules (BIP 361, freeze only): ECDSA and Schnorr signatures fail

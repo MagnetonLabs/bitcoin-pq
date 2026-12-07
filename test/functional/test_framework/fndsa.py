@@ -736,6 +736,70 @@ def write_bench_data(path, count=128):
         f.write(out)
 
 
+def write_script_vectors(path=None):
+    """Write src/test/data/fndsa_512_script.json: signatures for the spends of
+    src/test/checkfndsa_tests.cpp, which has no signer. The transaction is the one of P2MRSpend
+    there: version 2, lock time 0, one input spending output 3 of the transaction id 7 with
+    sequence 0xffffffff, one output of 99,000 sat to OP_TRUE; the spent output holds 100,000 sat in
+    a P2MR output whose tree is the leaf and the sibling hash 1. Each entry has the leaf script,
+    the message (BIP 342 signature hash with the given hash type and key version) and the
+    signature, with the hash type byte appended unless it is SIGHASH_DEFAULT. Run in
+    test/functional: python3 -c 'from test_framework.fndsa import write_script_vectors; write_script_vectors()'"""
+    from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
+    from test_framework.script import (CScript, FNDSA_KEY_VERSION, OP_2, OP_CHECKFNDSA, OP_NOT, OP_PUSHDATA4,
+                                       OP_TRUE, OP_VERIFY, SLHDSA_KEY_VERSION, TaggedHash, TaprootSignatureHash)
+    from test_framework.messages import ser_string
+    keys = [SecretKey.from_json(d) for d in _load("fndsa_512_python.json")["keys"]]
+    pk = keys[0].public_key()
+    leaf = bytes(CScript([pk, OP_CHECKFNDSA]))
+    pushdata4 = bytes([OP_PUSHDATA4]) + len(pk).to_bytes(4, "little") + pk + bytes([OP_CHECKFNDSA])
+    scripts = {
+        "leaf": leaf,
+        "negated": bytes(CScript([pk, OP_CHECKFNDSA, OP_NOT])),
+        "pushdata4": pushdata4,
+        "two_checks": bytes(CScript([pk, OP_CHECKFNDSA, OP_VERIFY, pk, OP_CHECKFNDSA])),
+    }
+
+    def sighash(script, hash_type, key_version):
+        leaf_hash = TaggedHash("TapLeaf", bytes([0xc0]) + ser_string(script))
+        sibling = bytes([1]) + bytes(31)
+        root = TaggedHash("TapBranch", min(leaf_hash, sibling) + max(leaf_hash, sibling))
+        prevout = CTxOut(100_000, CScript([OP_2, root]))
+        tx = CTransaction()
+        tx.version = 2
+        tx.nLockTime = 0
+        tx.vin = [CTxIn(COutPoint(7, 3), b"", 0xffffffff)]
+        tx.vout = [CTxOut(99_000, CScript([OP_TRUE]))]
+        return TaprootSignatureHash(tx, [prevout], hash_type, 0, scriptpath=True, leaf_script=script, leaf_ver=0xc0,
+                                    codeseparator_pos=0xffffffff, key_version=key_version)
+
+    entries = []
+
+    def add(name, script_name, key, hash_type, key_version):
+        msg = sighash(scripts[script_name], hash_type, key_version)
+        sig = key.sign(msg) + (bytes([hash_type]) if hash_type else b"")
+        entries.append({"name": name, "script": scripts[script_name].hex(), "hash_type": hash_type,
+                        "key_version": key_version, "sighash": msg.hex(), "sig": sig.hex()})
+
+    add("default", "leaf", keys[0], 0, FNDSA_KEY_VERSION)
+    for hash_type in (1, 2, 3, 0x81, 0x82, 0x83):
+        add(f"hash_type_{hash_type}", "leaf", keys[0], hash_type, FNDSA_KEY_VERSION)
+    for key_version in (0, 1, SLHDSA_KEY_VERSION, 3, 4):
+        add(f"key_version_{key_version}", "leaf", keys[0], 0, key_version)
+    add("other_key", "leaf", keys[1], 0, FNDSA_KEY_VERSION)
+    for name in ("negated", "pushdata4", "two_checks"):
+        add(name, name, keys[0], 0, FNDSA_KEY_VERSION)
+    doc = {
+        "comment": "Made by write_script_vectors() in test/functional/test_framework/fndsa.py with the first key of "
+                   "fndsa_512_python.json (other_key: the second). See there for the transaction.",
+        "public_key": pk.hex(),
+        "vectors": entries,
+    }
+    with open(path or _data_path("fndsa_512_script.json"), "w", encoding="utf8") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+
+
 # Table 3.2: (mu, sigma', randombytes, z) for SamplerZ with sigma_min = 1.277833697.
 SAMPLERZ_KAT = [
     (-91.90471153063714, 1.7037990414754918, "0fc5442ff043d66e91d1eacac64ea5450a22941edc6c", -92),

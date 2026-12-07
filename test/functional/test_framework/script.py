@@ -262,6 +262,13 @@ OP_CHECKSLHDSA = OP_SUBSTR
 # Key version in the signature message of OP_CHECKSLHDSA
 SLHDSA_KEY_VERSION = 2
 
+# Experimental Falcon-512 signature check (the pqfndsa deployment, never active by default): the
+# opcode that is OP_INVERT elsewhere, defined only in P2MR leaves
+OP_CHECKFNDSA = OP_INVERT
+
+# Key version in the signature message of OP_CHECKFNDSA
+FNDSA_KEY_VERSION = 5
+
 OP_INVALIDOPCODE = CScriptOp(0xff)
 
 OPCODE_NAMES.update({

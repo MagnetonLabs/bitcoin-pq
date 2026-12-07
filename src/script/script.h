@@ -214,6 +214,10 @@ enum opcodetype
     // Everywhere else this byte is OP_SUBSTR, or OP_SUCCESS127 in a Taproot leaf.
     OP_CHECKSLHDSA = OP_SUBSTR,
 
+    // Falcon-512 signature check, defined only in P2MR leaves while SCRIPT_VERIFY_FNDSA is set (an
+    // experiment, off by default). Everywhere else this byte is OP_INVERT, or OP_SUCCESS131 in a Taproot leaf.
+    OP_CHECKFNDSA = OP_INVERT,
+
     OP_INVALIDOPCODE = 0xff,
 };
 
