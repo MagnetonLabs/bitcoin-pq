@@ -15,6 +15,8 @@
 
 #include <optional>
 
+class ShrincsStateKeeper;
+
 namespace common {
 /** The kind of leaf of a P2MR (BIP 360) script tree that an input is signed through. */
 enum class P2MRLeaf {
@@ -73,6 +75,12 @@ struct PSBTFillOptions {
      * is never completed through the Schnorr leaf, also not with a signature already in the PSBT.
      */
     bool pq_sunset{false};
+
+    /**
+     * The state of SHRINCS keys, for stateful signatures; without it, SHRINCS signatures are
+     * stateless. Not owned.
+     */
+    ShrincsStateKeeper* shrincs_keeper{nullptr};
 };
 
 } // namespace common

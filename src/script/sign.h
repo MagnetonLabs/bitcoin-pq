@@ -36,6 +36,24 @@ struct SignatureData;
 
 using common::P2MRLeaf;
 
+/**
+ * Keeps the state of a signer's SHRINCS keys: which one-time key each stateful signature uses.
+ * Without one, a signer makes stateless SHRINCS signatures only.
+ */
+class ShrincsStateKeeper
+{
+public:
+    virtual ~ShrincsStateKeeper() = default;
+    /**
+     * The one-time key for a signature of `sighash` by `pubkey`, recorded as used, on the disk,
+     * before this returns; `index` is nothing for the stateless path. With a `limit`, a one-time
+     * key past it, and the stateless path, are refused. Returns false if no signature may be made.
+     */
+    virtual bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) = 0;
+    //! Called once a signature exists, before it leaves the signer.
+    virtual void SignatureMade() {}
+};
+
 struct SignOptions {
     int sighash_type{SIGHASH_DEFAULT};
     //! Whether the P2MR rules apply to the next block. If so, inputs that spend a P2MR output are
@@ -46,6 +64,10 @@ struct SignOptions {
     //! leaf of the other kind: the two differ by 7,794 bytes of witness, and whoever set the fee
     //! of the transaction counted on this one.
     P2MRLeaf p2mr_leaf{P2MRLeaf::SCHNORR};
+    //! The state of SHRINCS keys, for stateful signatures. Not owned.
+    ShrincsStateKeeper* shrincs_keeper{nullptr};
+    //! The last one-time key a signature of a SHRINCS key may use (its fee was set for it).
+    std::map<ShrincsPubKey, uint64_t> shrincs_limits;
 };
 
 /** The flags a signer checks an input against: the standard ones, with the P2MR rules if it signs

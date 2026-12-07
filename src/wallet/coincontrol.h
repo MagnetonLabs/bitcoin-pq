@@ -121,6 +121,11 @@ public:
     //! The rules for the next block that the transaction is made and signed under. CreateTransaction
     //! reads them if the caller has not; nothing below it asks the chain again.
     std::optional<PQRules> m_pq_rules;
+    //! Whether the transaction is signed under the same hold of cs_wallet in which it is made. Only
+    //! then are SHRINCS inputs sized for the one-time keys the wallet's state gives next (several
+    //! inputs of one key: consecutive ones). Otherwise for the stateless path, which no signature
+    //! of the key can be larger than.
+    bool m_shrincs_size_from_state{false};
 
     CCoinControl();
 

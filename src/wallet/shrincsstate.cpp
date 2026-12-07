@@ -1,0 +1,348 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <wallet/shrincsstate.h>
+
+#include <hash.h>
+#include <logging.h>
+#include <serialize.h>
+#include <streams.h>
+#include <tinyformat.h>
+#include <util/fs_helpers.h>
+#include <util/strencodings.h>
+#include <util/string.h>
+#include <util/translation.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#ifndef WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace wallet {
+namespace {
+//! "SHRS", then a version byte.
+constexpr uint32_t FILE_MAGIC{0x53524853};
+constexpr uint8_t FILE_VERSION{1};
+//! No real state comes near this size: 48 + 8 bytes per key.
+constexpr uint64_t MAX_FILE_SIZE{64 << 20};
+
+struct FileContents {
+    uint256 instance_id;
+    ShrincsState::Mode mode{ShrincsState::Mode::STATEFUL};
+    std::string reason;
+    std::map<ShrincsPubKey, uint64_t> next;
+};
+
+std::vector<unsigned char> Serialize(const FileContents& contents)
+{
+    DataStream stream;
+    stream << FILE_MAGIC << FILE_VERSION << contents.instance_id << static_cast<uint8_t>(contents.mode) << contents.reason;
+    WriteCompactSize(stream, contents.next.size());
+    for (const auto& [pubkey, next] : contents.next) stream << pubkey << next;
+    HashWriter hasher;
+    hasher.write(std::as_bytes(std::span{stream}));
+    const uint256 checksum{hasher.GetSHA256()};
+    stream << checksum;
+    const auto bytes{std::as_bytes(std::span{stream})};
+    return {reinterpret_cast<const unsigned char*>(bytes.data()), reinterpret_cast<const unsigned char*>(bytes.data()) + bytes.size()};
+}
+
+//! The contents of a file, or nothing if it is missing, cannot be read, or is not a whole state.
+std::optional<FileContents> Read(const fs::path& file)
+{
+    FILE* f{fsbridge::fopen(file, "rb")};
+    if (!f) return std::nullopt;
+    std::vector<unsigned char> bytes;
+    unsigned char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        bytes.insert(bytes.end(), buf, buf + n);
+        if (bytes.size() > MAX_FILE_SIZE) break;
+    }
+    const bool error{ferror(f) != 0};
+    fclose(f);
+    if (error || bytes.size() > MAX_FILE_SIZE || bytes.size() < uint256::size()) return std::nullopt;
+
+    const std::span<const unsigned char> body{std::span{bytes}.first(bytes.size() - uint256::size())};
+    HashWriter hasher;
+    hasher.write(std::as_bytes(body));
+    const uint256 checksum{hasher.GetSHA256()};
+    if (!std::ranges::equal(checksum, std::span{bytes}.last(uint256::size()))) return std::nullopt;
+
+    try {
+        DataStream stream{body};
+        uint32_t magic;
+        uint8_t version, mode;
+        FileContents contents;
+        stream >> magic >> version >> contents.instance_id >> mode >> contents.reason;
+        if (magic != FILE_MAGIC || version != FILE_VERSION || mode > static_cast<uint8_t>(ShrincsState::Mode::STATELESS_ONLY)) return std::nullopt;
+        contents.mode = static_cast<ShrincsState::Mode>(mode);
+        const uint64_t count{ReadCompactSize(stream)};
+        for (uint64_t i{0}; i < count; ++i) {
+            ShrincsPubKey pubkey;
+            uint64_t next;
+            stream >> pubkey >> next;
+            if (next > SHRINCS_ONE_TIME_KEYS || !contents.next.emplace(pubkey, next).second) return std::nullopt;
+        }
+        if (!stream.empty()) return std::nullopt;
+        return contents;
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+}
+
+//! Flush a directory, so that a rename in it is on the disk. On macOS fsync() leaves the data in
+//! the drive's cache; F_FULLFSYNC asks the drive to write it out.
+bool DirectoryFullCommit(const fs::path& dir)
+{
+#ifndef WIN32
+    const int fd{open(dir.utf8string().c_str(), O_RDONLY)};
+    if (fd < 0) return false;
+    int ret{-1};
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    ret = fcntl(fd, F_FULLFSYNC, 0);
+#endif
+    if (ret == -1) ret = fsync(fd);
+    close(fd);
+    return ret == 0;
+#else
+    return true;
+#endif
+}
+
+fs::path TempFile(const fs::path& file)
+{
+    fs::path tmp{file};
+    tmp += ".new";
+    return tmp;
+}
+
+//! The first half of writing `contents` to `file` as one step: the temporary file, flushed.
+bool WriteTemp(const fs::path& file, const FileContents& contents)
+{
+    const std::vector<unsigned char> bytes{Serialize(contents)};
+    const fs::path tmp{TempFile(file)};
+    FILE* f{fsbridge::fopen(tmp, "wb")};
+    if (!f) {
+        LogError("SHRINCS state: cannot open %s: %s", fs::PathToString(tmp), SysErrorString(errno));
+        return false;
+    }
+    const bool written{fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && FileCommit(f)};
+    if (fclose(f) != 0 || !written) {
+        LogError("SHRINCS state: cannot write %s", fs::PathToString(tmp));
+        return false;
+    }
+    return true;
+}
+
+//! The second half: the temporary file renamed over `file`, and the directory flushed.
+bool CommitTemp(const fs::path& file)
+{
+    if (!RenameOver(TempFile(file), file)) {
+        LogError("SHRINCS state: cannot rename %s to %s", fs::PathToString(TempFile(file)), fs::PathToString(file));
+        return false;
+    }
+    if (!DirectoryFullCommit(file.parent_path())) {
+        LogError("SHRINCS state: cannot flush the directory %s", fs::PathToString(file.parent_path()));
+        return false;
+    }
+    return true;
+}
+
+const char* PointName(ShrincsCrashPoint point)
+{
+    switch (point) {
+    case ShrincsCrashPoint::BEFORE_WRITE: return "before_write";
+    case ShrincsCrashPoint::BEFORE_RENAME: return "before_rename";
+    case ShrincsCrashPoint::BEFORE_SIGN: return "before_sign";
+    case ShrincsCrashPoint::BEFORE_RELEASE: return "before_release";
+    }
+    assert(false);
+}
+} // namespace
+
+std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_view arg)
+{
+    const std::vector<std::string> parts{util::SplitString(arg, ':')};
+    if (parts.size() != 2) return std::nullopt;
+    const auto n{ToIntegral<int>(parts[1])};
+    if (!n || *n < 1) return std::nullopt;
+    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE}) {
+        if (parts[0] == PointName(point)) return std::make_pair(point, *n);
+    }
+    return std::nullopt;
+}
+
+fs::path ShrincsState::FileFor(const fs::path& database_file)
+{
+    fs::path file{database_file};
+    file += ".shrincs";
+    return file;
+}
+
+util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path& file, const uint256& instance_id)
+{
+    if (fs::exists(file)) {
+        return util::Error{Untranslated(strprintf("The SHRINCS state file %s exists already", fs::PathToString(file)))};
+    }
+    const FileContents contents{.instance_id = instance_id};
+    if (!WriteTemp(file, contents) || !CommitTemp(file)) {
+        return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
+    }
+    return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, Mode::STATEFUL, "", {})};
+}
+
+util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id)
+{
+    const uint256 id{instance_id.value_or(uint256{})};
+    const bool exists{fs::exists(file)};
+    const std::optional<FileContents> contents{exists ? Read(file) : std::nullopt};
+    std::string reason;
+    if (!exists) {
+        reason = "the SHRINCS state file is missing";
+    } else if (!contents) {
+        reason = "the SHRINCS state file cannot be read";
+    } else if (contents->mode == Mode::STATELESS_ONLY) {
+        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATELESS_ONLY, contents->reason, contents->next)};
+    } else if (!instance_id) {
+        reason = "the wallet database has no SHRINCS instance id, but a SHRINCS state file is there";
+    } else if (contents->instance_id != *instance_id) {
+        reason = "the SHRINCS state file is of another wallet instance";
+    } else {
+        return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATEFUL, "", contents->next)};
+    }
+    // Stateless-only, and written so: the state that was there is not trusted again.
+    LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
+    const FileContents stateless{.instance_id = id, .mode = Mode::STATELESS_ONLY, .reason = reason};
+    if (!WriteTemp(file, stateless) || !CommitTemp(file)) {
+        return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
+    }
+    return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, Mode::STATELESS_ONLY, reason, {})};
+}
+
+bool ShrincsState::WriteStatelessOnly(const fs::path& file, const std::string& reason)
+{
+    FileContents contents;
+    contents.mode = Mode::STATELESS_ONLY;
+    contents.reason = reason;
+    return WriteTemp(file, contents) && CommitTemp(file);
+}
+
+ShrincsState::Mode ShrincsState::GetMode() const
+{
+    LOCK(m_mutex);
+    return m_mode;
+}
+
+std::string ShrincsState::StatelessReason() const
+{
+    LOCK(m_mutex);
+    return m_reason;
+}
+
+std::optional<uint64_t> ShrincsState::NextIndex(const ShrincsPubKey& pubkey) const
+{
+    LOCK(m_mutex);
+    if (m_mode != Mode::STATEFUL) return std::nullopt;
+    const auto it{m_next.find(pubkey)};
+    const uint64_t next{it == m_next.end() ? 0 : it->second};
+    if (next >= SHRINCS_ONE_TIME_KEYS) return std::nullopt;
+    return next;
+}
+
+std::map<ShrincsPubKey, uint64_t> ShrincsState::NextIndexes() const
+{
+    LOCK(m_mutex);
+    return m_next;
+}
+
+bool ShrincsState::SetStatelessOnly(const std::string& reason)
+{
+    LOCK(m_mutex);
+    if (m_mode == Mode::STATELESS_ONLY) return true;
+    LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
+    m_mode = Mode::STATELESS_ONLY;
+    m_reason = reason;
+    return WriteLocked(/*signing=*/false);
+}
+
+bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
+{
+    std::string reason;
+    {
+        LOCK(m_mutex);
+        if (m_mode != Mode::STATEFUL) return false;
+        const auto it{m_next.find(pubkey)};
+        const uint64_t next{it == m_next.end() ? 0 : it->second};
+        if (index < next) return false;
+        reason = strprintf("a signature with one-time key %u of the SHRINCS key %s is on the chain or in the mempool, and this wallet did not make it (its next one-time key is %u)", index, HexStr(pubkey.Bytes()).substr(0, 16), next);
+    }
+    SetStatelessOnly(reason);
+    return true;
+}
+
+bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+{
+    LOCK(m_mutex);
+    index.reset();
+    // The same message again: the same one-time key gives the same signature.
+    if (const auto it{m_signed.find({pubkey, sighash})}; it != m_signed.end()) {
+        if (limit && it->second > *limit) return false;
+        index = it->second;
+        return true;
+    }
+    const auto it{m_next.find(pubkey)};
+    const uint64_t next{it == m_next.end() ? 0 : it->second};
+    if (m_mode != Mode::STATEFUL || next >= SHRINCS_ONE_TIME_KEYS) {
+        // The stateless path is larger than any one-time key that a limit can name.
+        return !limit;
+    }
+    if (limit && next > *limit) return false;
+
+    MaybeCrash(ShrincsCrashPoint::BEFORE_WRITE);
+    // The one-time key counts as used from here on, also if the write fails: the file may hold
+    // the new state or the old one, and either is safe while no signature with this key exists.
+    m_next[pubkey] = next + 1;
+    if (!WriteLocked(/*signing=*/true)) return false;
+    MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
+    m_signed.emplace(std::make_pair(pubkey, sighash), next);
+    index = next;
+    return true;
+}
+
+void ShrincsState::SignatureMade()
+{
+    LOCK(m_mutex);
+    MaybeCrash(ShrincsCrashPoint::BEFORE_RELEASE);
+}
+
+void ShrincsState::SetCrashPoint(ShrincsCrashPoint point, int n)
+{
+    LOCK(m_mutex);
+    m_crash_point = point;
+    m_crash_countdown = n;
+}
+
+bool ShrincsState::WriteLocked(bool signing)
+{
+    AssertLockHeld(m_mutex);
+    const FileContents contents{.instance_id = m_instance_id, .mode = m_mode, .reason = m_reason, .next = m_next};
+    if (!WriteTemp(m_file, contents)) return false;
+    if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
+    return CommitTemp(m_file);
+}
+
+void ShrincsState::MaybeCrash(ShrincsCrashPoint point)
+{
+    AssertLockHeld(m_mutex);
+    if (m_crash_point != point || --m_crash_countdown > 0) return;
+    LogError("Simulating a crash at the SHRINCS signing point %s. Goodbye.", PointName(point));
+    std::_Exit(EXIT_SUCCESS);
+}
+
+} // namespace wallet

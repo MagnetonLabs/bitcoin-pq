@@ -1123,6 +1123,9 @@ static RPCMethod bumpfee_helper(std::string method_name)
 
     // The replacement is made and signed under one reading of the rules for the next block.
     coin_control.m_pq_rules = pwallet->GetPQRules();
+    // bumpfee signs the replacement under this hold of cs_wallet: its SHRINCS inputs are sized for
+    // the one-time keys the state gives next. A PSBT is signed later: sized for the stateless path.
+    coin_control.m_shrincs_size_from_state = !want_psbt;
 
     std::vector<bilingual_str> errors;
     CAmount old_fee;
@@ -1483,6 +1486,9 @@ RPCMethod sendall()
             // The transaction is made and signed under one reading of the rules for the next block.
             const PQRules rules{pwallet->GetPQRules()};
             coin_control.m_pq_rules = rules;
+            // It is signed under this hold of cs_wallet too: its SHRINCS inputs are sized for the
+            // one-time keys the state gives next.
+            coin_control.m_shrincs_size_from_state = true;
 
             // sendall does not go through CreateTransaction, which refuses such an output for the
             // other commands.

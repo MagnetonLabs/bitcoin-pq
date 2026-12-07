@@ -1564,6 +1564,17 @@ void DescriptorScriptPubKeyMan::WriteDescriptor()
     }
 }
 
+bool DescriptorScriptPubKeyMan::HasShrincsPubKey(const ShrincsPubKey& pubkey) const
+{
+    LOCK(cs_desc_man);
+    for (const auto& [_, pubkeys] : m_wallet_descriptor.cache.GetCachedShrincsPubKeys()) {
+        for (const auto& [_, cached] : pubkeys) {
+            if (cached == pubkey) return true;
+        }
+    }
+    return false;
+}
+
 WalletDescriptor DescriptorScriptPubKeyMan::GetWalletDescriptor() const
 {
     return m_wallet_descriptor;

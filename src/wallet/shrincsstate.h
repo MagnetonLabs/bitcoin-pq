@@ -1,0 +1,125 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_WALLET_SHRINCSSTATE_H
+#define BITCOIN_WALLET_SHRINCSSTATE_H
+
+#include <script/sign.h>
+#include <shrincskey.h>
+#include <sync.h>
+#include <uint256.h>
+#include <util/fs.h>
+#include <util/result.h>
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace wallet {
+
+/** The points of a signature at which -testshrincscrash stops the process (regtest only). */
+enum class ShrincsCrashPoint : uint8_t {
+    BEFORE_WRITE,   //!< The wallet has decided to sign; the state file is not touched yet.
+    BEFORE_RENAME,  //!< The new state is in the temporary file, flushed; the state file is the old one.
+    BEFORE_SIGN,    //!< The new state file is in place and flushed; no signature exists yet.
+    BEFORE_RELEASE, //!< The signature exists in memory; it has not left the signer.
+};
+
+/** "<point>:<n>": stop at the n-th time (n >= 1) a signature reaches the point. Points:
+ *  before_write, before_rename, before_sign, before_release. */
+std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_view arg);
+
+/**
+ * The signing state of a wallet's SHRINCS keys: for each key that has signed, the next one-time key
+ * to use, and whether the wallet may sign statefully at all.
+ *
+ * It lives in a file of its own beside the wallet's database, not in the database, and the copy in
+ * memory is the one that counts while the wallet is loaded. Every change is written to a temporary
+ * file, flushed to the disk (F_FULLFSYNC on macOS), renamed over the state file, and the directory
+ * is flushed, before the change takes effect. A file that is torn, unreadable, missing, or of
+ * another wallet instance makes the wallet stateless-only, for good.
+ *
+ * A one-time key is used only after the state that records it as used is on the disk: Reserve()
+ * writes first, and only then gives the index to the signer.
+ */
+class ShrincsState final : public ShrincsStateKeeper
+{
+public:
+    enum class Mode : uint8_t {
+        STATEFUL = 0,
+        STATELESS_ONLY = 1,
+    };
+
+    //! The state file of the wallet whose database file is `database_file`.
+    static fs::path FileFor(const fs::path& database_file);
+
+    /** A new state for a new wallet instance, written to `file`. Fails if a file is there already
+     *  or the file cannot be written. */
+    static util::Result<std::unique_ptr<ShrincsState>> Create(const fs::path& file, const uint256& instance_id);
+
+    /**
+     * The state in `file`, of the wallet instance whose database holds `instance_id` (nothing if
+     * the database holds none). Stateless-only, and written so, if the file is missing, cannot be
+     * read, fails its checksum, or has another instance id. Fails only if a stateless-only state
+     * that it has to write cannot be written.
+     */
+    static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id);
+
+    /** Write a stateless-only state to `file` for a wallet that has not been loaded yet (one that
+     *  restorewallet has just copied). */
+    static bool WriteStatelessOnly(const fs::path& file, const std::string& reason);
+
+    Mode GetMode() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    std::string StatelessReason() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    const uint256& InstanceId() const { return m_instance_id; }
+    const fs::path& File() const { return m_file; }
+
+    //! The one-time key the next signature of `pubkey` will use; nothing for the stateless path.
+    std::optional<uint64_t> NextIndex(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    //! The next index of every key that has signed.
+    std::map<ShrincsPubKey, uint64_t> NextIndexes() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    /** Make the state stateless-only for good, and write it. The memory copy is stateless-only even
+     *  if the write fails; then this returns false. */
+    bool SetStatelessOnly(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    /** A stateful signature of `pubkey` with one-time key `index` was seen on the chain or in the
+     *  mempool. If this state would still give that one-time key (or a later one) out, another copy
+     *  of the wallet has signed: stateless-only. Returns true if that happened now. */
+    bool SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void SignatureMade() override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    //! Stop the process at a point of a later signature (-testshrincscrash).
+    void SetCrashPoint(ShrincsCrashPoint point, int n) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+private:
+    ShrincsState(fs::path file, const uint256& instance_id, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)
+        : m_file{std::move(file)}, m_instance_id{instance_id}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
+
+    //! Write the state; with `signing`, stop at the crash points of a write.
+    bool WriteLocked(bool signing) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void MaybeCrash(ShrincsCrashPoint point) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+
+    mutable Mutex m_mutex;
+    const fs::path m_file;
+    const uint256 m_instance_id;
+    Mode m_mode GUARDED_BY(m_mutex){Mode::STATEFUL};
+    std::string m_reason GUARDED_BY(m_mutex);
+    std::map<ShrincsPubKey, uint64_t> m_next GUARDED_BY(m_mutex);
+    //! The one-time key each (key, message) was signed with in this process: signing the same
+    //! message again with the same one-time key gives the same signature, and uses no other key.
+    std::map<std::pair<ShrincsPubKey, uint256>, uint64_t> m_signed GUARDED_BY(m_mutex);
+    std::optional<ShrincsCrashPoint> m_crash_point GUARDED_BY(m_mutex);
+    int m_crash_countdown GUARDED_BY(m_mutex){0};
+};
+
+} // namespace wallet
+
+#endif // BITCOIN_WALLET_SHRINCSSTATE_H

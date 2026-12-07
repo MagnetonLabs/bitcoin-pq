@@ -135,9 +135,16 @@ bool MutableTransactionSignatureCreator::CreateShrincsSig(const SigningProvider&
     if (!hash.has_value()) return false;
 
     // Without a keeper of the state of the key's one-time keys, only the stateless path is safe.
+    // With one, the one-time key is recorded as used before the signature is made.
+    std::optional<uint64_t> index;
+    if (m_options.shrincs_keeper) {
+        const auto limit{m_options.shrincs_limits.find(pubkey)};
+        if (!m_options.shrincs_keeper->Reserve(pubkey, *hash, limit == m_options.shrincs_limits.end() ? std::nullopt : std::optional{limit->second}, index)) return false;
+    }
     std::vector<unsigned char> signature;
-    if (!key.SignWithIndex(*hash, /*index=*/std::nullopt, signature)) return false;
+    if (!key.SignWithIndex(*hash, index, signature)) return false;
     if (m_options.sighash_type) signature.push_back(m_options.sighash_type);
+    if (m_options.shrincs_keeper) m_options.shrincs_keeper->SignatureMade();
     sig = std::move(signature);
     return true;
 }

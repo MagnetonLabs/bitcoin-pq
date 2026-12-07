@@ -235,7 +235,8 @@ struct Descriptor {
     virtual std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const { return {}; }
 
     /** The size of a satisfaction of a P2MR (BIP 360) output through a shrincs() leaf, in weight
-     *  units, when the signature of a leaf's key has the size that sig_size gives for that key.
+     *  units, when the signature of a leaf's key has the size that sig_size gives for that key
+     *  (the witness element: with a hash type byte if the signer adds one).
      *  The size of a SHRINCS signature depends on the one-time key it is made with (see
      *  ShrincsSignatureSize), which only the signer's state knows. sig_size is called once for
      *  each shrincs() leaf, in the order of the leaves; the largest witness is returned.

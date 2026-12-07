@@ -513,6 +513,11 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
 
         fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
         wallet_file_copied = true;
+        // A backup holds no state of SHRINCS keys that can be trusted: the wallet it was taken
+        // from may have signed since. The restored wallet signs with the stateless path only.
+        if (!ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
+            throw std::runtime_error("cannot write the SHRINCS state file");
+        }
 
         if (load_after_restore) {
             wallet = LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
@@ -526,6 +531,7 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     // Remove created wallet path only when loading fails
     if (load_after_restore && !wallet) {
         if (wallet_file_copied) fs::remove(wallet_file);
+        fs::remove(ShrincsState::FileFor(wallet_file));
         // Clean up the parent directory if we created it during restoration.
         // As we have created it, it must be empty after deleting the wallet file.
         if (created_parent_dir) {
@@ -1433,6 +1439,7 @@ void CWallet::RecursiveUpdateTxState(WalletBatch* batch, const Txid& tx_hash, co
 
 bool CWallet::SyncTransaction(const CTransactionRef& ptx, const SyncTxState& state, bool rescanning_old_block)
 {
+    CheckShrincsSignatures(*ptx);
     if (!AddToWalletIfInvolvingMe(ptx, state, rescanning_old_block))
         return false; // Not one of ours
 
@@ -2232,7 +2239,10 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     // SLH-DSA leaf.
     const PQRules rules{rules_in ? *rules_in : GetPQRules()};
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
-    const SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
+    SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
+    // Stateful SHRINCS signatures only through the state, which records each one-time key as used
+    // before it signs.
+    if (leaf == common::P2MRLeaf::SHRINCS) options.shrincs_keeper = m_shrincs_state.get();
     bool complete{false};
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
@@ -2250,6 +2260,93 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         complete = VerifyPQSunsetPhaseB(tx, coins, input_errors) && complete;
     }
     return complete;
+}
+
+fs::path CWallet::ShrincsStateFile() const
+{
+    if (m_database->Format() != "sqlite" || m_database->Filename().empty()) return {};
+    return ShrincsState::FileFor(fs::PathFromString(m_database->Filename()));
+}
+
+util::Result<void> CWallet::LoadShrincsState()
+{
+    const fs::path file{ShrincsStateFile()};
+    if (file.empty()) return {};
+    const std::optional<uint256> instance_id{WalletBatch(GetDatabase()).ReadShrincsInstance()};
+    if (!instance_id && !fs::exists(file)) return {};
+    auto state{ShrincsState::Load(file, instance_id)};
+    if (!state) return util::Error{util::ErrorString(state)};
+    m_shrincs_state = std::move(*state);
+    if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    WalletLogPrintf("SHRINCS state: %s%s\n", m_shrincs_state->GetMode() == ShrincsState::Mode::STATEFUL ? "stateful" : "stateless-only: ", m_shrincs_state->StatelessReason());
+    return {};
+}
+
+util::Result<void> CWallet::MakeShrincsStateful()
+{
+    AssertLockHeld(cs_wallet);
+    if (m_shrincs_state) return {};
+    const fs::path file{ShrincsStateFile()};
+    if (file.empty()) return util::Error{Untranslated("This wallet has no database file beside which a SHRINCS state file can be kept")};
+    if (fs::exists(file)) {
+        // A state file that this wallet did not make: not one to trust.
+        return LoadShrincsState();
+    }
+    // The id goes to the database first. A process that stops before the state file is written
+    // leaves an id without a file: stateless-only at the next load, which is safe.
+    const uint256 id{GetRandHash()};
+    if (!WalletBatch(GetDatabase()).WriteShrincsInstance(id)) return util::Error{Untranslated("Cannot write the SHRINCS instance id")};
+    auto state{ShrincsState::Create(file, id)};
+    if (!state) return util::Error{util::ErrorString(state)};
+    m_shrincs_state = std::move(*state);
+    if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    return {};
+}
+
+util::Result<void> CWallet::MakeShrincsStatelessOnly(const std::string& reason)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_shrincs_state) {
+        const fs::path file{ShrincsStateFile()};
+        // A wallet without a database file has no state to trust anyway.
+        if (file.empty()) return {};
+        if (!fs::exists(file) && !ShrincsState::WriteStatelessOnly(file, reason)) {
+            return util::Error{Untranslated("Cannot write the SHRINCS state file")};
+        }
+        if (auto res{LoadShrincsState()}; !res) return res;
+    }
+    if (!m_shrincs_state->SetStatelessOnly(reason)) return util::Error{Untranslated("Cannot write the SHRINCS state file")};
+    return {};
+}
+
+bool CWallet::IsMineShrincsKey(const ShrincsPubKey& pubkey) const
+{
+    AssertLockHeld(cs_wallet);
+    for (const auto& [_, spk_man] : m_spk_managers) {
+        const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man.get())};
+        if (desc_spk_man && desc_spk_man->HasShrincsPubKey(pubkey)) return true;
+    }
+    return false;
+}
+
+void CWallet::CheckShrincsSignatures(const CTransaction& tx)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_shrincs_state) return;
+    for (const CTxIn& txin : tx.vin) {
+        // A P2MR script path spend through a SHRINCS leaf: signature, leaf script, control block.
+        const auto& stack{txin.scriptWitness.stack};
+        if (stack.size() != 3) continue;
+        const auto& leaf{stack[1]};
+        if (leaf.size() != 2 + ShrincsPubKey::SIZE || leaf[0] != ShrincsPubKey::SIZE || leaf.back() != OP_CHECKSHRINCS) continue;
+        const std::optional<uint64_t> index{ShrincsOneTimeIndex(stack[0])};
+        if (!index) continue;
+        const ShrincsPubKey pubkey{std::span<const uint8_t, ShrincsPubKey::SIZE>{leaf.data() + 1, ShrincsPubKey::SIZE}};
+        if (!IsMineShrincsKey(pubkey)) continue;
+        if (m_shrincs_state->SignatureSeen(pubkey, *index)) {
+            WalletLogPrintf("SHRINCS: transaction %s has a signature with one-time key %u that this wallet did not make; stateless-only from now on\n", tx.GetHash().ToString(), *index);
+        }
+    }
 }
 
 util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) const
@@ -2309,6 +2406,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     options.p2mr_active = leaf.has_value();
     options.p2mr_leaf = leaf.value_or(m_p2mr_leaf);
+    options.shrincs_keeper = leaf == common::P2MRLeaf::SHRINCS ? m_shrincs_state.get() : nullptr;
     // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
@@ -3137,11 +3235,25 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
         wallet->m_default_change_type = parsed.value();
     }
 
+    if (const auto arg{args.GetArg("-testshrincscrash")}) {
+        if (args.GetChainType() != ChainType::REGTEST) {
+            error = Untranslated("-testshrincscrash is for regtest only");
+            return false;
+        }
+        wallet->m_shrincs_crash = ParseShrincsCrash(*arg);
+        if (!wallet->m_shrincs_crash) {
+            error = Untranslated(strprintf("Unknown -testshrincscrash value '%s'", *arg));
+            return false;
+        }
+    }
+
     if (const auto arg{args.GetArg("-p2mrspend")}) {
         if (*arg == "schnorr") {
             wallet->m_p2mr_leaf = common::P2MRLeaf::SCHNORR;
         } else if (*arg == "slhdsa") {
             wallet->m_p2mr_leaf = common::P2MRLeaf::SLHDSA;
+        } else if (*arg == "shrincs") {
+            wallet->m_p2mr_leaf = common::P2MRLeaf::SHRINCS;
         } else {
             error = Untranslated(strprintf("Unknown -p2mrspend value '%s'", *arg));
             return false;
@@ -3322,6 +3434,11 @@ std::shared_ptr<CWallet> CWallet::LoadExisting(WalletContext& context, const std
     auto nLoadWalletRet = walletInstance->PopulateWalletFromDB(error, warnings);
     bool rescan_required = nLoadWalletRet == DBErrors::NEED_RESCAN;
     if (nLoadWalletRet != DBErrors::LOAD_OK && nLoadWalletRet != DBErrors::NONCRITICAL_ERROR && !rescan_required) {
+        return nullptr;
+    }
+
+    if (auto res{walletInstance->LoadShrincsState()}; !res) {
+        error = util::ErrorString(res);
         return nullptr;
     }
 

@@ -202,12 +202,14 @@ BOOST_AUTO_TEST_CASE(satisfaction_size_by_one_time_key)
         })};
         BOOST_REQUIRE(weight);
         BOOST_CHECK_EQUAL(calls, 1U);
-        // The signature with a hash type byte, the leaf script of 50 bytes and a control block of
-        // 33 bytes, each with its length.
-        const int64_t sig{static_cast<int64_t>(ShrincsSignatureSize(index)) + 1};
+        // The signature element as sig_size gives it (here without a hash type byte), the leaf
+        // script of 50 bytes and a control block of 33 bytes, each with its length.
+        const int64_t sig{static_cast<int64_t>(ShrincsSignatureSize(index))};
         BOOST_CHECK_EQUAL(*weight, GetSizeOfCompactSize(sig) + sig + 1 + 50 + 1 + 33);
     }
-    BOOST_CHECK_EQUAL(*inferred->P2MRShrincsSatisfactionWeight([](const ShrincsPubKey&) { return ShrincsSignatureSize(0); }), 3 + 549 + 51 + 34);
+    BOOST_CHECK_EQUAL(*inferred->P2MRShrincsSatisfactionWeight([](const ShrincsPubKey&) { return ShrincsSignatureSize(0); }), 3 + 548 + 51 + 34);
+    // With a hash type byte.
+    BOOST_CHECK_EQUAL(*inferred->P2MRShrincsSatisfactionWeight([](const ShrincsPubKey&) { return ShrincsSignatureSize(0) + 1; }), 3 + 549 + 51 + 34);
     // The largest is the stateless signature.
     BOOST_CHECK_EQUAL(*inferred->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS), 3 + 5778 + 51 + 34);
     // The Schnorr leaf is sized without the SHRINCS leaf, and the other way round.
@@ -258,6 +260,72 @@ BOOST_AUTO_TEST_CASE(signs_through_the_leaf_that_is_asked_for)
         BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf}, errors));
         BOOST_CHECK(tx.vin[0].scriptWitness.stack == before);
     }
+}
+
+BOOST_AUTO_TEST_CASE(signs_with_the_one_time_key_the_keeper_gives)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+    const CTxOut utxo{COIN, scripts[0]};
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+
+    //! Gives the one-time keys 0, 1, ... in turn, and counts what it is told.
+    struct Keeper : ShrincsStateKeeper {
+        uint64_t next{0};
+        bool refuse{false};
+        int made{0};
+        std::vector<std::optional<uint64_t>> limits;
+        bool Reserve(const ShrincsPubKey&, const uint256&, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override
+        {
+            limits.push_back(limit);
+            if (refuse) return false;
+            index = next++;
+            return true;
+        }
+        void SignatureMade() override { ++made; }
+    } keeper;
+
+    // Two inputs of the same key: one-time keys 0 and 1, in the order of the inputs.
+    CMutableTransaction tx;
+    tx.version = 2;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 1});
+    tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{utxo, 1, false}}, {tx.vin[1].prevout, Coin{utxo, 1, false}}};
+    std::map<int, bilingual_str> errors;
+    const SignOptions options{.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_limits = {{pubkey, 7}}};
+    BOOST_REQUIRE(SignTransaction(tx, &provider, coins, options, errors));
+    BOOST_CHECK_EQUAL(keeper.next, 2U);
+    BOOST_CHECK_EQUAL(keeper.made, 2);
+    BOOST_CHECK(keeper.limits == (std::vector<std::optional<uint64_t>>{7, 7}));
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, {utxo, utxo}, /*force=*/true);
+    for (unsigned int n : {0U, 1U}) {
+        const auto& witness{tx.vin[n].scriptWitness.stack};
+        BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+        BOOST_CHECK_EQUAL(witness[0].size(), ShrincsSignatureSize(n));
+        BOOST_CHECK(ShrincsOneTimeIndex(witness[0]) == n);
+        const MutableTransactionSignatureChecker checker{&tx, n, utxo.nValue, txdata, MissingDataBehavior::FAIL};
+        BOOST_CHECK(VerifyScript(tx.vin[n].scriptSig, utxo.scriptPubKey, &tx.vin[n].scriptWitness, SignerScriptVerifyFlags(P2MRLeaf::SHRINCS), checker));
+    }
+    // Signed inputs are not signed again: no one-time key is asked for.
+    BOOST_REQUIRE(SignTransaction(tx, &provider, coins, options, errors));
+    BOOST_CHECK_EQUAL(keeper.next, 2U);
+
+    // A keeper that refuses: no signature at all.
+    CMutableTransaction refused{tx};
+    refused.vout[0].nValue -= 1;
+    refused.vin[0].scriptWitness.SetNull();
+    refused.vin[1].scriptWitness.SetNull();
+    keeper.refuse = true;
+    BOOST_CHECK(!SignTransaction(refused, &provider, coins, options, errors));
+    BOOST_CHECK(refused.vin[0].scriptWitness.IsNull());
+    BOOST_CHECK(refused.vin[1].scriptWitness.IsNull());
+    BOOST_CHECK_EQUAL(keeper.made, 2);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -773,9 +773,12 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
     }
     const CMutableTransaction& tx = *unsigned_tx;
     // p2mr_active only changes the result for an input that spends a P2MR output.
-    // With shrincs, also the rule of OP_CHECKSHRINCS, for a signer that signs through its leaf.
+    // With shrincs, also the rule of OP_CHECKSHRINCS, for a signer that signs through its leaf, and
+    // for a final witness through a SHRINCS leaf: without the rule its opcode is OP_SUCCESS129.
     script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
-    if (p2mr_active && shrincs) flags |= SCRIPT_VERIFY_SHRINCS;
+    const auto& stack{input.final_script_witness.stack};
+    const bool shrincs_witness{stack.size() == 3 && stack[1].size() == 2 + ShrincsPubKey::SIZE && stack[1][0] == ShrincsPubKey::SIZE && stack[1].back() == OP_CHECKSHRINCS};
+    if (p2mr_active && (shrincs || shrincs_witness)) flags |= SCRIPT_VERIFY_SHRINCS;
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
@@ -963,7 +966,7 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     if (txdata == nullptr) {
         sig_complete = ProduceSignature(provider, DUMMY_SIGNATURE_CREATOR, utxo.scriptPubKey, sigdata);
     } else {
-        MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf});
+        MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf, .shrincs_keeper = options.shrincs_keeper});
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
         const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
         // In Phase B of pqsunset a witness of the Schnorr leaf is refused, so a Schnorr signature in
