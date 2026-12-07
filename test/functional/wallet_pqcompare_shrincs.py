@@ -531,6 +531,38 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             row = self.measure("fix", f"state_file_alone_{variant}", s.w, res["txid"])
             assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
 
+    def test_two_copies_one_node(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        self.log.info("One key imported with shrincs_stateful into two wallets of one node: both stateless-only, no reuse")
+        master = ExtendedPrivateKey.from_seed(random.randbytes(32))
+        a = Signer(self, self.nodes[0], "same_a", master=master)
+        self.fund_many(a.w.getnewaddress("", "p2mr"), 4)
+        self.mine()
+        b = Signer(self, self.nodes[0], "same_b", master=master)
+        b.w.rescanblockchain()
+        assert_equal((a.state()["mode"], b.state()["mode"]), ("stateless-only", "stateless-only"))
+        self.copies_sign_stateless(a, b, dest)
+
+        self.log.info("A wallet directory copied to a second name and loaded beside the original: both stateless-only, no reuse")
+        s = Signer(self, self.nodes[0], "dircopy")
+        self.fund_many(s.w.getnewaddress("", "p2mr"), 4)
+        self.mine()
+        self.nodes[0].unloadwallet("dircopy")
+        shutil.copytree(s.wallet_dir(), Signer.dir_of(self.nodes[0], "dircopy_copy"))
+        self.nodes[0].loadwallet("dircopy")
+        self.nodes[0].loadwallet("dircopy_copy")
+        copy = Signer(self, self.nodes[0], "dircopy_copy", master=s.master, create=False)
+        assert_equal((s.state()["mode"], copy.state()["mode"]), ("stateless-only", "stateless-only"))
+        self.copies_sign_stateless(s, copy, dest)
+
+    def copies_sign_stateless(self, a, b, dest):
+        reuses_before = len(self.oracle.reuses)
+        x = self.coin(a.w)
+        y = self.coin(b.w, exclude={(x["txid"], x["vout"])})
+        signed = [self.signraw(a, x, dest), self.signraw(b, y, dest)]
+        assert_equal([[index for *_, index in shrincs_signatures(tx_from_hex(h))] for h in signed], [[None], [None]])
+        assert_equal(len(self.oracle.reuses), reuses_before)
+
     def test_keys_per_call(self):
         self.log.info("One-time keys used by sendtoaddress and sendall: one per input, none for a candidate that is dropped")
         s = Signer(self, self.nodes[0], "calls")
@@ -1030,6 +1062,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_keys_per_call()
         self.test_migrate_destination()
         self.test_state_file_rolled_back_alone()
+        self.test_two_copies_one_node()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()

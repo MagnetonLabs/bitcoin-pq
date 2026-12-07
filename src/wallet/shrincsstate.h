@@ -12,6 +12,7 @@
 #include <util/fs.h>
 #include <util/result.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace wallet {
 
@@ -93,11 +95,23 @@ public:
      *  of the wallet has signed: stateless-only. Returns true if that happened now. */
     bool SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
+    /**
+     * This state signs for `pubkeys` in this process. If another stateful state of this process
+     * has the same instance id or signs for one of the same keys, both become stateless-only, for
+     * good: two copies of one key signing statefully in one process would give out the same
+     * one-time keys. Nothing for a stateless-only state. Reserve() makes the same check for the
+     * key it signs with.
+     */
+    void Claim(const std::vector<ShrincsPubKey>& pubkeys) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void SignatureMade() override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     //! Stop the process at a point of a later signature (-testshrincscrash).
     void SetCrashPoint(ShrincsCrashPoint point, int n) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    ShrincsState(const ShrincsState&) = delete;
+    ShrincsState& operator=(const ShrincsState&) = delete;
+    ~ShrincsState();
 
 private:
     ShrincsState(fs::path file, const uint256& instance_id, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)

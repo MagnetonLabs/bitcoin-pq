@@ -318,6 +318,8 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
                 }
             }
         }
+        // The keys just derived are checked against the other stateful wallets of this process.
+        if (has_shrincs) wallet.ClaimShrincsKeys();
 
         result.pushKV("success", UniValue(true));
     } catch (const UniValue& e) {

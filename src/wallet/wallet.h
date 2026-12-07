@@ -725,6 +725,9 @@ public:
     /** The chain rule: a stateful signature of a key of this wallet, with a one-time key that the
      *  state would still give out, makes the wallet stateless-only. */
     void CheckShrincsSignatures(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Register this wallet's SHRINCS keys and instance with the other stateful wallets of this
+     *  process (ShrincsState::Claim). */
+    void ClaimShrincsKeys() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset: then the
      *  SLH-DSA leaf, whatever -p2mrspend says, because Phase B refuses the Schnorr leaf. Nothing

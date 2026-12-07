@@ -2285,6 +2285,7 @@ util::Result<void> CWallet::LoadShrincsState()
         for (const auto& [_, wtx] : mapWallet) {
             for (const auto& [_, tx] : wtx.GetTxs()) CheckShrincsSignatures(*tx);
         }
+        ClaimShrincsKeys();
     }
     WalletLogPrintf("SHRINCS state: %s%s\n", m_shrincs_state->GetMode() == ShrincsState::Mode::STATEFUL ? "stateful" : "stateless-only: ", m_shrincs_state->StatelessReason());
     return {};
@@ -2308,6 +2309,7 @@ util::Result<void> CWallet::MakeShrincsStateful()
     if (!state) return util::Error{util::ErrorString(state)};
     m_shrincs_state = std::move(*state);
     if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    ClaimShrincsKeys();
     return {};
 }
 
@@ -2335,6 +2337,20 @@ bool CWallet::IsMineShrincsKey(const ShrincsPubKey& pubkey) const
         if (desc_spk_man && desc_spk_man->HasShrincsPubKey(pubkey)) return true;
     }
     return false;
+}
+
+void CWallet::ClaimShrincsKeys()
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_shrincs_state) return;
+    std::vector<ShrincsPubKey> pubkeys;
+    for (const auto& [_, spk_man] : m_spk_managers) {
+        const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man.get())};
+        if (!desc_spk_man) continue;
+        const std::vector<ShrincsPubKey> keys{desc_spk_man->GetShrincsPubKeys()};
+        pubkeys.insert(pubkeys.end(), keys.begin(), keys.end());
+    }
+    m_shrincs_state->Claim(pubkeys);
 }
 
 void CWallet::CheckShrincsSignatures(const CTransaction& tx)
