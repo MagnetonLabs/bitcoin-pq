@@ -20,6 +20,7 @@ namespace common {
 enum class P2MRLeaf {
     SCHNORR, //!< <x-only public key> OP_CHECKSIG
     SLHDSA,  //!< <SLH-DSA public key> OP_CHECKSLHDSA
+    FNDSA,   //!< <Falcon-512 public key> OP_CHECKFNDSA (the pqfndsa deployment, regtest only)
 };
 
 enum class PSBTError {

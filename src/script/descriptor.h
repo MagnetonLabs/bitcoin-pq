@@ -5,6 +5,7 @@
 #ifndef BITCOIN_SCRIPT_DESCRIPTOR_H
 #define BITCOIN_SCRIPT_DESCRIPTOR_H
 
+#include <attributes.h>
 #include <common/types.h>
 #include <outputtype.h>
 #include <pqkey.h>
@@ -38,6 +39,8 @@ private:
     ExtPubKeyMap m_last_hardened_xpubs;
     /** Map key expression index -> map of (key derivation index -> SLH-DSA public key) */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> m_slhdsa_pubkeys;
+    /** Map key expression index -> map of (key derivation index -> Falcon-512 public key) */
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, FNDSAPubKey>> m_fndsa_pubkeys;
 
 public:
     /** Cache a parent xpub
@@ -103,6 +106,14 @@ public:
     bool GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, SLHDSAPubKey& pubkey) const;
     /** Retrieve all cached SLH-DSA public keys */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> GetCachedSLHDSAPubKeys() const;
+
+    /** Cache a Falcon-512 public key made at an index. As SLH-DSA keys, such keys cannot be derived
+     *  from public data, so a descriptor without private keys expands them from this cache only. */
+    void CacheFNDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, const FNDSAPubKey& pubkey);
+    /** Retrieve a cached Falcon-512 public key made at an index */
+    bool GetCachedFNDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, FNDSAPubKey& pubkey) const;
+    /** Retrieve all cached Falcon-512 public keys (897 bytes each, so not as a copy) */
+    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, FNDSAPubKey>>& GetCachedFNDSAPubKeys() const LIFETIMEBOUND { return m_fndsa_pubkeys; }
 
     /** Combine another DescriptorCache into this one.
      * Returns a cache containing the items from the other cache unknown to current cache

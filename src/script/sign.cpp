@@ -687,6 +687,8 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
 {
     const std::optional<P2MRLeaf> kind{creator.P2MRLeafToSign()};
     if (!kind) return false;
+    // Inputs are not signed through a Falcon-512 leaf yet.
+    if (*kind == P2MRLeaf::FNDSA) return false;
 
     // A Merkle root that came with sigdata says nothing: each leaf is checked against the output
     // below, and whoever passes a PSBT on must not be able to stop a signer with another root.
@@ -1188,9 +1190,11 @@ const BaseSignatureCreator& DummySignatureCreatorP2MR(P2MRLeaf leaf, bool max_si
 {
     static const DummySignatureCreator schnorr{32, 32, P2MRLeaf::SCHNORR}, schnorr_max{33, 32, P2MRLeaf::SCHNORR};
     static const DummySignatureCreator slhdsa{32, 32, P2MRLeaf::SLHDSA}, slhdsa_max{33, 32, P2MRLeaf::SLHDSA};
+    static const DummySignatureCreator fndsa{32, 32, P2MRLeaf::FNDSA}, fndsa_max{33, 32, P2MRLeaf::FNDSA};
     switch (leaf) {
     case P2MRLeaf::SCHNORR: return max_sig ? schnorr_max : schnorr;
     case P2MRLeaf::SLHDSA: return max_sig ? slhdsa_max : slhdsa;
+    case P2MRLeaf::FNDSA: return max_sig ? fndsa_max : fndsa;
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }

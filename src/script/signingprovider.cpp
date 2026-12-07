@@ -72,6 +72,16 @@ bool HidingSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOr
     if (m_hide_origin) return false;
     return m_provider->GetSLHDSAKeyOrigin(pubkey, info);
 }
+bool HidingSigningProvider::GetFNDSAKey(const FNDSAPubKey& pubkey, FNDSAKey& key) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetFNDSAKey(pubkey, key);
+}
+bool HidingSigningProvider::GetFNDSAKeyOrigin(const FNDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    if (m_hide_origin) return false;
+    return m_provider->GetFNDSAKeyOrigin(pubkey, info);
+}
 std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
     if (m_hide_origin) return {};
@@ -176,6 +186,9 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
     mr_trees.merge(b.mr_trees);
     slh_keys.merge(b.slh_keys);
     slh_origins.merge(b.slh_origins);
+    fndsa_pubkeys.merge(b.fndsa_pubkeys);
+    fndsa_keys.merge(b.fndsa_keys);
+    fndsa_origins.merge(b.fndsa_origins);
     return *this;
 }
 
@@ -190,6 +203,14 @@ bool FlatSigningProvider::GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& ke
 bool FlatSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const
 {
     return LookupHelper(slh_origins, pubkey, info);
+}
+bool FlatSigningProvider::GetFNDSAKey(const FNDSAPubKey& pubkey, FNDSAKey& key) const
+{
+    return LookupHelper(fndsa_keys, pubkey, key);
+}
+bool FlatSigningProvider::GetFNDSAKeyOrigin(const FNDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    return LookupHelper(fndsa_origins, pubkey, info);
 }
 
 std::optional<P2MRSpendData> BuildP2MRTree(const std::vector<std::tuple<int, std::vector<unsigned char>, int>>& leaves)
@@ -451,6 +472,22 @@ bool MultiSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOri
 {
     for (const auto& provider : m_providers) {
         if (provider->GetSLHDSAKeyOrigin(pubkey, info)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetFNDSAKey(const FNDSAPubKey& pubkey, FNDSAKey& key) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetFNDSAKey(pubkey, key)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetFNDSAKeyOrigin(const FNDSAPubKey& pubkey, KeyOriginInfo& info) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetFNDSAKeyOrigin(pubkey, info)) return true;
     }
     return false;
 }
