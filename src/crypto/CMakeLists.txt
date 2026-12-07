@@ -37,7 +37,7 @@ add_library(bitcoin_crypto_fndsa_sign STATIC EXCLUDE_FROM_ALL
   falcon/codec.cpp
   falcon/common.cpp
   falcon/fft.cpp
-  falcon/fpr.cpp
+  falcon/fpr_emu.cpp
   falcon/keygen.cpp
   falcon/rng.cpp
   falcon/shake.cpp

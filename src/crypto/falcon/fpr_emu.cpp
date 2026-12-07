@@ -1,7 +1,9 @@
 /*
  * bitcoin: taken from Reference_Implementation/falcon512/falcon512int/fpr.c of the Falcon round 3
  * package (https://falcon-sign.info/falcon-round3.zip), with tabs expanded to spaces and the changes
- * marked "bitcoin:". The package's notice follows.
+ * marked "bitcoin:". Renamed, so that the lint of circular dependencies does not take fpr.h, which
+ * inner.h includes, and this file, which includes inner.h, for one module. The package's notice
+ * follows.
  *
  * Floating-point operations.
  *
