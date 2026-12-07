@@ -701,7 +701,12 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         wallet = node.get_wallet_rpc("signet_wallet")
         backup = os.path.join(self.options.tmpdir, "signet_wallet.bak")
         wallet.backupwallet(backup)
-        node.restorewallet("signet_restored", backup)
+        # No log line, no state file and no database record: the load after the restore, and a
+        # load after it, find nothing to report.
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["SHRINCS"]):
+            node.restorewallet("signet_restored", backup)
+            node.unloadwallet("signet_restored")
+            node.loadwallet("signet_restored")
         restored = node.get_wallet_rpc("signet_restored")
         assert not state_file(node, "signet_restored").exists()
         assert "shrincs_signing" not in restored.getwalletinfo()

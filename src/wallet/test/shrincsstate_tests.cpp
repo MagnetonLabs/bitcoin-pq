@@ -6,6 +6,7 @@
 
 #include <wallet/db.h>
 #include <wallet/sqlite.h>
+#include <wallet/context.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
@@ -567,6 +568,47 @@ BOOST_AUTO_TEST_CASE(nothing_written_where_shrincs_cannot_be_active)
     LOCK(wallet.cs_wallet);
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("restored"));
     BOOST_CHECK(!wallet.ShrincsStatelessOnlyReason());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+struct ShrincsSignetSetup : public TestingSetup {
+    ShrincsSignetSetup() : TestingSetup{ChainType::SIGNET} {}
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(shrincsstate_tests_signet, ShrincsSignetSetup)
+
+BOOST_AUTO_TEST_CASE(restore_writes_nothing_where_shrincs_cannot_be_active)
+{
+    // A wallet restored where pqshrincs never activates gets no state file and no database
+    // record, as in v32.1.
+    BOOST_CHECK(!ShrincsCanBeActive());
+    m_args.ForceSetArg("-unsafesqlitesync", "1");
+    WalletContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    auto wallet{TestCreateWallet(context)};
+    BOOST_REQUIRE(wallet);
+    const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
+    BOOST_REQUIRE(wallet->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(wallet));
+
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto restored{RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings)};
+    BOOST_REQUIRE_MESSAGE(restored, error.original);
+    BOOST_CHECK(!fs::exists(ShrincsState::FileFor(fs::PathFromString(restored->GetDatabase().Filename()))));
+    {
+        WalletBatch batch{restored->GetDatabase()};
+        BOOST_CHECK(!batch.ReadShrincsStatelessOnly());
+        BOOST_CHECK(!batch.ReadShrincsInstance());
+    }
+    BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetShrincsState()) == nullptr);
+    BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
+    TestUnloadWallet(std::move(restored));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
