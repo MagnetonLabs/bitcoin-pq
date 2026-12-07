@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <consensus/amount.h>
+#include <crypto/shrincs.h>
 #include <crypto/slhdsa.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
@@ -31,6 +32,15 @@ struct ValidSLHDSASignature {
     std::array<uint8_t, slhdsa::SIGNATURE_SIZE> sig;
 };
 const ValidSLHDSASignature* g_valid_slhdsa;
+
+//! Valid SHRINCS signatures of one key: the first stateful one and a stateless one.
+struct ValidSHRINCSSignatures {
+    std::array<uint8_t, shrincs::SECRET_KEY_SIZE> sk;
+    std::array<uint8_t, shrincs::PUBLIC_KEY_SIZE> pk;
+    uint256 sighash{uint256::ONE};
+    std::array<std::vector<uint8_t>, 2> sigs;
+};
+const ValidSHRINCSSignatures* g_valid_shrincs;
 } // namespace
 
 void initialize_script_sigcache()
@@ -42,6 +52,16 @@ void initialize_script_sigcache()
     const bool signed_ok{slhdsa::Sign(valid.sighash, valid.sk, /*ctx=*/{}, /*addrnd=*/{}, valid.sig)};
     assert(signed_ok);
     g_valid_slhdsa = &valid;
+
+    static ValidSHRINCSSignatures valid_shrincs;
+    const std::array<uint8_t, shrincs::SEED_SIZE> seed{1, 2, 3};
+    const bool keygen_ok{shrincs::KeyGen(seed, shrincs::DEFAULT_STRUCTURE, valid_shrincs.sk, valid_shrincs.pk)};
+    assert(keygen_ok);
+    const bool stateful_ok{shrincs::SignWithCounter(valid_shrincs.sighash, valid_shrincs.sk, /*ctx=*/{}, /*counter=*/0, /*addrnd=*/{}, valid_shrincs.sigs[0])};
+    const bool stateless_ok{shrincs::SignWithCounter(valid_shrincs.sighash, valid_shrincs.sk, /*ctx=*/{}, /*counter=*/std::nullopt, /*addrnd=*/{}, valid_shrincs.sigs[1])};
+    assert(stateful_ok && stateless_ok);
+    assert(valid_shrincs.sigs[0].size() == shrincs::STATEFUL_SIGNATURE_SIZE_MIN && valid_shrincs.sigs[1].size() == shrincs::STATELESS_SIGNATURE_SIZE);
+    g_valid_shrincs = &valid_shrincs;
 }
 
 FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
@@ -91,5 +111,23 @@ FUZZ_TARGET(script_sigcache, .init = initialize_script_sigcache)
         std::vector<unsigned char> other{sig};
         other[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, other.size() - 1)] ^= 0x01;
         assert(caching_transaction_signature_checker.VerifySLHDSASignature(other, pub_key, sighash) == slhdsa::Verify(sighash, other, pub_key));
+    }
+    if (fuzzed_data_provider.ConsumeBool()) {
+        // The same for a valid SHRINCS signature, stateful or stateless.
+        std::vector<unsigned char> sig{g_valid_shrincs->sigs[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, g_valid_shrincs->sigs.size() - 1)]};
+        std::vector<unsigned char> pub_key{g_valid_shrincs->pk.begin(), g_valid_shrincs->pk.end()};
+        uint256 sighash{g_valid_shrincs->sighash};
+        if (fuzzed_data_provider.ConsumeBool()) sig[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, sig.size() - 1)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        if (fuzzed_data_provider.ConsumeBool()) pub_key[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, pub_key.size() - 1)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        if (fuzzed_data_provider.ConsumeBool()) sighash.data()[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, 31)] ^= fuzzed_data_provider.ConsumeIntegral<uint8_t>();
+        const bool valid{shrincs::Verify(sighash, sig, pub_key)};
+        for (int i{0}; i < 3; ++i) {
+            assert(caching_transaction_signature_checker.VerifySHRINCSSignature(sig, pub_key, sighash) == valid);
+        }
+        std::vector<unsigned char> other{sig};
+        other[fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, other.size() - 1)] ^= 0x01;
+        assert(caching_transaction_signature_checker.VerifySHRINCSSignature(other, pub_key, sighash) == shrincs::Verify(sighash, other, pub_key));
+        // An entry of the SHRINCS cache is never taken for an SLH-DSA signature of the same bytes.
+        assert(!caching_transaction_signature_checker.VerifySLHDSASignature(sig, pub_key, sighash));
     }
 }

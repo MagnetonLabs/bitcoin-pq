@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,16 @@ public:
     }
 
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        return m_fuzzed_data_provider.ConsumeBool();
+    }
+
+    bool CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        return m_fuzzed_data_provider.ConsumeBool();
+    }
+
+    bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
     {
         return m_fuzzed_data_provider.ConsumeBool();
     }
@@ -57,6 +68,17 @@ FUZZ_TARGET(signature_checker)
     const auto script_2{ConsumeScript(fuzzed_data_provider)};
     std::vector<std::vector<unsigned char>> stack;
     (void)EvalScript(stack, script_1, flags, FuzzedSignatureChecker(fuzzed_data_provider), sig_version, nullptr);
+    {
+        // The same script as a P2MR leaf, in which OP_CHECKSLHDSA and OP_CHECKSHRINCS are defined
+        // while their flags are set, as VerifyScript sets the execution data for one.
+        ScriptExecutionData execdata;
+        execdata.m_validation_weight_left = fuzzed_data_provider.ConsumeIntegralInRange<int64_t>(0, 4'000'000);
+        execdata.m_validation_weight_left_init = true;
+        execdata.m_slhdsa_active = (flags & SCRIPT_VERIFY_SLHDSA) != 0;
+        execdata.m_shrincs_active = (flags & SCRIPT_VERIFY_SHRINCS) != 0;
+        std::vector<std::vector<unsigned char>> leaf_stack;
+        (void)EvalScript(leaf_stack, script_1, flags, FuzzedSignatureChecker(fuzzed_data_provider), SigVersion::TAPSCRIPT, execdata, nullptr);
+    }
     if (!IsValidFlagCombination(flags)) {
         return;
     }

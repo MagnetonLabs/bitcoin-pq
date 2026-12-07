@@ -13,6 +13,7 @@
 #include <util/strencodings.h>
 #include <util/string.h>
 
+#include <cassert>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -101,13 +102,14 @@ const std::map<std::string, script_verify_flag_name> FLAG_NAMES = {
     {std::string("P2MR"), SCRIPT_VERIFY_P2MR},
     {std::string("SLHDSA"), SCRIPT_VERIFY_SLHDSA},
     {std::string("PQ_SUNSET"), SCRIPT_VERIFY_PQ_SUNSET},
+    {std::string("SHRINCS"), SCRIPT_VERIFY_SHRINCS},
 };
 
 std::vector<script_verify_flags> AllFlags()
 {
     std::vector<script_verify_flags> ret;
 
-    for (unsigned int i = 0; i < 1024; ++i) {
+    for (unsigned int i = 0; i < 2048; ++i) {
         script_verify_flags flag = 0;
         if (i & 1) flag |= SCRIPT_VERIFY_P2SH;
         if (i & 2) flag |= SCRIPT_VERIFY_DERSIG;
@@ -119,6 +121,7 @@ std::vector<script_verify_flags> AllFlags()
         if (i & 128) flag |= SCRIPT_VERIFY_P2MR;
         if (i & 256) flag |= SCRIPT_VERIFY_SLHDSA;
         if (i & 512) flag |= SCRIPT_VERIFY_PQ_SUNSET;
+        if (i & 1024) flag |= SCRIPT_VERIFY_SHRINCS;
 
         // SCRIPT_VERIFY_WITNESS requires SCRIPT_VERIFY_P2SH
         if (flag & SCRIPT_VERIFY_WITNESS && !(flag & SCRIPT_VERIFY_P2SH)) continue;
@@ -128,6 +131,8 @@ std::vector<script_verify_flags> AllFlags()
         if (flag & SCRIPT_VERIFY_P2MR && !(flag & SCRIPT_VERIFY_WITNESS)) continue;
         // SCRIPT_VERIFY_SLHDSA requires SCRIPT_VERIFY_P2MR
         if (flag & SCRIPT_VERIFY_SLHDSA && !(flag & SCRIPT_VERIFY_P2MR)) continue;
+        // SCRIPT_VERIFY_SHRINCS requires SCRIPT_VERIFY_P2MR
+        if (flag & SCRIPT_VERIFY_SHRINCS && !(flag & SCRIPT_VERIFY_P2MR)) continue;
 
         ret.push_back(flag);
     }
@@ -197,7 +202,14 @@ void Test(const std::string& str)
     }
 }
 
-void test_init() {}
+void test_init()
+{
+    // Every flag that ALL_FLAGS combines has a name in FLAG_NAMES, so that a test can name it.
+    script_verify_flags enumerated{0}, named{0};
+    for (const auto flags : ALL_FLAGS) enumerated |= flags;
+    for (const auto& [name, flag] : FLAG_NAMES) named |= flag;
+    assert(enumerated == named);
+}
 
 FUZZ_TARGET(script_assets_test_minimizer, .init = test_init, .hidden = true)
 {
