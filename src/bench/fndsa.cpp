@@ -7,6 +7,9 @@
 #include <crypto/fndsa.h>
 #include <crypto/fndsa_sign.h>
 #include <crypto/sha3.h>
+#include <key.h>
+#include <pqkey.h>
+#include <uint256.h>
 
 #include <array>
 #include <cassert>
@@ -102,6 +105,71 @@ static void FNDSASign(benchmark::Bench& bench)
     assert(fndsa::Verify(msg, sig, pk));
 }
 
+/** The private key of a BIP 32 child, a different one for each counter value. */
+static CKey ChildKey(uint64_t& counter)
+{
+    std::array<unsigned char, 32> bytes;
+    CKey key;
+    do {
+        NextBytes(counter, bytes);
+        key.Set(bytes.begin(), bytes.end(), /*fCompressedIn=*/true);
+    } while (!key.IsValid());
+    return key;
+}
+
+/**
+ * What the wallet does to have a Falcon-512 key: FNDSAKey::FromBIP32Child, i.e. HMAC-SHA512 of the
+ * child's private key and key generation from its first 48 bytes, keeping the secret key in locked
+ * memory. A different child in every iteration. The wallet does this for each key of its key pool
+ * and again, for the key of each input, when it signs.
+ */
+static void FNDSAKeyDerive(benchmark::Bench& bench)
+{
+    uint64_t counter{0};
+    bench.unit("key").run([&] {
+        const FNDSAKey key{FNDSAKey::FromBIP32Child(ChildKey(counter))};
+        assert(key.IsValid());
+    });
+}
+
+/**
+ * FNDSAKey::Sign with a key that is held: the nonce and the sampler seed from GetStrongRandBytes,
+ * then signing from the encoded secret key. What signing costs if the secret key is stored.
+ */
+static void FNDSAKeySign(benchmark::Bench& bench)
+{
+    uint64_t counter{0};
+    const FNDSAKey key{FNDSAKey::FromBIP32Child(ChildKey(counter))};
+    uint256 sighash;
+    std::vector<unsigned char> sig;
+    bench.unit("signature").run([&] {
+        NextBytes(counter, sighash);
+        const bool ok{key.Sign(sighash, sig)};
+        assert(ok);
+    });
+    assert(fndsa::Verify(sighash, sig, key.GetPubKey().Bytes()));
+}
+
+/**
+ * Deriving the key and signing with it, as the wallet does for each input (the secret key is not
+ * stored): FNDSAKeyDerive and FNDSAKeySign together.
+ */
+static void FNDSAKeyDeriveAndSign(benchmark::Bench& bench)
+{
+    uint64_t counter{0};
+    uint256 sighash;
+    std::vector<unsigned char> sig;
+    bench.unit("signature").run([&] {
+        const FNDSAKey key{FNDSAKey::FromBIP32Child(ChildKey(counter))};
+        NextBytes(counter, sighash);
+        const bool ok{key.Sign(sighash, sig)};
+        assert(ok);
+    });
+}
+
 BENCHMARK(FNDSAKeyGen);
 BENCHMARK(FNDSASign);
 BENCHMARK(FNDSAVerify);
+BENCHMARK(FNDSAKeyDerive);
+BENCHMARK(FNDSAKeySign);
+BENCHMARK(FNDSAKeyDeriveAndSign);
