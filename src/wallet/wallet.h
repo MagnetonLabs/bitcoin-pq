@@ -153,6 +153,10 @@ inline constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
 //! pqsunset deployment, for an output that the rule refuses, for change, or for an address.
 inline constexpr std::string_view PQSUNSET_OUTPUT_ERROR{"This output type is not allowed after Phase A of the pqsunset deployment"};
 inline constexpr std::string_view PQSUNSET_CHANGE_ERROR{"Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
+//! Until the pqmldsa deployment is active, OP_CHECKMLDSA is OP_SUCCESS: an output whose tree has an
+//! ML-DSA leaf can be spent by anyone through that leaf.
+inline constexpr std::string_view MLDSA_ADDRESS_ERROR{"No address with an ML-DSA leaf before the pqmldsa deployment is active for the next block: until then OP_CHECKMLDSA is OP_SUCCESS, and anyone can spend from such an address"};
+inline constexpr std::string_view MLDSA_IMPORT_ERROR{"Cannot import a descriptor with an ML-DSA leaf before the pqmldsa deployment is active for the next block: until then OP_CHECKMLDSA is OP_SUCCESS, and anyone can spend from its addresses"};
 inline constexpr std::string_view PQSUNSET_ADDRESS_ERROR{"Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
 //! The error of a wallet that is asked, while the next block is in Phase B of the pqsunset
 //! deployment, to spend a coin outside P2MR, or to move such coins with migratetop2mr.
@@ -863,6 +867,9 @@ public:
      *  wallet may give one. GetNewDestination and GetNewChangeDestination refuse such an address
      *  with this error, for every caller. */
     std::optional<std::string_view> PQSunsetAddressError(OutputType type, bool internal) const;
+    /** MLDSA_ADDRESS_ERROR if the descriptor that gives out addresses of this type has a P2MR leaf
+     *  with OP_CHECKMLDSA and the pqmldsa deployment is not active for the next block. */
+    std::optional<std::string_view> MLDSAAddressError(OutputType type, bool internal) const;
 
     bool IsMine(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMine(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

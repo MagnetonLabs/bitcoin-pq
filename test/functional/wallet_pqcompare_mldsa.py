@@ -8,7 +8,8 @@ The wallets import the descriptors mr({pk(KEY),mldsa(KEY)}) for receiving and fo
 Schnorr keys are at m/360h/1h/0h/<0 or 1>/i, the ML-DSA-44 keys are made from the hardened child i
 of m/360h/1h/2h/<0h or 1h> (test_framework.mldsa.derive_from_bip32_child). Nodes 0 and 1 are
 started with -p2mrspend=mldsa and the pqmldsa deployment active; node 2 with -p2mrspend=mldsa and
-the deployment off. Every transaction is built, funded and signed by a wallet through its RPCs,
+the deployment off: there the wallet imports no descriptor with an ML-DSA leaf, gives out no address
+of one, and neither signs nor sets a fee through the leaf. Every transaction is built, funded and signed by a wallet through its RPCs,
 pays at least 10 sat/vB of its actual size, and is mined; its numbers are read from the node.
 
 Rows of the comparison matrix:
@@ -69,6 +70,8 @@ STANDALONE = {"size": 3873, "stripped_size": 94, "weight": 4155, "vsize": 1039, 
 SEQUENCE = 0xfffffffd
 GATE_ERROR = "-p2mrspend=mldsa: the pqmldsa deployment is not active for the next block, and the wallet neither signs through the ML-DSA leaf nor sets a fee for it until it is"
 KEYPOOL_SIZE = 1000
+ADDRESS_ERROR = "No address with an ML-DSA leaf before the pqmldsa deployment is active for the next block: until then OP_CHECKMLDSA is OP_SUCCESS, and anyone can spend from such an address"
+IMPORT_ERROR = "Cannot import a descriptor with an ML-DSA leaf before the pqmldsa deployment is active for the next block: until then OP_CHECKMLDSA is OP_SUCCESS, and anyone can spend from its addresses"
 PQ_IDENTIFIER = b"bitcoin-pq".hex()
 PQ_OUT_MLDSA_DERIVATION = 2
 
@@ -77,6 +80,7 @@ class MLDSAKeys:
     """The keys of a wallet's P2MR addresses, derived by the test from the master key."""
 
     def __init__(self, seed):
+        self.seed = seed
         self.master = ExtendedPrivateKey.from_seed(seed)
         self.xprv = self.master.to_string()
         self.fingerprint = self.master._fingerprint().hex()
@@ -185,18 +189,37 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         return sent["txid"]
 
     def test_gate(self):
-        self.log.info("Without the pqmldsa deployment the wallet refuses to sign or set a fee through the ML-DSA leaf")
-        node = self.nodes[2]
+        self.log.info("Without the pqmldsa deployment the wallet hands out no ML-DSA address, imports no ML-DSA descriptor, and neither signs nor sets a fee through the leaf")
+        node, active = self.nodes[2], self.nodes[0]
         assert_equal(node.getdeploymentinfo()["deployments"]["pq"]["active"], True)
         assert "pqmldsa" not in node.getdeploymentinfo()["deployments"]
-        wallet, _ = self.make_wallet(node, "gate", b"\x02" * 32)
-        address = wallet.getnewaddress("", "p2mr")
-        default = node.get_wallet_rpc(self.default_wallet_name)
-        txid = default.sendtoaddress(address, 1)
-        self.generate(node, 1)
-        (coin,) = [{"txid": u["txid"], "vout": u["vout"]} for u in wallet.listunspent() if u["txid"] == txid]
-        destination = self.payee.getnewaddress("", "p2mr")
+        keys = MLDSAKeys(b"\x02" * 32)
 
+        # Until OP_CHECKMLDSA is defined, anyone can spend from an address with an ML-DSA leaf:
+        # the descriptors are not imported.
+        node.createwallet("gate_import")
+        refused = node.get_wallet_rpc("gate_import")
+        res = refused.importdescriptors([{"desc": keys.descriptor(internal), "active": True, "internal": internal, "timestamp": "now", "range": [0, 0]} for internal in (False, True)])
+        assert_equal([r["success"] for r in res], [False, False])
+        assert_equal({r["error"]["message"] for r in res}, {IMPORT_ERROR})
+        assert not [d for d in refused.listdescriptors()["descriptors"] if d["desc"].startswith("mr(")]
+
+        # A wallet that has them already (here a backup of a wallet made where the deployment is
+        # active) gives out none of their addresses, for receiving or for change.
+        wallet, _ = self.make_wallet(active, "gate", keys.seed)
+        address = wallet.getnewaddress("", "p2mr")
+        (coin,) = self.fund(wallet, address, [1])
+        backup = os.path.join(active.datadir_path, "gate_backup.dat")
+        wallet.backupwallet(backup)
+        node.restorewallet("gate", backup)
+        wallet = node.get_wallet_rpc("gate")
+        assert_equal(wallet.getbalance(), 1)
+        assert_raises_rpc_error(None, ADDRESS_ERROR, wallet.getnewaddress, "", "p2mr")
+        assert_raises_rpc_error(None, ADDRESS_ERROR, wallet.getrawchangeaddress, "p2mr")
+        # Other address types are given out as before.
+        wallet.getnewaddress("", "bech32")
+
+        destination = self.payee.getnewaddress("", "p2mr")
         assert_raises_rpc_error(-4, GATE_ERROR, wallet.sendall, recipients=[destination], inputs=[coin], fee_rate=FEE_RATE)
         assert_raises_rpc_error(None, GATE_ERROR, wallet.sendtoaddress, destination, 0.5)
         assert_raises_rpc_error(-4, GATE_ERROR, wallet.walletcreatefundedpsbt, [coin], [{destination: 0.5}], 0, {"add_inputs": False})
@@ -207,6 +230,13 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, GATE_ERROR, wallet.walletprocesspsbt, psbt)
         # Without signing, the PSBT is filled in as before, and not signed.
         assert_equal(wallet.walletprocesspsbt(psbt, sign=False)["complete"], False)
+
+        # A wallet that spends through the Schnorr leaf makes no change to such an address either.
+        self.restart_node(2, extra_args=["-p2mrspend=schnorr"])
+        self.connect_nodes(1, 2)
+        node.loadwallet("gate")
+        wallet = node.get_wallet_rpc("gate")
+        assert_raises_rpc_error(None, ADDRESS_ERROR, wallet.sendtoaddress, destination, 0.5)
         assert_equal(wallet.getbalance(), 1)
 
     def test_payment(self):

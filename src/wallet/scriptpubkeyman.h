@@ -408,6 +408,9 @@ public:
 
     [[nodiscard]] bool GetDescriptorString(std::string& out, bool priv) const;
 
+    //! Whether the descriptor is mr() with a leaf <ML-DSA-44 key> OP_CHECKMLDSA.
+    bool HasMLDSALeaf() const;
+
     void UpgradeDescriptorCache();
 };
 

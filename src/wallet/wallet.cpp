@@ -2739,6 +2739,14 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     return res;
 }
 
+std::optional<std::string_view> CWallet::MLDSAAddressError(const OutputType type, const bool internal) const
+{
+    if (type != OutputType::P2MR) return std::nullopt;
+    const auto* spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(GetScriptPubKeyMan(type, internal))};
+    if (!spk_man || !spk_man->HasMLDSALeaf() || GetPQRules().mldsa_active) return std::nullopt;
+    return MLDSA_ADDRESS_ERROR;
+}
+
 std::optional<std::string_view> CWallet::PQSunsetAddressError(const OutputType type, const bool internal) const
 {
     // While the next block is in Phase A or Phase B of pqsunset, P2MR is the only address type of
@@ -2753,6 +2761,9 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
 {
     LOCK(cs_wallet);
     if (const auto error{PQSunsetAddressError(type, /*internal=*/false)}) {
+        return util::Error{Untranslated(std::string{*error})};
+    }
+    if (const auto error{MLDSAAddressError(type, /*internal=*/false)}) {
         return util::Error{Untranslated(std::string{*error})};
     }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
@@ -2840,6 +2851,10 @@ util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool int
     m_spk_man = pwallet->GetScriptPubKeyMan(type, internal);
     if (!m_spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
+    }
+    // Change and addresses from the key pool too.
+    if (const auto error{pwallet->MLDSAAddressError(type, internal)}) {
+        return util::Error{Untranslated(std::string{*error})};
     }
 
     if (nIndex == -1) {
