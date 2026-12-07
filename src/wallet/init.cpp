@@ -14,11 +14,14 @@
 #include <node/context.h>
 #include <node/interface_ui.h>
 #include <outputtype.h>
+#include <tinyformat.h>
 #include <univalue.h>
+#include <util/chaintype.h>
 #include <util/check.h>
 #include <util/moneystr.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/shrincsstate.h>
 #include <wallet/wallet.h>
 #include <walletinitinterface.h>
 
@@ -86,6 +89,12 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
 
 bool WalletInit::ParameterInteraction() const
 {
+    // Checked here, so that a node refuses a wrong value also when it loads no wallet.
+    if (const auto arg{gArgs.GetArg("-testshrincscrash")}) {
+        if (gArgs.GetChainType() != ChainType::REGTEST) return InitError(Untranslated("-testshrincscrash is for regtest only"));
+        if (!ParseShrincsCrash(*arg)) return InitError(Untranslated(strprintf("Unknown -testshrincscrash value '%s'", *arg)));
+    }
+
     if (gArgs.GetBoolArg("-disablewallet", DEFAULT_DISABLE_WALLET)) {
         for (const std::string& wallet : gArgs.GetArgs("-wallet")) {
             LogInfo("Parameter interaction: -disablewallet -> ignoring -wallet=%s", wallet);

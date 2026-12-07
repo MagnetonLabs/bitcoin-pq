@@ -75,8 +75,10 @@
 #include <wallet/walletutil.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -456,6 +458,20 @@ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string&
     return wallet;
 }
 
+namespace {
+//! -testshrincscrash=restore:<n> (regtest only): stop the process the n-th time a restore is
+//! between its two writes.
+void MaybeCrashInRestore(const ArgsManager& args)
+{
+    static std::atomic<int> restores{0};
+    if (args.GetChainType() != ChainType::REGTEST) return;
+    const auto crash{ParseShrincsCrash(args.GetArg("-testshrincscrash", ""))};
+    if (!crash || crash->first != ShrincsCrashPoint::RESTORE || ++restores != crash->second) return;
+    LogError("Simulating a crash at the SHRINCS point restore. Goodbye.");
+    std::_Exit(EXIT_SUCCESS);
+}
+} // namespace
+
 // Re-creates wallet from the backup file by renaming and moving it into the wallet's directory.
 // If 'load_after_restore=true', the wallet object will be fully initialized and appended to the context.
 std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& backup_file, const std::string& wallet_name, std::optional<bool> load_on_start, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings, bool load_after_restore, bool allow_unnamed)
@@ -511,15 +527,18 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
             created_parent_dir = true;
         }
 
-        fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
-        wallet_file_copied = true;
         // A backup holds no state of SHRINCS keys that can be trusted: the wallet it was taken
         // from may have signed since, or may make the same SHRINCS keys from the same seed. The
         // restored wallet signs with the stateless path only, for good (the wallet records that
-        // in its database when it loads). Where pqshrincs cannot be active, nothing is written.
+        // in its database when it loads). The state file is on the disk before the copy starts,
+        // so that a stop at any point leaves no restored wallet without it. Where pqshrincs
+        // cannot be active, nothing is written.
         if (ShrincsCanBeActive() && !ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
             throw std::runtime_error("cannot write the SHRINCS state file");
         }
+        MaybeCrashInRestore(*context.args);
+        fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
+        wallet_file_copied = true;
 
         if (load_after_restore) {
             wallet = LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);

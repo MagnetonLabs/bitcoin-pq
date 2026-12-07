@@ -24,12 +24,14 @@ from test_framework.address import (
     base58_to_byte,
     merkle_root_to_p2mr,
 )
+from test_framework.authproxy import JSONRPCException
 from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.key import (
     ECKey,
     compute_xonly_pubkey,
 )
+from test_framework.messages import tx_from_hex
 from test_framework.script import (
     CScript,
     OP_CHECKSHRINCS,
@@ -54,6 +56,7 @@ RPC_INVALID_PARAMETER = -8
 RPC_WALLET_ERROR = -4
 RPC_WALLET_KEYPOOL_RAN_OUT = -12
 PASSPHRASE = "a passphrase"
+STATELESS_SIGNATURE = 5777
 STATELESS_DEFAULT = "shrincs_stateful was not set when the wallet made its first SHRINCS keys"
 RESTORED = "the wallet was restored from a backup"
 IMPORTED = "a descriptor with private keys was imported"
@@ -159,6 +162,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.test_two_leaf_wallet_gets_three_leaves()
         self.test_pair_follows_the_deployment()
         self.test_restored_backup_on_second_node()
+        self.test_restore_killed_between_its_writes()
         self.test_import_is_a_copy()
         self.test_imported_seed()
         self.test_addhdkey()
@@ -433,6 +437,56 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
             assert_equal(r["error"]["message"], refused(RESTORED))
         assert_equal(restored.getwalletinfo()["shrincs_signing"]["mode"], "stateless-only")
 
+    def test_restore_killed_between_its_writes(self):
+        self.log.info("-testshrincscrash is checked when the node starts, also with no wallet loaded")
+        node0, node1 = self.nodes[0], self.nodes[1]
+        self.stop_node(1)
+        node1.assert_start_raises_init_error(["-nowallet", "-testshrincscrash=bogus"], "Error: Unknown -testshrincscrash value 'bogus'")
+
+        self.log.info("restorewallet killed between its two writes leaves no restored wallet that can opt in")
+        node0.createwallet("killed_original")
+        original = node0.get_wallet_rpc("killed_original")
+        backup = os.path.join(self.options.tmpdir, "killed_original.bak")
+        original.backupwallet(backup)
+        self.start_node(1, extra_args=self.extra_args[1] + ["-testshrincscrash=restore:1"])
+        try:
+            node1.restorewallet("killed_restore", backup)
+        except Exception:  # noqa: BLE001 (the node stops while it answers)
+            pass
+        node1.wait_until_stopped()
+        with open(node1.debug_log_path, encoding="utf-8") as log:
+            assert "Simulating a crash at the SHRINCS point restore." in log.read()
+        # The stateless-only state file is on the disk whether the copy was made or not.
+        assert state_file(node1, "killed_restore").exists()
+        self.start_node(1, extra_args=self.extra_args[1] + ["-p2mrspend=shrincs"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        try:
+            node1.loadwallet("killed_restore")
+        except JSONRPCException:
+            # No restored wallet is there: the restore is run again.
+            node1.restorewallet("killed_restore", backup)
+        restored = node1.get_wallet_rpc("killed_restore")
+        assert_raises_rpc_error(RPC_WALLET_ERROR, refused(RESTORED), restored.createwalletdescriptor, "p2mr", shrincs_stateful=True)
+        assert_equal(mr_descriptors(restored), [])
+        restored.createwalletdescriptor("p2mr")
+        assert_equal(restored.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": RESTORED})
+
+        self.log.info("The restored wallet signs through its SHRINCS leaf statelessly")
+        address = restored.getnewaddress("", "p2mr")
+        txid = node0.get_wallet_rpc(self.default_wallet_name).sendtoaddress(address, 1)
+        self.generate(node0, 1)
+        vout = next(o["n"] for o in restored.gettransaction(txid, verbose=True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
+        raw = node1.createrawtransaction([{"txid": txid, "vout": vout}], [{original.getnewaddress(): 0.99}])
+        signed = restored.signrawtransactionwithwallet(raw)
+        assert_equal(signed["complete"], True)
+        stack = tx_from_hex(signed["hex"]).wit.vtxinwit[0].scriptWitness.stack
+        assert_equal((stack[1][-1], len(stack[0])), (OP_CHECKSHRINCS, STATELESS_SIGNATURE))
+        node1.unloadwallet("killed_restore")
+        self.restart_node(1)
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+
     def test_import_is_a_copy(self):
         self.log.info("A wallet that made its SHRINCS keys statelessly cannot opt in later by importing them with shrincs_stateful")
         node = self.nodes[0]
@@ -584,6 +638,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.stop_node(1)
         node.chain = "signet"
         node.replace_in_config([("regtest=", "signet="), ("[regtest]", "[signet]")])
+        node.assert_start_raises_init_error(["-signetchallenge=51", "-maxconnections=0", "-nowallet", "-testshrincscrash=restore:1"], "Error: -testshrincscrash is for regtest only")
         self.start_node(1, extra_args=["-signetchallenge=51", "-maxconnections=0"])
         node.createwallet("signet_wallet")
         wallet = node.get_wallet_rpc("signet_wallet")

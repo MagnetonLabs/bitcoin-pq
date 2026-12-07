@@ -80,9 +80,9 @@ There are nine differences from Bitcoin Core v32.1 that do not depend on the dep
    to start; this fork says "The pq deployment can only be changed on regtest.", "The pqsunset
    deployment can only be changed on regtest." or "The pqshrincs deployment can only be changed on
    regtest." `-p2mrspend` also takes the value `shrincs`, which its help names. The hidden option
-   `-testshrincscrash` exists: no help lists it, a node starts with it, and outside regtest a wallet
-   then refuses to load with "-testshrincscrash is for regtest only". v32.1 refuses to start with
-   it.
+   `-testshrincscrash` exists: no help lists it, and outside regtest a node refuses to start with
+   it ("-testshrincscrash is for regtest only"); a node built without the wallet starts with it.
+   v32.1 refuses to start with it.
 5. Fixes that Bitcoin Core merged after v32.1 are included before the release that has them:
    * A wallet refuses a payment with an output amount below zero or above 21,000,000 BTC, or
      with a sum of output amounts above that, with "Transaction output amount must be valid"

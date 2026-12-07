@@ -165,6 +165,7 @@ const char* PointName(ShrincsCrashPoint point)
     case ShrincsCrashPoint::BEFORE_SIGN: return "before_sign";
     case ShrincsCrashPoint::BEFORE_RELEASE: return "before_release";
     case ShrincsCrashPoint::STATELESS_SWITCH: return "stateless_switch";
+    case ShrincsCrashPoint::RESTORE: return "restore";
     }
     assert(false);
 }
@@ -176,7 +177,7 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
     if (parts.size() != 2) return std::nullopt;
     const auto n{ToIntegral<int>(parts[1])};
     if (!n || *n < 1) return std::nullopt;
-    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_DATABASE, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE, ShrincsCrashPoint::STATELESS_SWITCH}) {
+    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_DATABASE, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE, ShrincsCrashPoint::STATELESS_SWITCH, ShrincsCrashPoint::RESTORE}) {
         if (parts[0] == PointName(point)) return std::make_pair(point, *n);
     }
     return std::nullopt;

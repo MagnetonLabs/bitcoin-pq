@@ -483,6 +483,8 @@ BOOST_AUTO_TEST_CASE(crash_point_argument)
     BOOST_CHECK(ParseShrincsCrash("before_database:4") == std::make_pair(ShrincsCrashPoint::BEFORE_DATABASE, 4));
     BOOST_CHECK(ParseShrincsCrash("before_sign:20") == std::make_pair(ShrincsCrashPoint::BEFORE_SIGN, 20));
     BOOST_CHECK(ParseShrincsCrash("before_release:2") == std::make_pair(ShrincsCrashPoint::BEFORE_RELEASE, 2));
+    BOOST_CHECK(ParseShrincsCrash("stateless_switch:1") == std::make_pair(ShrincsCrashPoint::STATELESS_SWITCH, 1));
+    BOOST_CHECK(ParseShrincsCrash("restore:1") == std::make_pair(ShrincsCrashPoint::RESTORE, 1));
     for (const char* bad : {"", "before_write", "before_write:0", "before_write:-1", "after:1", "before_write:x", "before_write:1:2"}) {
         BOOST_CHECK(!ParseShrincsCrash(bad));
     }

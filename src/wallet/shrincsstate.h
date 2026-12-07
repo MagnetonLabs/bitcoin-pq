@@ -32,11 +32,12 @@ enum class ShrincsCrashPoint : uint8_t {
     BEFORE_SIGN,    //!< The new state file and the database's generation are on the disk; no signature exists yet.
     BEFORE_RELEASE, //!< The signature exists in memory; it has not left the signer.
     STATELESS_SWITCH, //!< A switch to stateless-only that is not a signature: one of its two writes (state file, database) is done, the other is not.
+    RESTORE,        //!< restorewallet: one of its two writes (the stateless-only state file, the copy of the backup) is done, the other is not.
 };
 
 /** "<point>:<n>": stop at the n-th time (n >= 1) a signature reaches the point. Points:
- *  before_write, before_rename, before_database, before_sign, before_release, and stateless_switch
- *  for the n-th switch to stateless-only. */
+ *  before_write, before_rename, before_database, before_sign, before_release, stateless_switch
+ *  for the n-th switch to stateless-only, and restore for the n-th restorewallet of the process. */
 std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_view arg);
 
 /**
