@@ -72,6 +72,16 @@ bool HidingSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOr
     if (m_hide_origin) return false;
     return m_provider->GetSLHDSAKeyOrigin(pubkey, info);
 }
+bool HidingSigningProvider::GetShrincsKey(const ShrincsPubKey& pubkey, ShrincsKey& key) const
+{
+    if (m_hide_secret) return false;
+    return m_provider->GetShrincsKey(pubkey, key);
+}
+bool HidingSigningProvider::GetShrincsKeyOrigin(const ShrincsPubKey& pubkey, KeyOriginInfo& info) const
+{
+    if (m_hide_origin) return false;
+    return m_provider->GetShrincsKeyOrigin(pubkey, info);
+}
 std::vector<CPubKey> HidingSigningProvider::GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const
 {
     if (m_hide_origin) return {};
@@ -176,6 +186,8 @@ FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)
     mr_trees.merge(b.mr_trees);
     slh_keys.merge(b.slh_keys);
     slh_origins.merge(b.slh_origins);
+    shrincs_keys.merge(b.shrincs_keys);
+    shrincs_origins.merge(b.shrincs_origins);
     return *this;
 }
 
@@ -190,6 +202,14 @@ bool FlatSigningProvider::GetSLHDSAKey(const SLHDSAPubKey& pubkey, SLHDSAKey& ke
 bool FlatSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOriginInfo& info) const
 {
     return LookupHelper(slh_origins, pubkey, info);
+}
+bool FlatSigningProvider::GetShrincsKey(const ShrincsPubKey& pubkey, ShrincsKey& key) const
+{
+    return LookupHelper(shrincs_keys, pubkey, key);
+}
+bool FlatSigningProvider::GetShrincsKeyOrigin(const ShrincsPubKey& pubkey, KeyOriginInfo& info) const
+{
+    return LookupHelper(shrincs_origins, pubkey, info);
 }
 
 std::optional<P2MRSpendData> BuildP2MRTree(const std::vector<std::tuple<int, std::vector<unsigned char>, int>>& leaves)
@@ -451,6 +471,22 @@ bool MultiSigningProvider::GetSLHDSAKeyOrigin(const SLHDSAPubKey& pubkey, KeyOri
 {
     for (const auto& provider : m_providers) {
         if (provider->GetSLHDSAKeyOrigin(pubkey, info)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetShrincsKey(const ShrincsPubKey& pubkey, ShrincsKey& key) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetShrincsKey(pubkey, key)) return true;
+    }
+    return false;
+}
+
+bool MultiSigningProvider::GetShrincsKeyOrigin(const ShrincsPubKey& pubkey, KeyOriginInfo& info) const
+{
+    for (const auto& provider : m_providers) {
+        if (provider->GetShrincsKeyOrigin(pubkey, info)) return true;
     }
     return false;
 }

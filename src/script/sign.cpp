@@ -123,6 +123,25 @@ bool MutableTransactionSignatureCreator::CreateSLHDSASig(const SigningProvider& 
     return true;
 }
 
+bool MutableTransactionSignatureCreator::CreateShrincsSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const ShrincsPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const
+{
+    assert(sigversion == SigVersion::TAPSCRIPT);
+
+    ShrincsKey key;
+    if (!provider.GetShrincsKey(pubkey, key) || !key.IsValid() || key.GetPubKey() != pubkey) return false;
+
+    // The message of BIP 342 with the key version of OP_CHECKSHRINCS.
+    const std::optional<uint256> hash{ComputeSchnorrSignatureHash(&leaf_hash, sigversion, SHRINCS_KEY_VERSION)};
+    if (!hash.has_value()) return false;
+
+    // Without a keeper of the state of the key's one-time keys, only the stateless path is safe.
+    std::vector<unsigned char> signature;
+    if (!key.SignWithIndex(*hash, /*index=*/std::nullopt, signature)) return false;
+    if (m_options.sighash_type) signature.push_back(m_options.sighash_type);
+    sig = std::move(signature);
+    return true;
+}
+
 std::optional<P2MRLeaf> MutableTransactionSignatureCreator::P2MRLeafToSign() const
 {
     if (!m_options.p2mr_active) return std::nullopt;
@@ -665,10 +684,23 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
     return false;
 }
 
+script_verify_flags SignerScriptVerifyFlags(std::optional<P2MRLeaf> leaf)
+{
+    script_verify_flags flags{StandardScriptVerifyFlags(/*p2mr_active=*/leaf.has_value())};
+    if (leaf == P2MRLeaf::SHRINCS) flags |= SCRIPT_VERIFY_SHRINCS;
+    return flags;
+}
+
 /** Whether a script is <32 bytes> followed by the opcode, the two kinds of leaves that are signed for in a P2MR script tree. */
 static bool IsP2MRKeyLeaf(std::span<const unsigned char> script, opcodetype opcode)
 {
     return script.size() == 34 && script[0] == 32 && script[33] == opcode;
+}
+
+/** Whether a script is <48 bytes> OP_CHECKSHRINCS, the SHRINCS leaf of a P2MR script tree. */
+static bool IsP2MRShrincsLeaf(std::span<const unsigned char> script)
+{
+    return script.size() == 1 + ShrincsPubKey::SIZE + 1 && script[0] == ShrincsPubKey::SIZE && script.back() == OP_CHECKSHRINCS;
 }
 
 /**
@@ -722,6 +754,16 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     for (const auto& [leaf, control] : sigdata.p2mr_spenddata.scripts) {
         const auto& [script, leaf_version] = leaf;
         if (leaf_version != TAPROOT_LEAF_TAPSCRIPT) continue;
+        if (IsP2MRShrincsLeaf(script)) {
+            const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
+            const ShrincsPubKey pubkey{std::span{script}.subspan<1, ShrincsPubKey::SIZE>()};
+            KeyOriginInfo info;
+            if (own.scripts.contains(leaf) && provider.GetShrincsKeyOrigin(pubkey, info)) {
+                sigdata.shrincs_misc_pubkeys.try_emplace(pubkey, std::set<uint256>{}, info).first->second.first.insert(leaf_hash);
+            }
+            if (*kind == P2MRLeaf::SHRINCS) candidates.emplace_back(control.size(), leaf_hash, &leaf);
+            continue;
+        }
         const bool schnorr{IsP2MRKeyLeaf(script, OP_CHECKSIG)};
         if (!schnorr && !IsP2MRKeyLeaf(script, OP_CHECKSLHDSA)) continue;
         const uint256 leaf_hash{ComputeTapleafHash(leaf_version, script)};
@@ -744,7 +786,7 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
                 sigdata.slhdsa_misc_pubkeys.try_emplace(pubkey, std::set<uint256>{}, info).first->second.first.insert(leaf_hash);
             }
         }
-        if (schnorr == (*kind == P2MRLeaf::SCHNORR)) candidates.emplace_back(control.size(), leaf_hash, &leaf);
+        if ((schnorr && *kind == P2MRLeaf::SCHNORR) || (!schnorr && *kind == P2MRLeaf::SLHDSA)) candidates.emplace_back(control.size(), leaf_hash, &leaf);
     }
 
     // The witnesses of the candidates differ in the size of the control block only. Take the
@@ -758,7 +800,7 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     for (const auto& [control_size, leaf_hash, leaf] : candidates) {
         const auto& script{leaf->first};
         const bool may_sign{own.scripts.contains(*leaf)};
-        const std::span key_bytes{std::span{script}.subspan(1, 32)};
+        const std::span key_bytes{std::span{script}.subspan(1, *kind == P2MRLeaf::SHRINCS ? ShrincsPubKey::SIZE : 32)};
         std::vector<unsigned char> sig;
         bool from_sigdata{false};
         if (*kind == P2MRLeaf::SCHNORR) {
@@ -768,6 +810,16 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
                 from_sigdata = true;
             } else if (may_sign && creator.CreateSchnorrSig(provider, sig, sig_key.first, &leaf_hash, /*merkle_root=*/nullptr, SigVersion::TAPSCRIPT)) {
                 sigdata.taproot_script_sigs[sig_key] = sig;
+            } else {
+                continue;
+            }
+        } else if (*kind == P2MRLeaf::SHRINCS) {
+            const auto sig_key{std::make_pair(ShrincsPubKey{std::span{script}.subspan<1, ShrincsPubKey::SIZE>()}, leaf_hash)};
+            if (const auto it{sigdata.shrincs_sigs.find(sig_key)}; it != sigdata.shrincs_sigs.end()) {
+                sig = it->second;
+                from_sigdata = true;
+            } else if (may_sign && creator.CreateShrincsSig(provider, sig, sig_key.first, leaf_hash, SigVersion::TAPSCRIPT)) {
+                sigdata.shrincs_sigs[sig_key] = sig;
             } else {
                 continue;
             }
@@ -784,7 +836,7 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
         }
         CScriptWitness witness;
         witness.stack = {std::move(sig), script, sigdata.p2mr_spenddata.scripts.at(*leaf)};
-        if (from_sigdata && !VerifyScript(CScript{}, output_script, &witness, StandardScriptVerifyFlags(/*p2mr_active=*/true), creator.Checker())) {
+        if (from_sigdata && !VerifyScript(CScript{}, output_script, &witness, SignerScriptVerifyFlags(kind), creator.Checker())) {
             if (!not_verified) not_verified = std::move(witness.stack);
             continue;
         }
@@ -984,7 +1036,7 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
     sigdata.scriptSig = PushAll(result);
 
     // Test solution. The P2MR rules only change the result for an input that spends a P2MR output.
-    const script_verify_flags flags{StandardScriptVerifyFlags(/*p2mr_active=*/creator.P2MRLeafToSign().has_value())};
+    const script_verify_flags flags{SignerScriptVerifyFlags(creator.P2MRLeafToSign())};
     sigdata.complete = solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, flags, creator.Checker());
     return sigdata.complete;
 }
@@ -1119,6 +1171,7 @@ public:
     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckSLHDSASignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+    bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
 };
@@ -1176,6 +1229,13 @@ public:
         sig.assign(SLHDSA_SIGNATURE_SIZE, '\000');
         return true;
     }
+    bool CreateShrincsSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const ShrincsPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override
+    {
+        // The largest signature: a stateless one, whose first byte says so.
+        sig.assign(shrincs::STATELESS_SIGNATURE_SIZE, '\000');
+        sig[0] = shrincs::STATELESS_INDICATOR;
+        return true;
+    }
     std::optional<P2MRLeaf> P2MRLeafToSign() const override { return m_p2mr_leaf; }
 };
 
@@ -1188,9 +1248,11 @@ const BaseSignatureCreator& DummySignatureCreatorP2MR(P2MRLeaf leaf, bool max_si
 {
     static const DummySignatureCreator schnorr{32, 32, P2MRLeaf::SCHNORR}, schnorr_max{33, 32, P2MRLeaf::SCHNORR};
     static const DummySignatureCreator slhdsa{32, 32, P2MRLeaf::SLHDSA}, slhdsa_max{33, 32, P2MRLeaf::SLHDSA};
+    static const DummySignatureCreator shrincs{32, 32, P2MRLeaf::SHRINCS}, shrincs_max{33, 32, P2MRLeaf::SHRINCS};
     switch (leaf) {
     case P2MRLeaf::SCHNORR: return max_sig ? schnorr_max : schnorr;
     case P2MRLeaf::SLHDSA: return max_sig ? slhdsa_max : slhdsa;
+    case P2MRLeaf::SHRINCS: return max_sig ? shrincs_max : shrincs;
     } // no default case, so the compiler can warn about missing cases
     assert(false);
 }
@@ -1257,7 +1319,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
                 // below would also replace a witness that cannot be signed again with an empty one.
                 const bool missing_amount{amount == MAX_MONEY && !txin.scriptWitness.IsNull()};
                 ScriptError serror{SCRIPT_ERR_OK};
-                bool valid{!missing_amount && VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)};
+                bool valid{!missing_amount && VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, SignerScriptVerifyFlags(options.p2mr_leaf), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)};
                 // Otherwise sign it through the leaf of the options, if there is an amount to
                 // sign. (No signature is made for SIGHASH_SINGLE without a corresponding output:
                 // there is no message to sign.) Only a valid result replaces what the input has.

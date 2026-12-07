@@ -1684,7 +1684,7 @@ bool PSBTInputSigned(const PSBTInput& input);
  * next block is in Phase B of pqsunset: with it, an input with an ECDSA or Schnorr signature never
  * verifies.
  */
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false, bool pq_sunset = false);
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active = false, bool pq_sunset = false, bool shrincs = false);
 
 /** Signs a PSBTInput, verifying that all provided data matches what is being signed.
  *
