@@ -113,6 +113,7 @@ class TestNode():
         uses_wallet=False,
         ipcbind=False,
         use_gui=False,
+        pqshrincs_off=False,
     ):
         self.index = i
         self.datadir_path = datadir_path
@@ -181,6 +182,10 @@ class TestNode():
             else:
                 self.args.append("-v2transport=0")
         # if v2transport is requested via global flag but not supported for node version, ignore it
+
+        # The global --pqshrincsoff flag: given last at every start, so that it overrides the
+        # test's own -vbparams for the deployment.
+        self.pqshrincs_off = pqshrincs_off
 
         self.cli = None
         self.use_cli = use_cli
@@ -313,7 +318,8 @@ class TestNode():
         if env is not None:
             subp_env.update(env)
 
-        self.process = subprocess.Popen(self.args + extra_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
+        last_args = ["-vbparams=pqshrincs:-2:9223372036854775807"] if self.pqshrincs_off and self.chain == "regtest" else []
+        self.process = subprocess.Popen(self.args + extra_args + last_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
 
         self.running = True
         self.log.debug("bitcoind started, waiting for RPC to come up")

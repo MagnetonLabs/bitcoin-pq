@@ -201,6 +201,8 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
                             help="use BIP324 v2 connections between all nodes by default")
         parser.add_argument("--v1transport", dest="v1transport", default=False, action="store_true",
                             help="Explicitly use v1 transport (can be used to overwrite global --v2transport option)")
+        parser.add_argument("--pqshrincsoff", dest="pqshrincsoff", default=False, action="store_true",
+                            help="Switch the pqshrincs deployment off on every regtest node, after the test's own -vbparams")
         parser.add_argument("--test_methods", dest="test_methods", nargs='*',
                             help="Run specified test methods sequentially instead of the full test. Use only for methods that do not depend on any context set up in run_test or other methods.")
 
@@ -479,6 +481,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
                 use_cli=self.options.usecli,
                 v2transport=self.options.v2transport,
                 uses_wallet=self.uses_wallet,
+                pqshrincs_off=self.options.pqshrincsoff,
             )
             init.update(extra_init[i])
             test_node_i = TestNode(
