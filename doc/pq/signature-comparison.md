@@ -549,7 +549,7 @@ PQCOMPARE_RESULTS=<file> build/test/functional/feature_pqcompare_mldsa.py
 PQCOMPARE_RESULTS=<file> build/test/functional/wallet_pqcompare_mldsa.py
 build/bin/bench_bitcoin -filter='MLDSA.*|SLHDSA.*|SchnorrVerify' -min-time=5000
 
-# feature/pqcompare-shrincs
+# feature/pqcompare-shrincs (in the main line these two tests are feature_shrincs.py and wallet_shrincs.py)
 PQCOMPARE_RESULTS=<file> build/test/functional/feature_pqcompare_shrincs.py
 PQCOMPARE_RESULTS=<file> build/test/functional/wallet_pqcompare_shrincs.py --crashruns=20 --keypool1000 --timeout-factor=2
 build/bin/bench_bitcoin -filter='SHRINCS.*|SLHDSA.*|SchnorrVerify' -min-time=5000
