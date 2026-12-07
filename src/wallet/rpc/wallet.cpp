@@ -791,7 +791,10 @@ static RPCMethod createwalletdescriptor()
             {
                 {RPCResult::Type::ARR, "descs", "The public descriptors that were added to the wallet",
                     {{RPCResult::Type::STR, "", ""}}
-                }
+                },
+                {RPCResult::Type::ARR, "warnings", /*optional=*/true, "With shrincs_stateful: why the wallet signs with the stateless path only all the same",
+                    {{RPCResult::Type::STR, "", ""}}
+                },
             },
         },
         RPCExamples{
@@ -896,8 +899,15 @@ static RPCMethod createwalletdescriptor()
                     spkms.emplace_back(pwallet->SetupDescriptorScriptPubKeyMan(batch, active_hdkey, *output_type, internal, p2mr_shrincs));
                 }
             }
-            // The keys just derived are checked against the other stateful wallets of this process.
+            // The keys just derived are checked against the other stateful wallets of this process. If
+            // one of them holds the same keys, both sign statelessly from now on: the opt-in says so.
+            UniValue warnings{UniValue::VARR};
             if (p2mr_shrincs) pwallet->ClaimShrincsKeys();
+            if (shrincs_stateful) {
+                if (const ShrincsState* state{pwallet->GetShrincsState()}; state->GetMode() != ShrincsState::Mode::STATEFUL) {
+                    warnings.push_back(ShrincsStatelessAfterOptIn(state->StatelessReason()));
+                }
+            }
 
             // Fetch each descspkm from the wallet in order to get the descriptor strings
             UniValue descs{UniValue::VARR};
@@ -909,6 +919,7 @@ static RPCMethod createwalletdescriptor()
             }
             UniValue out{UniValue::VOBJ};
             out.pushKV("descs", std::move(descs));
+            PushWarnings(warnings, out);
             return out;
         }
     };

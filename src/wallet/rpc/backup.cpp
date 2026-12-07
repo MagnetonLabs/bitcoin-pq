@@ -338,8 +338,14 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
                 }
             }
         }
-        // The keys just derived are checked against the other stateful wallets of this process.
+        // The keys just derived are checked against the other stateful wallets of this process. If
+        // one of them holds the same keys, both sign statelessly from now on: the opt-in says so.
         if (has_shrincs) wallet.ClaimShrincsKeys();
+        if (shrincs_stateful) {
+            if (const ShrincsState* state{wallet.GetShrincsState()}; state && state->GetMode() != ShrincsState::Mode::STATEFUL) {
+                warnings.push_back(ShrincsStatelessAfterOptIn(state->StatelessReason()));
+            }
+        }
 
         result.pushKV("success", UniValue(true));
     } catch (const UniValue& e) {

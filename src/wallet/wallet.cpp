@@ -2358,6 +2358,11 @@ std::string ShrincsStatefulRefusal(const std::string& reason)
     return strprintf("shrincs_stateful is refused: %s. Another wallet may hold the same SHRINCS keys, and two stateful copies would sign two messages with one one-time key", reason);
 }
 
+std::string ShrincsStatelessAfterOptIn(const std::string& reason)
+{
+    return "shrincs_stateful was accepted, but the wallet signs with the stateless path only from now on: " + reason;
+}
+
 util::Result<void> CWallet::MakeShrincsStateful()
 {
     AssertLockHeld(cs_wallet);

@@ -155,6 +155,8 @@ inline constexpr OutputType DEFAULT_ADDRESS_TYPE{OutputType::BECH32};
 inline constexpr std::string_view PQSUNSET_OUTPUT_ERROR{"This output type is not allowed after Phase A of the pqsunset deployment"};
 //! The refusal of shrincs_stateful for a wallet that signs statelessly only, for `reason`.
 std::string ShrincsStatefulRefusal(const std::string& reason);
+//! The warning of an accepted shrincs_stateful after which the wallet is stateless-only for `reason`.
+std::string ShrincsStatelessAfterOptIn(const std::string& reason);
 //! Until pqshrincs is active, opcode 0x81 in a P2MR leaf is OP_SUCCESS129: anyone can spend through it.
 //! The refusal of a shrincs_stateful opt-in for which CWallet::ShrincsOptInTooLate() holds.
 inline constexpr std::string_view SHRINCS_OPT_IN_ONCE_ERROR{"shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS keys"};

@@ -64,6 +64,8 @@ IMPORTED_SHRINCS = "a descriptor with SHRINCS private keys was imported without 
 ADDHDKEY = "an extended private key was added with addhdkey"
 FROM_DUMP = "the wallet was made from a dump file"
 ONCE = "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS keys"
+STATELESS_AFTER_OPT_IN = "shrincs_stateful was accepted, but the wallet signs with the stateless path only from now on: "
+SAME_PROCESS = "another wallet loaded in this process signs statefully for the same wallet instance or the same SHRINCS keys"
 NOT_THREE_LEAF = "shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes while pqshrincs is active for the next block"
 # The fields of getwalletinfo in Bitcoin Core v32.1 that a wallet with private keys and no scan has.
 V32_INFO_FIELDS = {"walletname", "walletversion", "format", "txcount", "keypoolsize", "keypoolsize_hd_internal",
@@ -164,6 +166,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.test_restored_backup_on_second_node()
         self.test_restore_killed_between_its_writes()
         self.test_import_is_a_copy()
+        self.test_opt_in_that_ends_stateless()
         self.test_imported_seed()
         self.test_addhdkey()
         self.test_locked_wallet()
@@ -553,6 +556,41 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         node.loadwallet("three")
         stateful = node.get_wallet_rpc("stateful")
         assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": IMPORTED})
+
+    def test_opt_in_that_ends_stateless(self):
+        self.log.info("An opt-in that another loaded wallet with the same keys turns stateless-only at once says so")
+        node = self.nodes[0]
+        node.createwallet("dup_original")
+        original = node.get_wallet_rpc("dup_original")
+        wallet_dir(node, "dupcopy").mkdir()
+        original.backupwallet(str(wallet_dir(node, "dupcopy") / "wallet.dat"))
+        node.loadwallet("dupcopy")
+        copy = node.get_wallet_rpc("dupcopy")
+        res = original.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        assert "warnings" not in res
+        assert_equal(original.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        res = copy.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        assert_equal(res["warnings"], [STATELESS_AFTER_OPT_IN + SAME_PROCESS])
+        for w in (original, copy):
+            assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": SAME_PROCESS})
+
+        self.log.info("The same for an import with shrincs_stateful")
+        node.createwallet("dup_stateful")
+        stateful = node.get_wallet_rpc("dup_stateful")
+        stateful.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        node.createwallet("dup_import", blank=True)
+        imported = node.get_wallet_rpc("dup_import")
+        request = [{"desc": d["desc"], "timestamp": "now", "active": True, "internal": d["internal"], "range": [0, KEYPOOL - 1], "shrincs_stateful": True}
+                   for d in mr_descriptors(stateful, private=True)]
+        res = imported.importdescriptors(request)
+        assert_equal([r["success"] for r in res], [True, True])
+        # The keys of the first descriptor already match: both results say so.
+        for r in res:
+            assert_equal(r["warnings"], [STATELESS_AFTER_OPT_IN + SAME_PROCESS])
+        for w in (stateful, imported):
+            assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": SAME_PROCESS})
+        for name in ("dup_original", "dupcopy", "dup_stateful", "dup_import"):
+            node.unloadwallet(name)
 
     def test_imported_seed(self):
         self.log.info("An imported non-SHRINCS xprv, then createwalletdescriptor \"p2mr\" with it: the opt-in is refused")
