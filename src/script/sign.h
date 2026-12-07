@@ -76,6 +76,15 @@ struct SignOptions {
  *  rule is active: without it the opcode is OP_SUCCESS129, which the standard flags refuse. */
 script_verify_flags SignerScriptVerifyFlags(std::optional<P2MRLeaf> leaf);
 
+/** The kind of leaf that an input spending a P2MR output is signed and sized through, when
+ *  `chosen` is the kind asked for: the SLH-DSA leaf in place of the SHRINCS leaf of a tree that has
+ *  no SHRINCS leaf. The choice is made per input: one transaction may spend coins of both kinds of
+ *  tree. */
+constexpr P2MRLeaf P2MRLeafForTree(P2MRLeaf chosen, bool tree_has_shrincs_leaf)
+{
+    return chosen == P2MRLeaf::SHRINCS && !tree_has_shrincs_leaf ? P2MRLeaf::SLHDSA : chosen;
+}
+
 /** Interface for signature creators. */
 class BaseSignatureCreator {
 public:

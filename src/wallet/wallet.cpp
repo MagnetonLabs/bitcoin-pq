@@ -2189,7 +2189,7 @@ void MaybeResendWalletTxs(WalletContext& context)
 }
 
 
-bool CWallet::SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules) const
+bool CWallet::SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules, bool shrincs_stateless) const
 {
     AssertLockHeld(cs_wallet);
 
@@ -2205,14 +2205,18 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::optional<PQRul
         coins[input.prevout] = Coin(wtx.GetTx()->vout[input.prevout.n], prev_height, wtx.IsCoinBase());
     }
     std::map<int, bilingual_str> input_errors;
-    return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors, rules);
+    return SignTransaction(tx, coins, SIGHASH_DEFAULT, input_errors, rules, shrincs_stateless);
 }
 
 /** Whether every input of a transaction passes the script checks of a mempool whose next block is
  *  in Phase B of pqsunset. An input that fails them gets the script error, unless it has an error
  *  already. */
-static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, std::map<int, bilingual_str>& input_errors)
+static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, std::map<int, bilingual_str>& input_errors, bool shrincs_active)
 {
+    // Where pqshrincs is active the mempool runs OP_CHECKSHRINCS: a spend through the SHRINCS leaf
+    // is checked against it, not refused as OP_SUCCESS129.
+    script_verify_flags flags{StandardScriptVerifyFlags(/*p2mr_active=*/true, /*pq_sunset=*/true)};
+    if (shrincs_active) flags |= SCRIPT_VERIFY_SHRINCS;
     std::vector<CTxOut> spent_outputs;
     for (const CTxIn& txin : tx.vin) {
         const auto coin{coins.find(txin.prevout)};
@@ -2227,7 +2231,7 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     for (unsigned int i{0}; i < tx_const.vin.size(); ++i) {
         const CTxOut& spent{txdata.m_spent_outputs[i]};
         ScriptError serror{SCRIPT_ERR_OK};
-        if (!VerifyScript(tx_const.vin[i].scriptSig, spent.scriptPubKey, &tx_const.vin[i].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true, /*pq_sunset=*/true),
+        if (!VerifyScript(tx_const.vin[i].scriptSig, spent.scriptPubKey, &tx_const.vin[i].scriptWitness, flags,
                           TransactionSignatureChecker(&tx_const, i, spent.nValue, txdata, MissingDataBehavior::FAIL), &serror)) {
             valid = false;
             input_errors.try_emplace(i, Untranslated(ScriptErrorString(serror)));
@@ -2236,16 +2240,16 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     return valid;
 }
 
-bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in) const
+bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in, bool shrincs_stateless) const
 {
     // The leaf and the check below follow the same rules: in Phase B of pqsunset the leaf is the
-    // SLH-DSA leaf.
+    // SHRINCS or the SLH-DSA leaf.
     const PQRules rules{rules_in ? *rules_in : GetPQRules()};
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
     // Stateful SHRINCS signatures only through the state, which records each one-time key as used
-    // before it signs.
-    if (leaf == common::P2MRLeaf::SHRINCS) options.shrincs_keeper = m_shrincs_state.get();
+    // before it signs; none for a caller that asks for stateless ones.
+    if (leaf == common::P2MRLeaf::SHRINCS && !shrincs_stateless) options.shrincs_keeper = m_shrincs_state.get();
     bool complete{false};
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
@@ -2260,7 +2264,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     // While the next block is in Phase B of pqsunset, an input with an ECDSA or Schnorr signature
     // is not complete: the mempool and the next block refuse it.
     if (rules.sunset_phase == PQSunsetPhase::B) {
-        complete = VerifyPQSunsetPhaseB(tx, coins, input_errors) && complete;
+        complete = VerifyPQSunsetPhaseB(tx, coins, input_errors, rules.shrincs_active) && complete;
     }
     return complete;
 }
@@ -2472,10 +2476,19 @@ util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) cons
     spend.vout.emplace_back(CAmount{0}, CScript{} << OP_RETURN);
     const std::map<COutPoint, Coin> coins{{spend.vin[0].prevout, Coin{CTxOut{amount, script}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
 
+    // A tree with a SHRINCS leaf is shown spendable through that leaf too.
+    const std::unique_ptr<SigningProvider> provider{GetSolvingProvider(script)};
+    const std::unique_ptr<Descriptor> desc{provider ? InferDescriptor(script, *provider) : nullptr};
+    const bool has_shrincs{desc && desc->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value()};
+
     struct Kind { common::P2MRLeaf leaf; opcodetype opcode; const char* name; };
-    for (const Kind& kind : {Kind{common::P2MRLeaf::SCHNORR, OP_CHECKSIG, "Schnorr"}, Kind{common::P2MRLeaf::SLHDSA, OP_CHECKSLHDSA, "SLH-DSA"}}) {
+    std::vector<Kind> kinds{{common::P2MRLeaf::SCHNORR, OP_CHECKSIG, "Schnorr"}, {common::P2MRLeaf::SLHDSA, OP_CHECKSLHDSA, "SLH-DSA"}};
+    if (has_shrincs) kinds.push_back({common::P2MRLeaf::SHRINCS, OP_CHECKSHRINCS, "SHRINCS"});
+    for (const Kind& kind : kinds) {
         CMutableTransaction tx{spend};
-        const SignOptions options{.sighash_type = SIGHASH_DEFAULT, .p2mr_active = true, .p2mr_leaf = kind.leaf};
+        // No state keeper: a SHRINCS signature here is stateless. The proof uses no one-time key
+        // and writes nothing to the state file.
+        const SignOptions options{.sighash_type = SIGHASH_DEFAULT, .p2mr_active = true, .p2mr_leaf = kind.leaf, .shrincs_keeper = nullptr, .shrincs_limits = {}};
         std::map<int, bilingual_str> input_errors;
         bool is_signed{false};
         for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
@@ -2491,7 +2504,7 @@ util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) cons
         if (valid) {
             PrecomputedTransactionData txdata;
             txdata.Init(tx, {CTxOut{amount, script}}, /*force=*/true);
-            valid = VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), MutableTransactionSignatureChecker(&tx, 0, amount, txdata, MissingDataBehavior::FAIL));
+            valid = VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, SignerScriptVerifyFlags(kind.leaf), MutableTransactionSignatureChecker(&tx, 0, amount, txdata, MissingDataBehavior::FAIL));
         }
         if (!valid) {
             return util::Error{Untranslated(strprintf("The wallet cannot spend from %s through the %s leaf", EncodeDestination(dest), kind.name))};
@@ -2500,7 +2513,7 @@ util::Result<void> CWallet::VerifyP2MRSpendable(const CTxDestination& dest) cons
     return {};
 }
 
-std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed, const std::optional<PQRules>& rules_in) const
+std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, const common::PSBTFillOptions& caller_options, bool& complete, size_t* n_signed, const std::optional<PQRules>& rules_in, bool shrincs_stateless) const
 {
     if (n_signed) {
         *n_signed = 0;
@@ -2514,7 +2527,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     options.p2mr_active = leaf.has_value();
     options.p2mr_leaf = leaf.value_or(m_p2mr_leaf);
-    options.shrincs_keeper = leaf == common::P2MRLeaf::SHRINCS ? m_shrincs_state.get() : nullptr;
+    options.shrincs_keeper = leaf == common::P2MRLeaf::SHRINCS && !shrincs_stateless ? m_shrincs_state.get() : nullptr;
     // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};

@@ -712,7 +712,9 @@ static bool IsP2MRShrincsLeaf(std::span<const unsigned char> script)
 
 /**
  * Sign an input that spends a P2MR (BIP 360) output with the given Merkle root, through a leaf
- * of the kind that the creator names: <key> OP_CHECKSIG or <key> OP_CHECKSLHDSA.
+ * of the kind that the creator names: <key> OP_CHECKSIG, <key> OP_CHECKSLHDSA or <key>
+ * OP_CHECKSHRINCS. For a tree without a SHRINCS leaf, the SHRINCS leaf named means the SLH-DSA leaf
+ * (P2MRLeafForTree), as the wallet sized it.
  *
  * A leaf of the other kind is never used, also when it is the only one there are keys for. The
  * witness of one is 7,794 bytes larger than the witness of the other, and the fee was set for
@@ -724,7 +726,7 @@ static bool IsP2MRShrincsLeaf(std::span<const unsigned char> script)
  */
 static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator& creator, const uint256& merkle_root, SignatureData& sigdata, std::vector<valtype>& result)
 {
-    const std::optional<P2MRLeaf> kind{creator.P2MRLeafToSign()};
+    std::optional<P2MRLeaf> kind{creator.P2MRLeafToSign()};
     if (!kind) return false;
 
     // A Merkle root that came with sigdata says nothing: each leaf is checked against the output
@@ -755,6 +757,11 @@ static bool SignP2MR(const SigningProvider& provider, const BaseSignatureCreator
     sigdata.p2mr_spenddata.Merge(own);
     if (sigdata.p2mr_spenddata.scripts.empty()) return false;
     sigdata.p2mr_spenddata.merkle_root = merkle_root;
+
+    // A tree without a SHRINCS leaf is spent through its SLH-DSA leaf in place of it.
+    kind = P2MRLeafForTree(*kind, std::ranges::any_of(sigdata.p2mr_spenddata.scripts, [](const auto& entry) {
+        return entry.first.second == TAPROOT_LEAF_TAPSCRIPT && IsP2MRShrincsLeaf(entry.first.first);
+    }));
 
     //! Leaves of the kind to sign through: (size of the control block, leaf hash, leaf).
     std::vector<std::tuple<size_t, uint256, const Leaf*>> candidates;

@@ -66,17 +66,19 @@ static bool UseMaxSig(const std::optional<CTxIn>& txin, const CCoinControl* coin
  * @param coin_control Information about the context to determine the size of ECDSA signatures.
  * @param tx_is_segwit Whether the transaction has at least a single input spending a segwit coin.
  * @param can_grind_r Whether the signer will be able to grind the R of the signature.
- * @param p2mr_leaf The kind of leaf through which the wallet spends the coin if it is a P2MR output, if it spends one.
+ * @param p2mr_leaf_chosen The kind of leaf through which the wallet spends P2MR outputs, if it spends them.
  */
 static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::optional<CTxIn>& txin,
                                              const CCoinControl* coin_control, const bool tx_is_segwit,
-                                             const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf,
+                                             const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf_chosen,
                                              const ShrincsSigSizer* shrincs_sizer = nullptr) {
     std::optional<int64_t> sat_weight;
     if (desc.GetOutputType() == OutputType::P2MR) {
         // The witness of an SLH-DSA leaf is 7,794 bytes larger than that of a Schnorr leaf. The
         // size is that of the kind of leaf that the wallet signs through; it never signs through
-        // the other one.
+        // the other one. A tree without a SHRINCS leaf is signed through its SLH-DSA leaf in place
+        // of the SHRINCS leaf, and sized so (P2MRLeafForTree, as the signer decides).
+        const std::optional<common::P2MRLeaf> p2mr_leaf{p2mr_leaf_chosen ? std::optional{P2MRLeafForTree(*p2mr_leaf_chosen, desc.MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value())} : std::nullopt};
         if (p2mr_leaf == common::P2MRLeaf::SHRINCS && shrincs_sizer) {
             // The size of a SHRINCS signature depends on the one-time key it uses.
             sat_weight = desc.P2MRShrincsSatisfactionWeight(*shrincs_sizer);
@@ -131,7 +133,8 @@ const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger tha
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control)
 {
     const bool from_state{coin_control && coin_control->m_shrincs_size_from_state};
-    ShrincsState* state{from_state ? wallet.GetShrincsState() : nullptr};
+    // A transaction that is signed statelessly is sized so, also if the wallet has a state.
+    ShrincsState* state{from_state && !coin_control->m_shrincs_stateless ? wallet.GetShrincsState() : nullptr};
     return [&wallet, from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
         // A transaction signed under the same lock is signed by this wallet with SIGHASH_DEFAULT:
         // no hash type byte. One signed later may be signed with another hash type: one byte more.
@@ -1500,7 +1503,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{error};
     }
 
-    if (sign && !wallet.SignTransaction(txNew, rules)) {
+    if (sign && !wallet.SignTransaction(txNew, rules, coin_control.m_shrincs_stateless)) {
         return util::Error{_("Signing transaction failed")};
     }
 
@@ -1578,7 +1581,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         if (!res || !shrincs_sign) return res;
         const TxSize estimate{CalculateMaximumSignedTxSize(*res->tx, &wallet, &coin_control)};
         CMutableTransaction mtx{*res->tx};
-        if (!wallet.SignTransaction(mtx, coin_control.m_pq_rules)) {
+        if (!wallet.SignTransaction(mtx, coin_control.m_pq_rules, coin_control.m_shrincs_stateless)) {
             return util::Error{_("Signing transaction failed")};
         }
         // The fee was set for the estimate: the signed transaction must not be larger.

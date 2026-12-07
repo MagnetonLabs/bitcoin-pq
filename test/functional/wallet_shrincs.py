@@ -137,6 +137,8 @@ class ReuseOracle:
 
     def observe(self, pubkey, sig, index, source):
         if index is None:
+            # Not a stateful signature that can be decoded: then a stateless one, nothing else.
+            assert len(sig) in (STATELESS, STATELESS + 1), f"{source}: a SHRINCS signature of {len(sig)} bytes"
             self.stateless += 1
             return
         body = bytes(sig[:wallet_signature_size(index)])
@@ -1284,6 +1286,17 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         for n in self.nodes:
             with open(n.debug_log_path, encoding="utf-8") as log:
                 assert "SQLite is configured to not wait for data to be flushed to disk" not in log.read()
+        # Every transaction of every block and mempool of every node, also one that no call above
+        # returned. A second oracle that sees only these finds the reuses planted above too.
+        sweep = ReuseOracle(self.log)
+        for n in self.nodes:
+            txs = [tx_from_hex(n.getrawtransaction(txid)) for txid in n.getrawmempool()]
+            for height in range(n.getblockcount() + 1):
+                txs += [tx_from_hex(tx["hex"]) for tx in n.getblock(n.getblockhash(height), 2)["tx"]]
+            for tx in txs:
+                self.oracle.observe_tx(tx, f"node{n.index}.chain_or_mempool")
+                sweep.observe_tx(tx, f"node{n.index}.chain_or_mempool")
+        assert_equal(len(sweep.reuses), len(self.expected_reuses))
         # The only reuses are those of the cases that the wallet cannot see.
         assert_equal(len(self.oracle.reuses), len(self.expected_reuses))
         self.extra["expected_reuses"] = self.expected_reuses

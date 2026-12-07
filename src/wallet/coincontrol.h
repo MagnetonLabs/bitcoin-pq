@@ -126,6 +126,10 @@ public:
     //! inputs of one key: consecutive ones). Otherwise for the stateless path, which no signature
     //! of the key can be larger than.
     bool m_shrincs_size_from_state{false};
+    //! Whether SHRINCS inputs are signed statelessly whatever the wallet's state says, and sized so.
+    //! The graphical interface sets it (it never signs statefully). Read by both the sizer
+    //! (MakeShrincsSigSizer) and the signer (CreateTransaction), so the two cannot differ.
+    bool m_shrincs_stateless{false};
 
     CCoinControl();
 

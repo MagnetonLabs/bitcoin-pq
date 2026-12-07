@@ -761,29 +761,37 @@ public:
      *  cs_wallet (through BlockUntilSyncedToCurrentChain(), or directly). */
     void SyncForShrincsSigning() const EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
 
-    /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset: then the
-     *  SLH-DSA leaf, whatever -p2mrspend says, because Phase B refuses the Schnorr leaf. Nothing
-     *  while the P2MR rules are not active: a P2MR output is then one that this wallet does not
-     *  spend. Nothing either for the SHRINCS leaf while pqshrincs is not active: its opcode is
-     *  then OP_SUCCESS129. */
+    /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset, which
+     *  refuses the Schnorr leaf: then the SHRINCS leaf while pqshrincs is active, else the SLH-DSA
+     *  leaf, whatever -p2mrspend says. Nothing while the P2MR rules are not active: a P2MR output
+     *  is then one that this wallet does not spend. Nothing either for the SHRINCS leaf while
+     *  pqshrincs is not active: its opcode is then OP_SUCCESS129.
+     *
+     *  The SHRINCS leaf named here is the SLH-DSA leaf for a coin whose tree has no SHRINCS leaf:
+     *  each input is sized and signed through the leaf of its own tree (P2MRLeafForTree). */
     std::optional<common::P2MRLeaf> P2MRSpendLeaf(const PQRules& rules) const
     {
         // Phase B applies only while the P2MR rules apply too.
-        if (rules.sunset_phase == PQSunsetPhase::B) return common::P2MRLeaf::SLHDSA;
+        if (rules.sunset_phase == PQSunsetPhase::B) return rules.shrincs_active ? common::P2MRLeaf::SHRINCS : common::P2MRLeaf::SLHDSA;
         if (m_p2mr_leaf == common::P2MRLeaf::SHRINCS && !rules.shrincs_active) return std::nullopt;
         return rules.p2mr_active ? std::optional{m_p2mr_leaf} : std::nullopt;
     }
 
-    /** Show that this wallet can spend from a P2MR address through a Schnorr leaf and through an
-     *  SLH-DSA leaf: it signs a spend of an output that does not exist through each kind of
-     *  leaf, and checks both against the P2MR rules. The wallet must be unlocked.
+    /** Show that this wallet can spend from a P2MR address through a Schnorr leaf, through an
+     *  SLH-DSA leaf and, if its tree has one, through its SHRINCS leaf: it signs a spend of an
+     *  output that does not exist through each kind of leaf, and checks each against the P2MR
+     *  rules (and OP_CHECKSHRINCS). The SHRINCS signature is stateless: no one-time key is used
+     *  and the state file is not written. The wallet must be unlocked.
      *
      *  migratetop2mr asks this of each address before it sends coins there. */
     util::Result<void> VerifyP2MRSpendable(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Without `rules`, both functions below read them for the next block. */
-    bool SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules = std::nullopt) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Without `rules`, both functions below read them for the next block. With
+     *  `shrincs_stateless`, SHRINCS inputs are signed statelessly whatever the wallet's state says
+     *  (the graphical interface, H7); a caller that sets it sizes such inputs for the stateless
+     *  path too (CCoinControl::m_shrincs_stateless). */
+    bool SignTransaction(CMutableTransaction& tx, const std::optional<PQRules>& rules = std::nullopt, bool shrincs_stateless = false) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Sign the tx given the input coins and sighash. */
-    bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules = std::nullopt) const;
+    bool SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules = std::nullopt, bool shrincs_stateless = false) const;
     SigningResult SignMessage(const std::string& message, const PKHash& pkhash, std::string& str_sig) const;
 
     /**
@@ -797,13 +805,15 @@ public:
      * @param[out] complete indicates whether the PSBT is now complete
      * @param[out] n_signed the number of inputs signed by this wallet
      * @param[in]  rules the rules for the next block that the caller read (read here if not given)
+     * @param[in]  shrincs_stateless sign SHRINCS inputs statelessly, whatever the wallet's state says
      * @returns an error if something goes wrong
      */
     std::optional<common::PSBTError> FillPSBT(PartiallySignedTransaction& psbtx,
                   const common::PSBTFillOptions& options,
                   bool& complete,
                   size_t* n_signed = nullptr,
-                  const std::optional<PQRules>& rules = std::nullopt) const;
+                  const std::optional<PQRules>& rules = std::nullopt,
+                  bool shrincs_stateless = false) const;
 
     /**
      * Submit the transaction to the node's mempool and then relay to peers.

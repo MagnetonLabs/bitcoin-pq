@@ -5,16 +5,23 @@
 """Test migratetop2mr, which moves the coins of a wallet to P2MR (BIP 360) addresses.
 
 The command sends nothing unless it is told to. Before a coin moves, the wallet shows that it
-can spend from the address that the coin goes to, through the Schnorr leaf and through the
-SLH-DSA leaf. A backup of the wallet from before it had P2MR addresses finds the coins again.
+can spend from the address that the coin goes to, through the Schnorr leaf, through the SLH-DSA
+leaf and, if its tree has one, through the SHRINCS leaf. A backup of the wallet from before it had
+P2MR addresses finds the coins again.
+
+Node 0 has pqshrincs active, as by default on regtest, so the wallets that it makes have
+three-leaf addresses; the last test also moves coins to a two-leaf address.
 """
 
 from decimal import Decimal
 import os
+import random
 
 from test_framework.authproxy import JSONRPCException
 from test_framework.descriptors import descsum_create
+from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.messages import COIN
+from test_framework.shrincs import derive_from_bip32_child
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -77,6 +84,7 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         self.test_backup_and_a_row_of_unused_addresses()
         self.test_wallet_that_does_not_broadcast()
         self.test_transaction_that_the_mempool_refuses()
+        self.test_three_leaf_destination()
 
     def unspent(self, wallet):
         """All coins of the wallet, the locked ones too, by outpoint."""
@@ -586,6 +594,69 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         result = wallet.migratetop2mr(options | {"dry_run": False})
         assert_equal(([t["inputs"] for t in result["transactions"]], result["remaining"], result["complete"]), ([1], 0, True))
         assert_equal(sorted(node.getrawmempool()), sorted([second, result["transactions"][0]["txid"]]))
+
+    def test_three_leaf_destination(self):
+        self.log.info("To a three-leaf tree {Schnorr, {SHRINCS, SLH-DSA}}: the wallet shows it can spend through all three leaves, and uses no one-time key")
+        node = self.nodes[0]
+        self.restart_node(0, extra_args=self.extra_args[0] + ["-p2mrspend=shrincs"])
+        default = node.get_wallet_rpc(self.default_wallet_name)
+
+        def three_leaf_wallet(name, foreign_shrincs_change=False, three_leaf=True):
+            """A wallet with three-leaf P2MR descriptors that signs statefully, and a P2WPKH coin.
+            Without `three_leaf`, the descriptors have the two leaves of a wallet made before SHRINCS."""
+            master = ExtendedPrivateKey.from_seed(random.randbytes(32))
+            fp, account = master._fingerprint().hex(), master.derive_path("360h/1h/0h").to_string()
+            request = []
+            for internal in (0, 1):
+                shrincs = f"shrincs({master.to_string()}/360h/1h/3h/{internal}h/*h)"
+                if internal and foreign_shrincs_change:
+                    # A SHRINCS key that the wallet has no private key of.
+                    shrincs = f"shrincs({derive_from_bip32_child(random.randbytes(32))[1].hex()})"
+                slh = f"slh({master.to_string()}/360h/1h/1h/{internal}h/*h)"
+                pk = f"pk([{fp}/360h/1h/0h]{account}/{internal}/*)"
+                if three_leaf:
+                    request.append({"desc": descsum_create(f"mr({{{pk},{{{shrincs},{slh}}}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3], "shrincs_stateful": True})
+                else:
+                    request.append({"desc": descsum_create(f"mr({{{pk},{slh}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]})
+            legacy = descsum_create(f"wpkh({master.to_string()}/84h/1h/0h/0/*)")
+            request.append({"desc": legacy, "timestamp": "now", "range": [0, 3]})
+            node.createwallet(name, blank=True)
+            wallet = node.get_wallet_rpc(name)
+            assert all(r["success"] for r in wallet.importdescriptors(request))
+            default.sendtoaddress(node.deriveaddresses(legacy, [0, 0])[0], 1)
+            self.generate(node, 1, sync_fun=self.no_op)
+            return wallet
+
+        self.log.info("To a two-leaf tree {Schnorr, SLH-DSA}, as a wallet made before SHRINCS has: the wallet shows it can spend through both leaves")
+        wallet = three_leaf_wallet("two_leaf", three_leaf=False)
+        result = wallet.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["complete"]), ([1], True))
+        self.generate(node, 1, sync_fun=self.no_op)
+        (coin,) = wallet.listunspent()
+        assert is_p2mr(coin)
+        assert_equal(coin["address"], result["transactions"][0]["address"])
+        assert all("shrincs(" not in d["desc"] for d in mr_descriptors(wallet))
+
+        wallet = three_leaf_wallet("three_leaf")
+        state_file = (node.wallets_path if node.wallets_path.exists() else node.chain_path) / "three_leaf" / "wallet.dat.shrincs"
+        state = state_file.read_bytes()
+        result = wallet.migratetop2mr({"fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["complete"]), ([1], True))
+        result = wallet.migratetop2mr({"dry_run": False, "fee_rate": FEE_RATE})
+        assert_equal(([t["inputs"] for t in result["transactions"]], result["complete"]), ([1], True))
+        self.generate(node, 1, sync_fun=self.no_op)
+        (coin,) = wallet.listunspent()
+        assert is_p2mr(coin)
+        assert_equal(coin["address"], result["transactions"][0]["address"])
+        # No one-time key was used, and the state file was not written: same bytes, same generation.
+        assert_equal(state_file.read_bytes(), state)
+
+        self.log.info("No coin goes to a three-leaf address whose SHRINCS leaf the wallet cannot sign through")
+        wallet = three_leaf_wallet("foreign_shrincs", foreign_shrincs_change=True)
+        for dry_run in (True, False):
+            assert_raises_rpc_error(RPC_WALLET_ERROR, "through the SHRINCS leaf", wallet.migratetop2mr, {"dry_run": dry_run, "fee_rate": FEE_RATE})
+        assert_equal(node.getrawmempool(), [])
+        assert not is_p2mr(wallet.listunspent()[0])
 
 
 if __name__ == '__main__':

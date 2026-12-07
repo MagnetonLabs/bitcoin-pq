@@ -1356,6 +1356,13 @@ std::unique_ptr<FlatSigningProvider> DescriptorScriptPubKeyMan::GetSigningProvid
     return out_keys;
 }
 
+bool DescriptorScriptPubKeyMan::SignsThroughSLHDSA(common::P2MRLeaf leaf) const
+{
+    if (leaf != common::P2MRLeaf::SHRINCS) return leaf == common::P2MRLeaf::SLHDSA;
+    LOCK(cs_desc_man);
+    return P2MRLeafForTree(leaf, m_wallet_descriptor.descriptor->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value()) == common::P2MRLeaf::SLHDSA;
+}
+
 std::unique_ptr<SigningProvider> DescriptorScriptPubKeyMan::GetSolvingProvider(const CScript& script) const
 {
     return GetSigningProvider(script, false);
@@ -1370,7 +1377,7 @@ bool DescriptorScriptPubKeyMan::SignTransaction(CMutableTransaction& tx, const s
 {
     std::unique_ptr<FlatSigningProvider> keys = std::make_unique<FlatSigningProvider>();
     for (const auto& coin_pair : coins) {
-        std::unique_ptr<FlatSigningProvider> coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true, /*slh_keys=*/options.p2mr_leaf == common::P2MRLeaf::SLHDSA);
+        std::unique_ptr<FlatSigningProvider> coin_keys = GetSigningProvider(coin_pair.second.out.scriptPubKey, true, /*slh_keys=*/SignsThroughSLHDSA(options.p2mr_leaf));
         if (!coin_keys) {
             continue;
         }
@@ -1425,7 +1432,7 @@ std::optional<PSBTError> DescriptorScriptPubKeyMan::FillPSBT(PartiallySignedTran
         }
 
         std::unique_ptr<FlatSigningProvider> keys = std::make_unique<FlatSigningProvider>();
-        std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/options.sign, /*slh_keys=*/options.p2mr_leaf == common::P2MRLeaf::SLHDSA);
+        std::unique_ptr<FlatSigningProvider> script_keys = GetSigningProvider(script, /*include_private=*/options.sign, /*slh_keys=*/SignsThroughSLHDSA(options.p2mr_leaf));
         if (script_keys) {
             keys->Merge(std::move(*script_keys));
         } else {

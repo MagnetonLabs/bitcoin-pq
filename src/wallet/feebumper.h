@@ -48,6 +48,8 @@ bool TransactionCanBeBumped(const CWallet& wallet, const Txid& txid);
  * @param[in] require_mine Whether the original transaction must consist of inputs that can be spent by the wallet
  * @param[in] outputs Vector of new outputs to replace the bumped transaction's outputs
  * @param[in] original_change_index The position of the change output to deduct the fee from in the transaction being bumped
+ * @param[out] funded_vsize The size that the fee of the bump transaction was set for, its inputs
+ *                          sized as coin_control says (-1 if it could not be sized)
  */
 Result CreateRateBumpTransaction(CWallet& wallet,
     const Txid& txid,
@@ -58,13 +60,17 @@ Result CreateRateBumpTransaction(CWallet& wallet,
     CMutableTransaction& mtx,
     bool require_mine,
     const std::vector<CTxOut>& outputs,
-    std::optional<uint32_t> original_change_index = std::nullopt);
+    std::optional<uint32_t> original_change_index = std::nullopt,
+    int64_t* funded_vsize = nullptr);
 
 //! Sign the new transaction, under the rules for the next block that it was made under (read
 //! again if not given),
+//! @param max_vsize The size its fee was set for (CreateRateBumpTransaction's funded_vsize): a
+//!                  signed transaction larger than that is refused, as CreateTransaction refuses
+//!                  one (a SHRINCS input sized for a one-time key and signed statelessly)
 //! @return false if the tx couldn't be found or if it was
-//! impossible to create the signature(s)
-bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules = std::nullopt);
+//! impossible to create the signature(s), or if it is larger signed than max_vsize
+bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules = std::nullopt, bool shrincs_stateless = false, std::optional<int64_t> max_vsize = std::nullopt);
 
 //! Commit the bumpfee transaction.
 //! @return success in case of CWallet::CommitTransaction was successful,

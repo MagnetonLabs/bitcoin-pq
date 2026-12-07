@@ -492,14 +492,13 @@ static std::vector<RPCArg> FundTxDoc(bool solving_data = true)
     return args;
 }
 
+/** The caller first waits for the wallet to catch up with the chain (BlockUntilSyncedToCurrentChain),
+ *  so that it can hold cs_wallet from here until it signs. */
 CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransaction& tx, const std::vector<CRecipient>& recipients, const UniValue& options, CCoinControl& coinControl, bool override_min_fee)
 {
     // We want to make sure tx.vout is not used now that we are passing outputs as a vector of recipients.
     // This sets us up to remove tx completely in a future PR in favor of passing the inputs directly.
     CHECK_NONFATAL(tx.vout.empty());
-    // Make sure the results are valid at least up to the most recent block
-    // the user could have gotten from another RPC command prior to now
-    wallet.BlockUntilSyncedToCurrentChain();
 
     std::optional<unsigned int> change_position;
     bool lockUnspents = false;
@@ -846,6 +845,9 @@ RPCMethod fundrawtransaction()
     // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
     // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
     tx.vout.clear();
+    // Make sure the results are valid at least up to the most recent block
+    // the user could have gotten from another RPC command prior to now
+    pwallet->BlockUntilSyncedToCurrentChain();
     auto txr = FundTransaction(*pwallet, tx, recipients, options, coin_control, /*override_min_fee=*/true);
 
     UniValue result(UniValue::VOBJ);
@@ -1139,9 +1141,10 @@ static RPCMethod bumpfee_helper(std::string method_name)
     CAmount old_fee;
     CAmount new_fee;
     CMutableTransaction mtx;
+    int64_t funded_vsize{-1};
     // Targeting feerate bump.
     [&](){
-        switch (feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, /*require_mine=*/ !want_psbt, outputs, original_change_index)) {
+        switch (feebumper::CreateRateBumpTransaction(*pwallet, hash, coin_control, errors, old_fee, new_fee, mtx, /*require_mine=*/ !want_psbt, outputs, original_change_index, &funded_vsize)) {
             case feebumper::Result::OK:
                 return;
             case feebumper::Result::INVALID_ADDRESS_OR_KEY:
@@ -1163,7 +1166,13 @@ static RPCMethod bumpfee_helper(std::string method_name)
     // For bumpfee, return the new transaction id.
     // For psbtbumpfee, return the base64-encoded unsigned PSBT of the new transaction.
     if (!want_psbt) {
-        if (!feebumper::SignTransaction(*pwallet, mtx, coin_control.m_pq_rules)) {
+        // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
+        // through the stateless path: the signed size is checked as CreateTransaction checks it.
+        const std::optional<int64_t> max_vsize{pwallet->GetShrincsState() ? std::optional{funded_vsize} : std::nullopt};
+        if (!feebumper::SignTransaction(*pwallet, mtx, coin_control.m_pq_rules, /*shrincs_stateless=*/false, max_vsize)) {
+            if (max_vsize && GetVirtualTransactionSize(CTransaction(mtx)) > *max_vsize) {
+                throw JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+            }
             if (pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Transaction incomplete. Try psbtbumpfee instead.");
             }
@@ -1318,13 +1327,34 @@ RPCMethod send()
             // Clear tx.vout since it is not meant to be used now that we are passing outputs directly.
             // This sets us up for a future PR to completely remove tx from the function signature in favor of passing inputs directly
             rawTx.vout.clear();
+            // Make sure the results are valid at least up to the most recent block
+            // the user could have gotten from another RPC command prior to now
+            pwallet->BlockUntilSyncedToCurrentChain();
+            LOCK(pwallet->cs_wallet);
+
             // The transaction is funded and signed under one reading of the rules for the next block.
             const PQRules rules{pwallet->GetPQRules()};
             coin_control.m_pq_rules = rules;
+            // A transaction that this call signs and sends is signed under this hold of cs_wallet,
+            // as sendall's is: its SHRINCS inputs are sized for the one-time keys the state gives
+            // next. One that is returned (add_to_wallet false, psbt true), or that this wallet
+            // cannot sign (no private keys, locked, external signer), may be signed later or
+            // elsewhere: sized for the stateless path.
+            const bool psbt_opt_in{options.exists("psbt") && options["psbt"].get_bool()};
+            const bool add_to_wallet{options.exists("add_to_wallet") ? options["add_to_wallet"].get_bool() : true};
+            coin_control.m_shrincs_size_from_state = add_to_wallet && !psbt_opt_in &&
+                                                     !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) &&
+                                                     !pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) && !pwallet->IsLocked();
             auto txr = FundTransaction(*pwallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/false);
 
             CMutableTransaction tx = CMutableTransaction(*txr.tx);
-            return FinishTransaction(pwallet, options, tx, rules);
+            // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
+            // through the stateless path: the signed size is checked as CreateTransaction checks it.
+            std::optional<int64_t> max_vsize;
+            if (coin_control.m_shrincs_size_from_state && pwallet->GetShrincsState()) {
+                max_vsize = CalculateMaximumSignedTxSize(*txr.tx, pwallet.get(), &coin_control).vsize;
+            }
+            return FinishTransaction(pwallet, options, tx, rules, max_vsize);
         }
     };
 }

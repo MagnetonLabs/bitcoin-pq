@@ -317,6 +317,9 @@ private:
     std::unique_ptr<FlatSigningProvider> GetSigningProvider(const CScript& script, bool include_private = false, bool slh_keys = true) const;
     // Fetch the SigningProvider for a given index and optionally include private keys. Called by the above functions.
     std::unique_ptr<FlatSigningProvider> GetSigningProvider(int32_t index, bool include_private = false, bool slh_keys = true) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    //! Whether a signer that spends P2MR outputs through `leaf` signs through an SLH-DSA leaf of this
+    //! descriptor (P2MRLeafForTree), and so needs its SLH-DSA private keys.
+    bool SignsThroughSLHDSA(common::P2MRLeaf leaf) const;
 
     void Load();
 

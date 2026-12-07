@@ -158,7 +158,7 @@ bool TransactionCanBeBumped(const CWallet& wallet, const Txid& txid)
 }
 
 Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinControl& coin_control, std::vector<bilingual_str>& errors,
-                                 CAmount& old_fee, CAmount& new_fee, CMutableTransaction& mtx, bool require_mine, const std::vector<CTxOut>& outputs, std::optional<uint32_t> original_change_index)
+                                 CAmount& old_fee, CAmount& new_fee, CMutableTransaction& mtx, bool require_mine, const std::vector<CTxOut>& outputs, std::optional<uint32_t> original_change_index, int64_t* funded_vsize)
 {
     // For now, cannot specify both new outputs to use and an output index to send change
     if (!outputs.empty() && original_change_index.has_value()) {
@@ -324,6 +324,8 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     const auto& txr = *res;
     // Write back new fee if successful
     new_fee = txr.fee;
+    // The size the fee was set for, still under this hold of cs_wallet.
+    if (funded_vsize) *funded_vsize = CalculateMaximumSignedTxSize(*txr.tx, &wallet, &new_coin_control).vsize;
 
     // Write back transaction
     mtx = CMutableTransaction(*txr.tx);
@@ -331,7 +333,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     return Result::OK;
 }
 
-bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules) {
+bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optional<PQRules>& rules, bool shrincs_stateless, std::optional<int64_t> max_vsize) {
     LOCK(wallet.cs_wallet);
 
     if (wallet.IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
@@ -341,14 +343,15 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optio
         // First fill transaction with our data without signing,
         // so external signers are not asked to sign more than once.
         bool complete;
-        wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, rules);
-        auto err{wallet.FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete, /*n_signed=*/nullptr, rules)};
+        wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, rules, shrincs_stateless);
+        auto err{wallet.FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete, /*n_signed=*/nullptr, rules, shrincs_stateless)};
         if (err) return false;
-        complete = FinalizeAndExtractPSBT(psbtx, mtx);
-        return complete;
+        if (!FinalizeAndExtractPSBT(psbtx, mtx)) return false;
     } else {
-        return wallet.SignTransaction(mtx, rules);
+        if (!wallet.SignTransaction(mtx, rules, shrincs_stateless)) return false;
     }
+    // The fee was set for max_vsize: the signed transaction must not be larger.
+    return !max_vsize || GetVirtualTransactionSize(CTransaction(mtx)) <= *max_vsize;
 }
 
 Result CommitTransaction(CWallet& wallet, const Txid& txid, CMutableTransaction&& mtx, std::vector<bilingual_str>& errors, Txid& bumped_txid)

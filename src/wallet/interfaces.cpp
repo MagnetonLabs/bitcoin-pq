@@ -132,6 +132,11 @@ WalletTxOut MakeWalletTxOut(const CWallet& wallet,
     return result;
 }
 
+/** The graphical interface signs SHRINCS inputs statelessly, and sizes them so (H7 in
+ *  doc/pq/spec.md): it does not wait for queued notifications before it signs, which signing with
+ *  a one-time key needs. Every route below that sizes or signs a transaction reads this one value. */
+constexpr bool GUI_SHRINCS_STATELESS{true};
+
 class WalletImpl : public Wallet
 {
 public:
@@ -264,7 +269,9 @@ public:
         std::optional<unsigned int> change_pos) override
     {
         LOCK(m_wallet->cs_wallet);
-        return CreateTransaction(*m_wallet, recipients, change_pos, coin_control, sign);
+        CCoinControl gui_coin_control{coin_control};
+        gui_coin_control.m_shrincs_stateless = GUI_SHRINCS_STATELESS;
+        return CreateTransaction(*m_wallet, recipients, change_pos, gui_coin_control, sign);
     }
     void commitTransaction(CTransactionRef tx, const std::vector<std::string>& messages) override
     {
@@ -289,9 +296,11 @@ public:
         CMutableTransaction& mtx) override
     {
         std::vector<CTxOut> outputs; // just an empty list of new recipients for now
-        return feebumper::CreateRateBumpTransaction(*m_wallet.get(), txid, coin_control, errors, old_fee, new_fee, mtx, /* require_mine= */ true, outputs) == feebumper::Result::OK;
+        CCoinControl gui_coin_control{coin_control};
+        gui_coin_control.m_shrincs_stateless = GUI_SHRINCS_STATELESS;
+        return feebumper::CreateRateBumpTransaction(*m_wallet.get(), txid, gui_coin_control, errors, old_fee, new_fee, mtx, /* require_mine= */ true, outputs) == feebumper::Result::OK;
     }
-    bool signBumpTransaction(CMutableTransaction& mtx) override { return feebumper::SignTransaction(*m_wallet.get(), mtx); }
+    bool signBumpTransaction(CMutableTransaction& mtx) override { return feebumper::SignTransaction(*m_wallet.get(), mtx, /*rules=*/std::nullopt, GUI_SHRINCS_STATELESS); }
     bool commitBumpTransaction(const Txid& txid,
         CMutableTransaction&& mtx,
         std::vector<bilingual_str>& errors,
@@ -370,7 +379,7 @@ public:
         PartiallySignedTransaction& psbtx,
         bool& complete) override
     {
-        return m_wallet->FillPSBT(psbtx, options, complete, n_signed);
+        return m_wallet->FillPSBT(psbtx, options, complete, n_signed, /*rules=*/std::nullopt, GUI_SHRINCS_STATELESS);
     }
     WalletBalances getBalances() override
     {

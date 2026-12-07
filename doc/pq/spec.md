@@ -535,8 +535,8 @@ The signature and the key origin of a Schnorr leaf are in the fields that Taproo
   It never signs through the other kind in its place. An input is complete as soon as there is
   a signature for a leaf of either kind. With both, the finalizer takes the witness of the kind
   it is set to: `finalizepsbt` the smaller one, the Schnorr leaf, and `walletprocesspsbt` the
-  one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, and a Schnorr signature alone
-  does not complete the input there, Part 4).
+  one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, or the SHRINCS leaf of a tree
+  that has one, and a Schnorr signature alone does not complete the input there, Part 4).
 * The default hash type of a P2MR input is `SIGHASH_DEFAULT`.
 * No field has a public key above an SLH-DSA key: a key origin is a fingerprint and a path.
 
@@ -597,10 +597,14 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
 
 ### Wallet spending
 
-A wallet spends its P2MR coins through one kind of leaf, for all of them: the Schnorr leaf, or
-the SLH-DSA leaf when it is started with `-p2mrspend=slhdsa` (the default is `schnorr`). The
-option decides the signature and the size that the fee is set for, except in Phase B of
-`pqsunset`, where the wallet always uses the SLH-DSA leaf (Part 4):
+A wallet spends its P2MR coins through the kind of leaf that `-p2mrspend` names: the Schnorr leaf
+(the default, `schnorr`), or the SLH-DSA leaf when it is started with `-p2mrspend=slhdsa`. With
+`-p2mrspend=shrincs` it spends a coin whose tree has a SHRINCS leaf through that leaf and any other
+coin through its SLH-DSA leaf (Part 6, Wallet: spending through SHRINCS). The option decides the
+signature and the size that the fee is set for, except in Phase B of `pqsunset`, where the wallet
+uses the SLH-DSA leaf, or the SHRINCS leaf of a tree that has one (Part 4). The table is for the
+tree of two leaves; in the tree of three leaves the SLH-DSA leaf is at depth 2, so its control
+block is 65 bytes and an input through it weighs 32 more:
 
 | Leaf | Witness | Weight of an input | Size that the fee is set for |
 |---|---|---|---|
@@ -900,11 +904,12 @@ generate RPCs do not fail because of one.
 
 While the next block is in Phase B, the wallet keeps the rules of Phase A above, and:
 
-* It signs every input that spends a P2MR output through the SLH-DSA leaf, whatever `-p2mrspend`
-  says, and sets the fee of a transaction for the witness of that leaf (Part 3, Wallet spending).
-  Started with `-p2mrspend=schnorr`, it pays the fee of the SLH-DSA witness, never that of the
-  Schnorr leaf. `walletprocesspsbt` also finalizes an input that has signatures for both kinds of
-  leaf with the SLH-DSA leaf.
+* It signs every input that spends a P2MR output through the SLH-DSA leaf, or through the SHRINCS
+  leaf when the output's tree has one and `pqshrincs` is active (Part 6, Wallet: spending through
+  SHRINCS), whatever `-p2mrspend` says, and sets the fee of a transaction for the witness of that
+  leaf (Part 3, Wallet spending). Started with `-p2mrspend=schnorr`, it pays the fee of that
+  witness, never that of the Schnorr leaf. `walletprocesspsbt` also finalizes an input that has
+  signatures for both kinds of leaf with that leaf.
 * A coin outside P2MR is frozen. No command selects it (`sendtoaddress`, `sendmany`, `send`,
   `sendall`, `fundrawtransaction` and `walletcreatefundedpsbt`, also with `add_inputs`), so a
   payment that only such coins could fund fails with "Insufficient funds"; `sendall` without
@@ -960,7 +965,7 @@ refuses it (see Known limits).
 | E5 | The sunset rules apply to a block only if `pq` is active for it too. | Without `pq` a P2MR output can be spent by anyone, so forcing every output into one would hand the coins to anyone. | A node with `pq` off and `pqsunset` on enforces nothing. |
 | E6 | At the start of Phase A the mempool drops the transactions with a refused output and their descendants; at the start of Phase B it is emptied. | A miner never builds an invalid block from the mempool, and the generate RPCs do not fail. In Phase A the refused transactions are found from their outputs alone; in Phase B any spend can be refused, and emptying needs no script to be run again. | Valid spends, SLH-DSA ones included, are dropped at Phase B and must be broadcast again. |
 | E7 | `-vbparams=pqsunset` is refused outside regtest. No new RPC and no new RPC field. | A node that enforced these rules where the network does not would leave it. While the deployment is never active, every RPC answers as before. | A user computes the phase heights from E4 by hand. |
-| E8 | The wallet makes no refused output and makes change and new addresses P2MR from Phase A; in Phase B it signs P2MR through the SLH-DSA leaf whatever `-p2mrspend` says and treats coins outside P2MR as not spendable. | The wallet does not hand out an address that cannot be paid, or make a transaction that the mempool refuses. | A wallet without P2MR descriptors cannot receive or make change after Phase A until `createwalletdescriptor "p2mr"` is run; the error says so. |
+| E8 | The wallet makes no refused output and makes change and new addresses P2MR from Phase A; in Phase B it signs P2MR through the SLH-DSA leaf (the SHRINCS leaf of a tree that has one while `pqshrincs` is active, Part 6) whatever `-p2mrspend` says and treats coins outside P2MR as not spendable. | The wallet does not hand out an address that cannot be paid, or make a transaction that the mempool refuses. | A wallet without P2MR descriptors cannot receive or make change after Phase A until `createwalletdescriptor "p2mr"` is run; the error says so. |
 
 ### Differences from BIP 361
 
@@ -1647,3 +1652,67 @@ beside `wallet.dat`.
 | The three-leaf descriptor: its text, the three private keys kept, no key at or above the SHRINCS node, the addresses need both nodes, the SHRINCS key from the hardened child; without the leaf the two-leaf descriptor (`p2mr_wallet_descriptor_with_shrincs_leaf`) | `src/wallet/test/scriptpubkeyman_tests.cpp` |
 | A migrated wallet is marked and refuses the opt-in (`shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully`); the first reason is kept (`shrincsstate_tests_wallet/first_mark_is_kept`); on main nothing is recorded (`shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`) | `src/wallet/test/shrincsstate_tests.cpp` |
 | The three-leaf descriptors and addresses equal those made in Python from the master key; no extended public key inside `shrincs(`; stateless by default and so reported; the opt-in, kept after a restart, and refused when made a second time; two leaves with `pqshrincs` off and `getwalletinfo` unchanged; a two-leaf wallet gets the three-leaf pair, keeps finding and spends its old coin; with `pqshrincs` off, on, off and on across restarts, `createwalletdescriptor "p2mr"` makes the pair that fits active again, makes no third pair, and every coin on both pairs is spent; a wallet that made its SHRINCS keys statelessly cannot opt in by importing its own descriptors with `shrincs_stateful`, while a blank wallet can, in one call; `encryptwallet` chooses the tree by `pqshrincs`; a backup restored on a second node makes the same keys, refuses the opt-in through both RPCs, also after its state file is deleted; an import of `listdescriptors true`, of another seed, `addhdkey` with a key, and `createfromdump` refuse the opt-in; a stateful wallet that imports a private key turns stateless-only; a locked wallet runs out of addresses and gives none it cannot sign for; a restore on signet writes no state file | `test/functional/wallet_shrincs_create.py` |
+### Wallet: spending through SHRINCS
+
+While `pqshrincs` is active, a wallet started with `-p2mrspend=shrincs` spends its P2MR coins
+through the SHRINCS leaf of the three-leaf tree `{Schnorr, {SHRINCS, SLH-DSA}}`. The SHRINCS and
+SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr leaf is at depth
+1 (33 bytes). The size that the fee is set for is taken from the tree of the coin.
+
+1. **The leaf is chosen per input.** A coin whose tree has a SHRINCS leaf is sized and signed
+   through it; a coin whose tree has none (the two-leaf tree `{Schnorr, SLH-DSA}`) through its
+   SLH-DSA leaf. One transaction can spend both kinds of coin.
+2. **Stateful or stateless.** A wallet that opted in with `shrincs_stateful` (Wallet: SHRINCS keys
+   above) and whose state file it trusts signs with the next one-time key; every other SHRINCS
+   signature is stateless (5,777 bytes). A transaction that is signed and sent in the call that funds it
+   (`sendtoaddress`, `sendmany`, `bumpfee`; `send` without `psbt: true` or `add_to_wallet: false`;
+   `sendall`) is sized from the state under the same hold of the wallet lock that signs it. Its
+   signed size is checked against the size its fee was set for: a larger one (an input sized for a
+   one-time key and signed statelessly, because the state changed in between) is refused with
+   "The signed transaction is larger than its fee was set for: ...", and nothing is sent. So its fee is at
+   least the fee rate times the size of the signed transaction. A transaction that is returned, or
+   signed in another call or by another wallet (`fundrawtransaction`, `walletcreatefundedpsbt`,
+   `psbtbumpfee`, `send` with `psbt: true` or `add_to_wallet: false`, a wallet without private keys,
+   locked, or with an external signer) is sized for the stateless signature plus one byte, the
+   largest.
+3. **A one-time key never signs two messages.** `bumpfee` and every other signing of a changed
+   transaction take the next one-time key. Signing the same transaction again
+   (`signrawtransactionwithwallet`, `walletprocesspsbt`) while the wallet stays loaded gives the
+   same signature, bit for bit, and uses no further key. After the wallet is loaded again it signs
+   that transaction with the next one-time key: another signature, and one more key used.
+4. **In Phase B of `pqsunset`** the wallet signs a coin through its SHRINCS leaf when its tree has
+   one and `pqshrincs` is active, and otherwise through its SLH-DSA leaf, whatever `-p2mrspend`
+   says, as the first item of The wallet in Phase B (Part 4) says too. The check of a Phase B
+   transaction before it is reported complete includes the `OP_CHECKSHRINCS` rules.
+5. **The graphical interface always signs statelessly.** One value in the wallet interface that
+   it uses (`src/wallet/interfaces.cpp`) is read by both the sizing and the signing of each of its
+   routes (send, fee bump, PSBT). It uses no one-time key and writes nothing to the state file.
+6. **`migratetop2mr` proves the SHRINCS leaf too.** For an address whose tree has a SHRINCS leaf,
+   the proof of item 5 of Moving coins to P2MR addresses (Part 3) also signs through that leaf and
+   checks the witness with the `OP_CHECKSHRINCS` rules. That signature is stateless: the proof uses
+   no one-time key and writes nothing to the state file. If the wallet cannot sign through the
+   SHRINCS leaf, the call fails with an error that names that leaf, and no coin moves.
+7. **A switch to stateless-only is recorded in the wallet database before the state file is
+   written.** A crash between the two leaves a state file older than the database, which the wallet
+   does not trust: after a restart it signs statelessly, also when the old state file is put back
+   alone.
+
+Measured on regtest, a payment from one coin at a three-leaf address to one P2MR output:
+
+| Leaf | Signature | Weight | Size |
+|---|---|---|---|
+| Schnorr | 64 bytes | 513 | 129 vB |
+| SLH-DSA | 7,856 bytes | 8,339 | 2,085 vB |
+| SHRINCS, stateless | 5,777 bytes | 6,276 | 1,569 vB |
+| SHRINCS, stateful, first one-time key | 548 bytes | 1,047 | 262 vB |
+
+**Limits.** The sizes per input below are computed from the measured payments above (the weight of
+an input is that of the payment less 214), not measured on their own.
+
+| Limit | Worst case per input |
+|---|---|
+| A transaction funded under one leaf and signed under another pays the fee of the wrong leaf (the limit of Part 3, Wallet spending). Funded for SHRINCS and signed through SLH-DSA (signed by a node started with `-p2mrspend=slhdsa`, or without `pqshrincs` active) | Sized 1,516 vB, signed 2,032 vB: 516 vB of fee too little |
+| The same, funded under `-p2mrspend=schnorr` and signed through SHRINCS, stateless | Sized 75 vB, signed 1,516 vB: 20 times too little |
+| Funded in one call (sized stateless plus one byte) and signed statefully, also `send` with `psbt: true` or `add_to_wallet: false` | Sized 1,516 vB, signed 209 vB: about 7 times too much |
+| The graphical interface signs statelessly a coin that the wallet could sign statefully | 1,516 vB in place of 209 vB |
+| A later one-time key makes a larger stateful signature. A transaction sized and signed in one call pays for it; one funded first is sized for the stateless signature | Measured: 548 bytes at the first key, 564 at the second |

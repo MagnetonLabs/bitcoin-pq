@@ -164,6 +164,7 @@ const char* PointName(ShrincsCrashPoint point)
     case ShrincsCrashPoint::BEFORE_DATABASE: return "before_database";
     case ShrincsCrashPoint::BEFORE_SIGN: return "before_sign";
     case ShrincsCrashPoint::BEFORE_RELEASE: return "before_release";
+    case ShrincsCrashPoint::STATELESS_SWITCH: return "stateless_switch";
     }
     assert(false);
 }
@@ -175,7 +176,7 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
     if (parts.size() != 2) return std::nullopt;
     const auto n{ToIntegral<int>(parts[1])};
     if (!n || *n < 1) return std::nullopt;
-    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_DATABASE, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE}) {
+    for (const auto point : {ShrincsCrashPoint::BEFORE_WRITE, ShrincsCrashPoint::BEFORE_RENAME, ShrincsCrashPoint::BEFORE_DATABASE, ShrincsCrashPoint::BEFORE_SIGN, ShrincsCrashPoint::BEFORE_RELEASE, ShrincsCrashPoint::STATELESS_SWITCH}) {
         if (parts[0] == PointName(point)) return std::make_pair(point, *n);
     }
     return std::nullopt;
@@ -422,20 +423,31 @@ bool ShrincsState::WriteLocked(bool signing)
     // The generation counts as used also if the write fails, like the one-time key.
     ++m_generation;
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
-    if (!WriteTemp(m_file, contents)) return false;
-    if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
-    if (!CommitTemp(m_file)) return false;
-    if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
-    // Every write is recorded, so that no older file passes the check at load: also a switch to
-    // stateless-only that no signature follows. The database learns the generation only after the
-    // file is on the disk, so it is never ahead of a file this process wrote. Before a signature
-    // a failed record means no signature; after a switch to stateless-only the state stays
-    // stateless-only in memory and in the file.
-    if (m_record_generation && !m_record_generation(m_generation)) {
-        LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
-        return false;
+    const auto record{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
+        if (m_record_generation && !m_record_generation(m_generation)) {
+            LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
+            return false;
+        }
+        return true;
+    }};
+    // Every write is recorded, so that no older file passes the check at load.
+    if (!signing) {
+        // A switch to stateless-only: the database first. A stop between the two writes then
+        // leaves the database ahead of the state file, and that file, or any older one put back
+        // alone, loads stateless-only. The file is written also if the record failed: the state
+        // stays stateless-only in memory and in the file.
+        const bool recorded{record()};
+        MaybeCrash(ShrincsCrashPoint::STATELESS_SWITCH);
+        return WriteTemp(m_file, contents) && CommitTemp(m_file) && recorded;
     }
-    return true;
+    if (!WriteTemp(m_file, contents)) return false;
+    MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
+    if (!CommitTemp(m_file)) return false;
+    MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
+    // Before a signature the database learns the generation only after the file is on the disk,
+    // so it is never ahead of a file this process wrote for a one-time key; a failed record means
+    // no signature.
+    return record();
 }
 
 void ShrincsState::MaybeCrash(ShrincsCrashPoint point)

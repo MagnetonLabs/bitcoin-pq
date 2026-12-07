@@ -7,12 +7,20 @@
 #include <consensus/tx_check.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
+#include <interfaces/wallet.h>
 #include <key.h>
+#include <key_io.h>
 #include <policy/feerate.h>
 #include <policy/policy.h>
+#include <psbt.h>
+#include <script/descriptor.h>
 #include <script/solver.h>
+#include <shrincskey.h>
 #include <validation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/context.h>
+#include <wallet/feebumper.h>
+#include <wallet/shrincsstate.h>
 #include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/test/wallet_test_fixture.h>
@@ -144,6 +152,8 @@ public:
     interfaces::Chain& m_chain;
     PQSunsetPhase first{PQSunsetPhase::NONE};
     PQSunsetPhase then{PQSunsetPhase::NONE};
+    //! Whether pqshrincs is active for the next block.
+    bool shrincs_active{false};
     int flip_after{0};
     int questions{0};
     //! Whether an answer was not `first`.
@@ -157,7 +167,7 @@ public:
 
     int pqSunsetPhase() override { return static_cast<int>(Answer()); }
     bool isP2MRActive() override { return true; }
-    interfaces::NextBlockPQRules nextBlockPQRules() override { return {.p2mr_active = true, .sunset_phase = static_cast<int>(Answer())}; }
+    interfaces::NextBlockPQRules nextBlockPQRules() override { return {.p2mr_active = true, .sunset_phase = static_cast<int>(Answer()), .shrincs_active = shrincs_active}; }
 
     std::optional<int> getHeight() override { return m_chain.getHeight(); }
     uint256 getBlockHash(int height) override { return m_chain.getBlockHash(height); }
@@ -345,6 +355,171 @@ BOOST_FIXTURE_TEST_CASE(pqsunset_signed_size_backstop, PQSunsetPhaseSetup)
     const auto res{Pay(coin_control)};
     BOOST_REQUIRE(!res);
     BOOST_CHECK(util::ErrorString(res).original.find("Signed P2MR input is larger than its fee was set for") != std::string::npos);
+}
+
+/** A wallet that signs statefully through the SHRINCS leaf (-p2mrspend=shrincs, a state of its own)
+ *  and has one confirmed coin of 1 BTC at a three-leaf P2MR tree {Schnorr, {SHRINCS, SLH-DSA}}, and
+ *  the wallet interface that the graphical interface uses for it. */
+struct ShrincsGuiSetup : public TestChain100Setup {
+    PhaseChain chain{*m_node.chain};
+    std::shared_ptr<CWallet> wallet{std::make_shared<CWallet>(&chain, "", CreateMockableWalletDatabase())};
+    WalletContext context;
+    std::unique_ptr<interfaces::Wallet> gui;
+    COutPoint coin;
+    CScript coin_script;
+
+    ShrincsGuiSetup()
+    {
+        chain.shrincs_active = true;
+        CExtKey master;
+        master.SetSeed(std::array<std::byte, 32>{});
+        const std::string xprv{EncodeExtKey(master)};
+        CExtKey account{master};
+        for (const uint32_t step : {360U, 1U, 0U}) BOOST_REQUIRE(account.Derive(account, step | 0x80000000U));
+        const std::string desc_str{"mr({pk(" + EncodeExtKey(account) + "/0/*),{shrincs(" + xprv + "/360h/1h/3h/0h/*h),slh(" + xprv + "/360h/1h/1h/0h/*h)}})"};
+        FlatSigningProvider keys;
+        std::string error;
+        auto parsed{Parse(desc_str, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+        BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
+        {
+            LOCK(wallet->cs_wallet);
+            wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+            wallet->m_keypool_size = 1;
+            wallet->m_max_aps_fee = -1;
+            wallet->m_p2mr_leaf = common::P2MRLeaf::SHRINCS;
+            wallet->m_default_change_type = OutputType::BECH32;
+            WalletBatch batch{wallet->GetDatabase()};
+            wallet->SetupDescriptorScriptPubKeyMan(batch, master, OutputType::BECH32, /*internal=*/true);
+            WalletDescriptor w_desc{std::move(parsed[0]), /*creation_time=*/0, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0};
+            auto spkm{wallet->AddWalletDescriptor(w_desc, keys, "", /*internal=*/false)};
+            BOOST_REQUIRE(spkm);
+            const auto scripts{spkm->get().GetScriptPubKeys()};
+            BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+            coin_script = *scripts.begin();
+            BOOST_REQUIRE(coin_script.IsPayToMerkleRoot());
+        }
+        auto state{ShrincsState::Create(ShrincsState::FileFor(m_path_root / "gui.dat"), m_rng.rand256())};
+        BOOST_REQUIRE(state);
+        wallet->SetUpShrincsState(std::move(*state));
+
+        const CMutableTransaction funding{CreateValidMempoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/1, coinbaseKey,
+                                                                        coin_script, COIN, /*submit=*/false)};
+        coin = COutPoint{funding.GetHash(), 0};
+        const CBlock block{CreateAndProcessBlock({funding}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()))};
+        WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(101, block.GetHash()));
+        WalletRescanReserver reserver(*wallet);
+        reserver.reserve();
+        BOOST_REQUIRE(wallet->ScanForWalletTransactions(block.GetHash(), /*start_height=*/101, /*max_height=*/{}, reserver, /*save_progress=*/false).status == CWallet::ScanResult::SUCCESS);
+
+        context.chain = &chain;
+        context.args = &m_args;
+        gui = interfaces::MakeWallet(context, wallet);
+        BOOST_REQUIRE(gui);
+    }
+
+    //! The one-time keys the state has given out, and its generation.
+    std::pair<std::map<ShrincsPubKey, uint64_t>, uint64_t> State() const
+    {
+        const ShrincsState& state{*Assert(wallet->GetShrincsState())};
+        return {state.NextIndexes(), state.Generation()};
+    }
+
+    //! The signature of the input that spends the coin.
+    std::vector<unsigned char> CoinSignature(const CTransaction& tx) const
+    {
+        for (const CTxIn& txin : tx.vin) {
+            if (txin.prevout == coin) return txin.scriptWitness.stack.at(0);
+        }
+        return {};
+    }
+};
+
+//! The graphical interface signs SHRINCS inputs statelessly, and sizes them so: through each of its
+//! routes, a wallet that signs statefully elsewhere uses no one-time key there, and the fee is at
+//! least the fee rate times the size of the signed transaction.
+BOOST_FIXTURE_TEST_CASE(shrincs_gui_signs_stateless, ShrincsGuiSetup)
+{
+    const CFeeRate feerate{10000};
+    CCoinControl coin_control;
+    coin_control.m_feerate = feerate;
+    coin_control.fOverrideFeeRate = true;
+    const CRecipient recipient{WitnessV2P2MR{uint256::ONE}, COIN / 10, /*subtract_fee=*/false};
+    const auto before{State()};
+    BOOST_CHECK(before.first.empty());
+
+    // Send: the transaction the graphical interface makes and signs in one call.
+    const auto created{gui->createTransaction({recipient}, coin_control, /*sign=*/true, /*change_pos=*/std::nullopt)};
+    BOOST_REQUIRE(created);
+    const CTransaction& tx{*created->tx};
+    BOOST_CHECK_EQUAL(CoinSignature(tx).size(), ShrincsSignatureSize(std::nullopt));
+    BOOST_CHECK_GE(created->fee, feerate.GetFee(GetVirtualTransactionSize(tx)));
+    BOOST_CHECK(State() == before);
+
+    // The same transaction without its signature, signed again through the route of a fee bump,
+    // and through the route of a PSBT.
+    CMutableTransaction unsigned_tx{tx};
+    for (CTxIn& txin : unsigned_tx.vin) txin.scriptWitness.SetNull();
+    CMutableTransaction bumped{unsigned_tx};
+    BOOST_CHECK(gui->signBumpTransaction(bumped));
+    BOOST_CHECK_EQUAL(CoinSignature(CTransaction{bumped}).size(), ShrincsSignatureSize(std::nullopt));
+    BOOST_CHECK(State() == before);
+
+    PartiallySignedTransaction psbt{unsigned_tx};
+    common::PSBTFillOptions options;
+    options.sign = true;
+    options.finalize = true;
+    bool complete{false};
+    BOOST_CHECK(!gui->fillPSBT(options, /*n_signed=*/nullptr, psbt, complete));
+    BOOST_CHECK(complete);
+    CMutableTransaction from_psbt{unsigned_tx};
+    for (size_t i{0}; i < from_psbt.vin.size(); ++i) from_psbt.vin[i].scriptWitness = psbt.inputs.at(i).final_script_witness;
+    BOOST_CHECK_EQUAL(CoinSignature(CTransaction{from_psbt}).size(), ShrincsSignatureSize(std::nullopt));
+    BOOST_CHECK(State() == before);
+
+    // The same wallet through the commands of the node (CreateTransaction directly) signs statefully.
+    const auto stateful{CreateTransaction(*wallet, {recipient}, /*change_pos=*/std::nullopt, coin_control)};
+    BOOST_REQUIRE(stateful);
+    BOOST_CHECK_EQUAL(CoinSignature(*stateful->tx).size(), ShrincsSignatureSize(0));
+    BOOST_CHECK_EQUAL(State().first.size(), 1U);
+    BOOST_CHECK_EQUAL(State().first.begin()->second, 1U);
+}
+
+//! A fee bump sized for the next one-time key and signed statelessly (here: the wallet turned
+//! stateless-only between the two, as another wallet with the same keys can make it) is refused,
+//! not sent with a fee for a smaller transaction. It uses no one-time key.
+BOOST_FIXTURE_TEST_CASE(shrincs_bumpfee_signed_size_checked, ShrincsGuiSetup)
+{
+    CCoinControl coin_control;
+    coin_control.m_feerate = CFeeRate{10000};
+    coin_control.fOverrideFeeRate = true;
+    const auto created{CreateTransaction(*wallet, {CRecipient{WitnessV2P2MR{uint256::ONE}, COIN / 10, /*subtract_fee=*/false}}, /*change_pos=*/std::nullopt, coin_control)};
+    BOOST_REQUIRE(created);
+    BOOST_REQUIRE_EQUAL(CoinSignature(*created->tx).size(), ShrincsSignatureSize(0));
+    WITH_LOCK(wallet->cs_wallet, BOOST_REQUIRE(wallet->AddToWallet(created->tx, TxStateInactive{})));
+
+    // As bumpfee makes it: sized for the one-time keys the state gives next.
+    CCoinControl bump_control;
+    bump_control.m_feerate = CFeeRate{20000};
+    bump_control.m_pq_rules = wallet->GetPQRules();
+    bump_control.m_shrincs_size_from_state = true;
+    std::vector<bilingual_str> errors;
+    CAmount old_fee{0}, new_fee{0};
+    CMutableTransaction mtx;
+    int64_t funded_vsize{-1};
+    BOOST_REQUIRE(feebumper::CreateRateBumpTransaction(*wallet, created->tx->GetHash(), bump_control, errors, old_fee, new_fee, mtx,
+                                                       /*require_mine=*/true, /*outputs=*/{}, /*original_change_index=*/std::nullopt, &funded_vsize) == feebumper::Result::OK);
+    // Funded for a stateful signature: far smaller than a stateless one.
+    BOOST_REQUIRE_GT(funded_vsize, 0);
+    BOOST_CHECK_LT(funded_vsize, GetVirtualTransactionSize(*created->tx) + int64_t(ShrincsSignatureSize(std::nullopt) - ShrincsSignatureSize(0)) / 4);
+    BOOST_CHECK_GE(new_fee, bump_control.m_feerate->GetFee(funded_vsize));
+
+    BOOST_REQUIRE(wallet->GetShrincsState()->SetStatelessOnly("another wallet with the same keys"));
+    const auto before{State().first};
+    BOOST_CHECK(!feebumper::SignTransaction(*wallet, mtx, bump_control.m_pq_rules, /*shrincs_stateless=*/false, funded_vsize));
+    // It was signed statelessly, larger than its fee was set for, and is not handed back as signed.
+    BOOST_CHECK_EQUAL(CoinSignature(CTransaction{mtx}).size(), ShrincsSignatureSize(std::nullopt));
+    BOOST_CHECK_GT(GetVirtualTransactionSize(CTransaction{mtx}), funded_vsize);
+    BOOST_CHECK(State().first == before);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
