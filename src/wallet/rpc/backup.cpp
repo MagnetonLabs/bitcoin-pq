@@ -188,15 +188,6 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             if (shrincs_stateful && wallet.ShrincsOptInTooLate()) {
                 throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_OPT_IN_ONCE_ERROR});
             }
-            const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
-            if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
-        }
-        // Any other private key may be in another wallet too, and createwalletdescriptor may make
-        // SHRINCS keys from it: from now on this wallet signs them statelessly only.
-        if (!shrincs_stateful && (!keys.keys.empty() || !keys.slh_keys.empty() || !keys.shrincs_keys.empty())) {
-            if (const util::Result<void> res{wallet.MarkShrincsStatelessOnly("a descriptor with private keys was imported")}; !res) {
-                throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
-            }
         }
 
         // Range check
@@ -257,6 +248,9 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import private keys to a wallet with private keys disabled");
         }
 
+        // Every descriptor of the request is checked before the SHRINCS state changes and before
+        // the first one is added: a request that is refused changes nothing.
+        std::vector<std::pair<std::unique_ptr<Descriptor>, bool>> checked;
         for (size_t j = 0; j < parsed_descs.size(); ++j) {
             auto parsed_desc = std::move(parsed_descs[j]);
             if (parsed_descs.size() == 2) {
@@ -304,11 +298,26 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
                     throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import an unused() descriptor when its private key is already in the wallet");
                 }
             }
+            checked.emplace_back(std::move(parsed_desc), desc_internal);
+        }
 
-            WalletDescriptor w_desc(std::move(parsed_desc), timestamp, range_start, range_end, next_index);
+        if (has_shrincs && !keys.keys.empty()) {
+            const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
+            if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+        }
+        // Any other private key may be in another wallet too, and createwalletdescriptor may make
+        // SHRINCS keys from it: from now on this wallet signs them statelessly only.
+        if (!shrincs_stateful && (!keys.keys.empty() || !keys.slh_keys.empty() || !keys.shrincs_keys.empty())) {
+            if (const util::Result<void> res{wallet.MarkShrincsStatelessOnly("a descriptor with private keys was imported")}; !res) {
+                throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+            }
+        }
+
+        for (auto& [checked_desc, checked_internal] : checked) {
+            WalletDescriptor w_desc(std::move(checked_desc), timestamp, range_start, range_end, next_index);
 
             // Add descriptor to the wallet
-            auto spk_manager_res = wallet.AddWalletDescriptor(w_desc, keys, label, desc_internal);
+            auto spk_manager_res = wallet.AddWalletDescriptor(w_desc, keys, label, checked_internal);
 
             if (!spk_manager_res) {
                 throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Could not add descriptor '%s': %s", descriptor, util::ErrorString(spk_manager_res).original));
@@ -321,11 +330,11 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
                 if (!w_desc.descriptor->GetOutputType()) {
                     warnings.push_back("Unknown output type, cannot set descriptor to active.");
                 } else {
-                    wallet.AddActiveScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), desc_internal);
+                    wallet.AddActiveScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), checked_internal);
                 }
             } else {
                 if (w_desc.descriptor->GetOutputType()) {
-                    wallet.DeactivateScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), desc_internal);
+                    wallet.DeactivateScriptPubKeyMan(spk_manager.GetID(), *w_desc.descriptor->GetOutputType(), checked_internal);
                 }
             }
         }

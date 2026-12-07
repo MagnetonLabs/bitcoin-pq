@@ -521,10 +521,29 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         xpub = copy.addhdkey()["xpub"]
         assert_raises_rpc_error(RPC_WALLET_ERROR, refused(IMPORTED_SHRINCS), copy.createwalletdescriptor, "p2mr", hdkey=xpub, shrincs_stateful=True)
 
-        self.log.info("A stateful wallet that imports any private key signs statelessly from then on")
+        self.log.info("An import that fails changes no SHRINCS state: a stateful wallet stays stateful")
         stateful = node.get_wallet_rpc("stateful")
         assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
         wpkh = [d for d in node.get_wallet_rpc(self.default_wallet_name).listdescriptors(True)["descriptors"] if d["desc"].startswith("wpkh(")][0]
+        bad_range = {"timestamp": "now", "range": [0, 3], "next_index": 9}
+        for desc in (private[0]["desc"], wpkh["desc"]):
+            res = stateful.importdescriptors([{"desc": desc, **bad_range}])
+            assert_equal([(r["success"], r["error"]["message"]) for r in res], [(False, "next_index is out of range")])
+            assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+
+        self.log.info("An import that fails writes no state file and no mark to a wallet without a state")
+        node.createwallet("failed_import", blank=True)
+        failed = node.get_wallet_rpc("failed_import")
+        for desc in (private[0]["desc"], wpkh["desc"]):
+            res = failed.importdescriptors([{"desc": desc, **bad_range}])
+            assert_equal([(r["success"], r["error"]["message"]) for r in res], [(False, "next_index is out of range")])
+            assert not state_file(node, "failed_import").exists()
+        # Nothing marked it: its first SHRINCS keys, imported with shrincs_stateful, sign statefully.
+        assert_equal(failed.importdescriptors(flagged), [{"success": True}, {"success": True}])
+        assert_equal(failed.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        node.unloadwallet("failed_import")
+
+        self.log.info("A stateful wallet that imports any private key signs statelessly from then on")
         res = stateful.importdescriptors([{"desc": wpkh["desc"], "timestamp": "now", "range": [0, 2]}])
         assert_equal(res, [{"success": True}])
         assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": IMPORTED})
