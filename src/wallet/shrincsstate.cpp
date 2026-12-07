@@ -397,13 +397,6 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     // the new state or the old one, and either is safe while no signature with this key exists.
     m_next[pubkey] = next + 1;
     if (!WriteLocked(/*signing=*/true)) return false;
-    MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
-    // The database learns the generation only after the file is on the disk: it is never ahead
-    // of a file that this process wrote. If it cannot record it, no signature.
-    if (m_record_generation && !m_record_generation(m_generation)) {
-        LogError("SHRINCS state: cannot record generation %u in the wallet database; no signature", m_generation);
-        return false;
-    }
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
     index = next;
@@ -431,7 +424,18 @@ bool ShrincsState::WriteLocked(bool signing)
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
     if (!WriteTemp(m_file, contents)) return false;
     if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
-    return CommitTemp(m_file);
+    if (!CommitTemp(m_file)) return false;
+    if (signing) MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
+    // Every write is recorded, so that no older file passes the check at load: also a switch to
+    // stateless-only that no signature follows. The database learns the generation only after the
+    // file is on the disk, so it is never ahead of a file this process wrote. Before a signature
+    // a failed record means no signature; after a switch to stateless-only the state stays
+    // stateless-only in memory and in the file.
+    if (m_record_generation && !m_record_generation(m_generation)) {
+        LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
+        return false;
+    }
+    return true;
 }
 
 void ShrincsState::MaybeCrash(ShrincsCrashPoint point)

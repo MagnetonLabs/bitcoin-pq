@@ -2276,10 +2276,17 @@ util::Result<void> CWallet::LoadShrincsState()
     WalletBatch batch{GetDatabase()};
     const std::optional<uint256> instance_id{batch.ReadShrincsInstance()};
     if (!instance_id && !fs::exists(file)) return {};
-    // A database without the record has seen no signature after a recorded generation: 0.
-    auto state{ShrincsState::Load(file, instance_id, batch.ReadShrincsGeneration().value_or(0))};
+    // A database without the record has recorded no write: 0.
+    const uint64_t database_generation{batch.ReadShrincsGeneration().value_or(0)};
+    auto state{ShrincsState::Load(file, instance_id, database_generation)};
     if (!state) return util::Error{util::ErrorString(state)};
     SetUpShrincsState(std::move(*state));
+    // A file ahead of the database (the database put back alone, a stop between the two writes, or
+    // the stateless write of Load()): the database catches up before anything can be signed, so
+    // that no older file passes later. If it cannot, the wallet does not sign statefully.
+    if (const uint64_t generation{m_shrincs_state->Generation()}; generation > database_generation && !batch.WriteShrincsGeneration(generation)) {
+        m_shrincs_state->SetStatelessOnly("the SHRINCS state generation cannot be recorded in the wallet database");
+    }
     {
         // A state file put back on its own may give out one-time keys that this wallet's own
         // transactions show as used. They are checked before anything can be signed.

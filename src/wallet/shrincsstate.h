@@ -87,9 +87,9 @@ public:
     const uint256& InstanceId() const { return m_instance_id; }
     //! The generation of the last write.
     uint64_t Generation() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    /** How Reserve() records a generation in the wallet database, after the state file is on the
-     *  disk and before it gives out a one-time key; false if the record could not be committed.
-     *  Without it, Reserve() records nothing. */
+    /** How every write records its generation in the wallet database, after the state file is on
+     *  the disk (and, in Reserve(), before a one-time key is given out); false if the record could
+     *  not be committed, which fails the write. Without it, nothing is recorded. */
     void SetGenerationRecord(std::function<bool(uint64_t)> record) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     const fs::path& File() const { return m_file; }
 
