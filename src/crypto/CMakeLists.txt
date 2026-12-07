@@ -6,6 +6,7 @@ add_library(bitcoin_crypto STATIC EXCLUDE_FROM_ALL
   $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},Generic>>:aes.cpp>
   chacha20.cpp
   chacha20poly1305.cpp
+  fndsa.cpp
   hex_base.cpp
   hkdf_sha256_32.cpp
   hmac_sha256.cpp

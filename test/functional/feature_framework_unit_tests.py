@@ -22,6 +22,7 @@ TEST_FRAMEWORK_MODULES = [
     "crypto.chacha20",
     "crypto.ellswift",
     "extendedkey",
+    "fndsa",
     "key",
     "messages",
     "crypto.muhash",
