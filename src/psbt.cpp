@@ -431,6 +431,16 @@ PSBTP2MRInputFields PSBTInput::GetP2MRFields(const uint256* merkle_root) const
         } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_P2MR_MERKLE_ROOT)}) {
             if (!key->empty() || field.value.size() != uint256::size()) continue;
             fields.spenddata.merkle_root = uint256{field.value};
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_FNDSA_SIG)}) {
+            // As PSBT_IN_PQ_SLHDSA_SIG, with the 897-byte public key.
+            if (key->size() != FNDSAPubKey::SIZE + uint256::size()) continue;
+            if (field.value.size() != FNDSA_SIGNATURE_SIZE && field.value.size() != FNDSA_SIGNATURE_SIZE + 1) continue;
+            fields.fndsa_sigs.emplace(std::pair{FNDSAPubKey{key->first<FNDSAPubKey::SIZE>()}, uint256{key->subspan(FNDSAPubKey::SIZE)}}, field.value);
+        } else if (const auto key{PQKeyData(field, PSBT_IN_PQ_FNDSA_DERIVATION)}) {
+            if (key->size() != FNDSAPubKey::SIZE) continue;
+            if (auto derivation{ParseSLHDSADerivation(field.value)}) {
+                fields.fndsa_derivations.emplace(FNDSAPubKey{key->first<FNDSAPubKey::SIZE>()}, std::move(*derivation));
+            }
         }
     }
     return fields;
@@ -447,6 +457,11 @@ PSBTP2MROutputFields PSBTOutput::GetP2MRFields() const
             if (key->size() != SLHDSAPubKey::SIZE) continue;
             if (auto derivation{ParseSLHDSADerivation(field.value)}) {
                 fields.slhdsa_derivations.emplace(SLHDSAPubKey{key->first<SLHDSAPubKey::SIZE>()}, std::move(*derivation));
+            }
+        } else if (const auto key{PQKeyData(field, PSBT_OUT_PQ_FNDSA_DERIVATION)}) {
+            if (key->size() != FNDSAPubKey::SIZE) continue;
+            if (auto derivation{ParseSLHDSADerivation(field.value)}) {
+                fields.fndsa_derivations.emplace(FNDSAPubKey{key->first<FNDSAPubKey::SIZE>()}, std::move(*derivation));
             }
         }
     }
@@ -521,6 +536,8 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
     sigdata.p2mr_spenddata.Merge(std::move(p2mr.spenddata));
     sigdata.slhdsa_sigs.merge(p2mr.slhdsa_sigs);
     sigdata.slhdsa_misc_pubkeys.merge(p2mr.slhdsa_derivations);
+    sigdata.fndsa_sigs.merge(p2mr.fndsa_sigs);
+    sigdata.fndsa_misc_pubkeys.merge(p2mr.fndsa_derivations);
 }
 
 void PSBTInput::FromSignatureData(const SignatureData& sigdata)
@@ -604,6 +621,14 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
     }
     for (const auto& [pubkey, derivation] : sigdata.slhdsa_misc_pubkeys) {
         PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_SLHDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
+    }
+    for (const auto& [pubkey_leaf, sig] : sigdata.fndsa_sigs) {
+        std::vector<unsigned char> key_data{pubkey_leaf.first.Bytes().begin(), pubkey_leaf.first.Bytes().end()};
+        key_data.insert(key_data.end(), pubkey_leaf.second.begin(), pubkey_leaf.second.end());
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_FNDSA_SIG, key_data, sig));
+    }
+    for (const auto& [pubkey, derivation] : sigdata.fndsa_misc_pubkeys) {
+        PutPQField(m_proprietary, MakePQField(PSBT_IN_PQ_FNDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
     }
 }
 
@@ -723,6 +748,9 @@ void PSBTOutput::FromSignatureData(const SignatureData& sigdata)
     }
     for (const auto& [pubkey, derivation] : sigdata.slhdsa_misc_pubkeys) {
         PutPQField(m_proprietary, MakePQField(PSBT_OUT_PQ_SLHDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
+    }
+    for (const auto& [pubkey, derivation] : sigdata.fndsa_misc_pubkeys) {
+        PutPQField(m_proprietary, MakePQField(PSBT_OUT_PQ_FNDSA_DERIVATION, pubkey.Bytes(), SerializeSLHDSADerivation(derivation)));
     }
 }
 
@@ -949,6 +977,10 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == SLHDSA_SIGNATURE_SIZE : (sig.size() == SLHDSA_SIGNATURE_SIZE + 1 && sig.back() == sighash)};
             if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
+        for (const auto& [_, sig] : sigdata.fndsa_sigs) {
+            const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == FNDSA_SIGNATURE_SIZE : (sig.size() == FNDSA_SIGNATURE_SIZE + 1 && sig.back() == sighash)};
+            if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+        }
     }
 
     // Final fields that did not pass the check above are invalid when that check knew every spent
@@ -964,12 +996,16 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     } else {
         MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf});
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
-        const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
-        // In Phase B of pqsunset a witness of the Schnorr leaf is refused, so a Schnorr signature in
-        // the PSBT does not complete the input.
-        if (!sig_complete && p2mr && !(options.pq_sunset && other_leaf == P2MRLeaf::SCHNORR)) {
-            // A signature for the leaf of the other kind that is in the PSBT completes the input
-            // as well: whoever made that signature chose the leaf. None is made here.
+        for (const P2MRLeaf other_leaf : {P2MRLeaf::SCHNORR, P2MRLeaf::SLHDSA, P2MRLeaf::FNDSA}) {
+            if (sig_complete || !p2mr || other_leaf == options.p2mr_leaf) continue;
+            // In Phase B of pqsunset a witness of the Schnorr leaf is refused, so a Schnorr
+            // signature in the PSBT does not complete the input.
+            if (options.pq_sunset && other_leaf == P2MRLeaf::SCHNORR) continue;
+            // A witness of a Falcon-512 leaf only while OP_CHECKFNDSA is defined for the next block:
+            // before, the opcode is OP_SUCCESS, which the mempool refuses.
+            if (!options.fndsa_active && other_leaf == P2MRLeaf::FNDSA) continue;
+            // A signature for a leaf of another kind that is in the PSBT completes the input as
+            // well: whoever made that signature chose the leaf. None is made here.
             MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
         }

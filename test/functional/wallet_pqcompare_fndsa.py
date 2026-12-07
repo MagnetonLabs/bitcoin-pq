@@ -28,6 +28,10 @@ Rows of the comparison matrix:
 - W7: bumpfee twice; each of the three transactions pays enough, the last is mined.
 - W8: a copy of the wallet file on node 1 and the wallet on node 0 pay from coins of the same key
   without knowing of each other.
+- W9: PSBTs: processed twice, signed without finalizing then finalized (by the node and by the
+  wallet), and funded by a watch-only copy and completed by the signing wallet. The signature and
+  the origin of the Falcon-512 key travel in "bitcoin-pq" fields of subtypes 0x08 and 0x09 of an
+  input, the origin of a key of an output in subtype 0x04.
 - W10: the fee that walletcreatefundedpsbt sets against the size of the mined transaction.
 
 Also measured: the largest standard transaction in inputs, from coins of one wallet.
@@ -41,6 +45,7 @@ import hashlib
 from decimal import Decimal
 import json
 import os
+import re
 import threading
 import time
 
@@ -72,6 +77,10 @@ GATE_ERROR = "-p2mrspend=fndsa: the pqfndsa deployment is not active for the nex
 KEYPOOL_SIZE = 1000
 ADDRESS_ERROR = "No address with a Falcon-512 leaf before the pqfndsa deployment is active for the next block: until then OP_CHECKFNDSA is OP_SUCCESS, and anyone can spend from such an address"
 IMPORT_ERROR = "Cannot import a descriptor with a Falcon-512 leaf before the pqfndsa deployment is active for the next block: until then OP_CHECKFNDSA is OP_SUCCESS, and anyone can spend from its addresses"
+PQ_IDENTIFIER = b"bitcoin-pq".hex()
+PQ_IN_FNDSA_SIG = 8
+PQ_IN_FNDSA_DERIVATION = 9
+PQ_OUT_FNDSA_DERIVATION = 4
 MAX_STANDARD_TX_WEIGHT = 400000
 # SHA-256 of the Falcon-512 public key of (wallet seed byte, internal, index): the key that
 # crypto_sign_keypair of the untouched round 3 reference implementation (falcon512int) makes from
@@ -79,6 +88,7 @@ MAX_STANDARD_TX_WEIGHT = 400000
 KEY_DIGESTS = {
     (0x01, 0, 0): "0923d617e1bd55c39540d82f5265fc66c047acc15fdc0b57e485a48a0bea1986",
     (0x08, 0, 3): "a0488196dd83e388bf6a1b9e6a50223426d38a2228bca941667196c18e6803dc",
+    (0x0d, 0, 0): "4e970b02fcb139ace569a00b30ed29ff8e24bb7cec2c287ae25419610cf132c0",
 }
 
 
@@ -574,6 +584,74 @@ class WalletPQCompareFNDSATest(BitcoinTestFramework):
         leaves = {tx_from_hex(w.gettransaction(t)["hex"]).wit.vtxinwit[0].scriptWitness.stack[1] for w, t in ((wallet, txid_wallet), (clone, txid_clone), (wallet, conflict_wallet), (clone, conflict_clone))}
         assert_equal(len(leaves), 1)
 
+    def test_psbt(self):
+        self.log.info("W9: PSBTs processed twice, signed without finalizing then finalized, and funded by a watch-only copy")
+        node = self.nodes[0]
+        wallet, keys = self.make_wallet(node, "w9", b"\x0d" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1, 1, 1])
+
+        # Processed twice: the same transaction both times, with different signatures (signing is
+        # randomized), both valid; processing the result again changes nothing.
+        funded = wallet.walletcreatefundedpsbt([coins[0]], [{self.payee.getnewaddress("", "p2mr"): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        first = wallet.walletprocesspsbt(funded["psbt"])
+        second = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal((first["complete"], second["complete"]), (True, True))
+        assert first["hex"] != second["hex"]
+        assert_equal(tx_from_hex(first["hex"]).txid_hex, tx_from_hex(second["hex"]).txid_hex)
+        assert_equal([r["allowed"] for r in node.testmempoolaccept([second["hex"]])], [True])
+        again = wallet.walletprocesspsbt(first["psbt"])
+        assert_equal((again["complete"], again["hex"]), (True, first["hex"]))
+        txid = node.sendrawtransaction(first["hex"])
+        self.generate(node, 1)
+        self.measure(node, wallet, "wallet_w9_processed_twice", txid, fee_sat=round(funded["fee"] * COIN))
+
+        # Signed without finalizing: the signature is in a "bitcoin-pq" field of subtype 0x08,
+        # the key's origin in one of subtype 0x09.
+        funded = wallet.walletcreatefundedpsbt([coins[1]], [{self.payee.getnewaddress("", "p2mr"): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        signed = wallet.walletprocesspsbt(funded["psbt"], finalize=False)
+        assert_equal(signed["complete"], False)
+        decoded = node.decodepsbt(signed["psbt"])["inputs"][0]
+        assert "final_scriptwitness" not in decoded
+        fields = {f["subtype"]: f for f in decoded["proprietary"] if f["identifier"] == PQ_IDENTIFIER}
+        assert_equal(sorted(fields), [0, 3, PQ_IN_FNDSA_SIG, PQ_IN_FNDSA_DERIVATION])
+        # The key of the signature field: the 897-byte public key and the leaf hash.
+        pubkey = bytes.fromhex(fields[PQ_IN_FNDSA_SIG]["key"])[-(897 + 32):-32]
+        keys.check_fndsa_pubkey(pubkey, 0, 0)
+        assert_equal(len(bytes.fromhex(fields[PQ_IN_FNDSA_SIG]["value"])), SIGNATURE_SIZE)
+        assert fields[PQ_IN_FNDSA_SIG]["key"].endswith(pubkey.hex() + fields[PQ_IN_FNDSA_DERIVATION]["value"][2:66])
+        self.measurements["psbt_bytes"]["signed_not_finalized_1_input"] = len(base64.b64decode(signed["psbt"]))
+        # Finalized by the node and by the wallet: the same transaction.
+        by_node = node.finalizepsbt(signed["psbt"])
+        by_wallet = wallet.walletprocesspsbt(signed["psbt"])
+        assert_equal((by_node["complete"], by_wallet["complete"]), (True, True))
+        assert_equal(by_node["hex"], by_wallet["hex"])
+        txid = node.sendrawtransaction(by_node["hex"])
+        self.generate(node, 1)
+        self.measure(node, wallet, "wallet_w9_signed_then_finalized", txid, fee_sat=round(funded["fee"] * COIN))
+
+        # A watch-only copy funds a PSBT, the signing wallet completes it.
+        path = os.path.join(node.datadir_path, "w9_watch_only.dat")
+        wallet.exportwatchonlywallet(path)
+        node.restorewallet("w9_watch_only", path)
+        watch_only = node.get_wallet_rpc("w9_watch_only")
+        assert_equal(watch_only.getwalletinfo()["private_keys_enabled"], False)
+        for descriptor in watch_only.listdescriptors()["descriptors"]:
+            if descriptor["desc"].startswith("mr("):
+                # The public form shows no extended public key above a Falcon-512 key.
+                assert re.search(r"fndsa\(\[[0-9a-f]{8}/360h/1h/4h/[01]h\][0-9a-f]{40}:[0-9a-f]{64}/\*h\)", descriptor["desc"]), descriptor["desc"]
+        assert_equal(watch_only.getbalance(), 1)
+        funded = watch_only.walletcreatefundedpsbt([], [{self.payee.getnewaddress("", "p2mr"): Decimal("0.5")}], 0, {"fee_rate": FEE_RATE})
+        decoded = node.decodepsbt(funded["psbt"])
+        (change,) = [o for o in decoded["outputs"] if "proprietary" in o]
+        assert PQ_OUT_FNDSA_DERIVATION in {f["subtype"] for f in change["proprietary"]}
+        assert PQ_IN_FNDSA_DERIVATION in {f["subtype"] for f in decoded["inputs"][0]["proprietary"]}
+        completed = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal(completed["complete"], True)
+        txid = node.sendrawtransaction(completed["hex"])
+        self.generate(node, 1)
+        row = self.measure(node, wallet, "wallet_w9_watch_only_funded", txid, fee_sat=round(funded["fee"] * COIN))
+        assert_equal((row["inputs"], row["outputs"]), (1, 2))
+
     def test_largest_transaction(self):
         self.log.info("The largest standard transaction in inputs: coins of one wallet, through the Falcon-512 leaf, to one P2MR output")
         node = self.nodes[0]
@@ -687,6 +765,7 @@ class WalletPQCompareFNDSATest(BitcoinTestFramework):
         self.test_crash_inside_signing()
         self.test_concurrent_signing()
         self.test_cloned_signer()
+        self.test_psbt()
         self.test_largest_transaction()
         self.test_key_pool_and_file_size()
         self.write_results()

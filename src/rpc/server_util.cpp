@@ -147,6 +147,14 @@ bool P2MRActive(const std::any& context)
     return WITH_LOCK(::cs_main, return DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQ));
 }
 
+bool FNDSAActive(const std::any& context)
+{
+    const ChainstateManager& chainman{EnsureChainman(EnsureAnyNodeContext(context))};
+    LOCK(::cs_main);
+    const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+    return DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ) && DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ_FNDSA);
+}
+
 void NextEmptyBlockIndex(CBlockIndex& tip, const Consensus::Params& consensusParams, CBlockIndex& next_index)
 {
     CBlockHeader next_header{};

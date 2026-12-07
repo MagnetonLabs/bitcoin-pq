@@ -1738,7 +1738,7 @@ static RPCMethod finalizepsbt()
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, P2MRActive(request.context));
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, P2MRActive(request.context), FNDSAActive(request.context));
 
     UniValue result(UniValue::VOBJ);
     DataStream ssTx{};
