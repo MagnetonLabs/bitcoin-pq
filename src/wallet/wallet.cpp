@@ -1651,6 +1651,7 @@ void CWallet::BlockUntilSyncedToCurrentChain() const {
     // at least with the time we entered this function).
     uint256 last_block_hash = WITH_LOCK(cs_wallet, return m_last_block_processed);
     chain().waitForNotificationsIfTipChanged(last_block_hash);
+    SyncForShrincsSigning();
 }
 
 // Note that this function doesn't distinguish between a 0-valued input,
@@ -2351,6 +2352,13 @@ void CWallet::ClaimShrincsKeys()
         pubkeys.insert(pubkeys.end(), keys.begin(), keys.end());
     }
     m_shrincs_state->Claim(pubkeys);
+}
+
+void CWallet::SyncForShrincsSigning() const
+{
+    AssertLockNotHeld(cs_wallet);
+    const bool stateful{WITH_LOCK(cs_wallet, return m_shrincs_state && m_shrincs_state->GetMode() == ShrincsState::Mode::STATEFUL)};
+    if (stateful) chain().waitForNotifications();
 }
 
 void CWallet::CheckShrincsSignatures(const CTransaction& tx)

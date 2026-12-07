@@ -563,6 +563,33 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal([[index for *_, index in shrincs_signatures(tx_from_hex(h))] for h in signed], [[None], [None]])
         assert_equal(len(self.oracle.reuses), reuses_before)
 
+    def test_signature_seen_just_before_signing(self):
+        self.log.info("A copy's signature reaches this node just before this wallet signs: stateless-only, no reuse")
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for trial in range(3):
+            name = f"race_{trial}"
+            s = Signer(self, self.nodes[0], name)
+            self.fund_many(s.w.getnewaddress("", "p2mr"), 3)
+            self.mine()
+            self.sync_blocks()
+            self.nodes[0].unloadwallet(name)
+            shutil.copytree(s.wallet_dir(), Signer.dir_of(self.nodes[1], name + "_copy"))
+            self.nodes[0].loadwallet(name)
+            self.nodes[1].loadwallet(name + "_copy")
+            copy = Signer(self, self.nodes[1], name + "_copy", master=s.master, create=False)
+            x = self.coin(copy.w)
+            other = self.signraw(copy, x, dest)
+            reuses_before = len(self.oracle.reuses)
+            # Unlike sendrawtransaction, submitpackage returns without waiting until the wallets have
+            # been told of the transaction (it is in the mempool before BroadcastTransaction runs). No
+            # queue is drained here: the wallet's own signing call must wait for it.
+            assert_equal(self.nodes[0].submitpackage([other])["package_msg"], "success")
+            res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude={(x["txid"], x["vout"])})])
+            assert_equal(len(self.oracle.reuses), reuses_before)
+            self.mine()
+            self.sync_blocks()
+            assert_equal(self.measure("fix", f"seen_just_before_{trial}", s.w, res["txid"])["path"], ["stateless"])
+
     def test_keys_per_call(self):
         self.log.info("One-time keys used by sendtoaddress and sendall: one per input, none for a candidate that is dropped")
         s = Signer(self, self.nodes[0], "calls")
@@ -1063,6 +1090,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_migrate_destination()
         self.test_state_file_rolled_back_alone()
         self.test_two_copies_one_node()
+        self.test_signature_seen_just_before_signing()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
