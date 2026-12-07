@@ -244,6 +244,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
     def add_options(self, parser):
         parser.add_argument("--crashruns", type=int, default=2, help="Runs per point of -testshrincscrash (default: 2)")
         parser.add_argument("--keypool1000", action="store_true", help="Measure the import of a SHRINCS descriptor with a keypool of 1000")
+        parser.add_argument("--only", default="", help="Run only these test methods (comma-separated names without test_)")
 
     def set_test_params(self):
         self.num_nodes = 2
@@ -488,6 +489,47 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             # a SHRINCS key, and stops at the missing SLH-DSA leaf before any transaction.
             assert_raises_rpc_error(-4, "through the SLH-DSA leaf", s.w.migratetop2mr, dry_run=dry_run, fee_rate=FEE_RATE)
         assert_equal(s.state()["next"], {})
+
+    def signraw(self, s, coin, dest):
+        raw = s.node.createrawtransaction([coin], [{dest: 0.005}])
+        funded = s.w.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})
+        return s.w.signrawtransactionwithwallet(funded["hex"])["hex"]
+
+    def test_state_file_rolled_back_alone(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for variant in ("loadwallet", "restart"):
+            self.log.info(f"The state file alone put back to an older copy, wallet.dat current ({variant}): stateless-only, no reuse")
+            name = f"alone_{variant}"
+            s = Signer(self, self.nodes[0], name)
+            address = s.w.getnewaddress("", "p2mr")
+            self.fund_many(address, 6)
+            self.mine()
+            self.nodes[0].unloadwallet(name)
+            old = s.state_file().read_bytes()
+            self.nodes[0].loadwallet(name)
+            spent = set()
+            for _ in range(2):
+                coin = self.coin(s.w, exclude=spent)
+                spent.add((coin["txid"], coin["vout"]))
+                s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+                self.mine()
+            if variant == "restart":
+                self.stop_node(0)
+                s.state_file().write_bytes(old)
+                self.start0_after_stop([name])
+                s.rebind(self.nodes[0])
+            else:
+                self.nodes[0].unloadwallet(name)
+                s.state_file().write_bytes(old)
+                self.nodes[0].loadwallet(name)
+            # The wallet's own transactions show one-time keys 0 and 1, which the old file would
+            # give out again.
+            assert_equal(s.state()["mode"], "stateless-only")
+            reuses_before = len(self.oracle.reuses)
+            res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude=spent)])
+            self.mine()
+            row = self.measure("fix", f"state_file_alone_{variant}", s.w, res["txid"])
+            assert_equal((row["path"], len(self.oracle.reuses)), (["stateless"], reuses_before))
 
     def test_keys_per_call(self):
         self.log.info("One-time keys used by sendtoaddress and sendall: one per input, none for a candidate that is dropped")
@@ -976,6 +1018,10 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         node.createwallet("receiver")
         self.receiver.createwalletdescriptor("p2mr")
 
+        if self.options.only:
+            for name in self.options.only.split(","):
+                getattr(self, f"test_{name}")()
+            return
         self.test_w1_payment()
         self.test_w2_repeat()
         self.test_w10_estimate()
@@ -983,6 +1029,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_deployment_off()
         self.test_keys_per_call()
         self.test_migrate_destination()
+        self.test_state_file_rolled_back_alone()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()
