@@ -180,6 +180,9 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         if (shrincs_stateful && !has_shrincs) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "shrincs_stateful is only for descriptors with shrincs() keys");
         }
+        if (has_shrincs && !wallet.GetPQRules().shrincs_active) {
+            throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_INACTIVE_ERROR});
+        }
         if (has_shrincs && !keys.keys.empty()) {
             const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
             if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);

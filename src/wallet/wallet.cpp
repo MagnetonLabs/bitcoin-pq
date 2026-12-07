@@ -2839,6 +2839,13 @@ std::optional<std::string_view> CWallet::PQSunsetAddressError(const OutputType t
     return std::nullopt;
 }
 
+std::optional<std::string_view> CWallet::ShrincsAddressError(const ScriptPubKeyMan* spk_man) const
+{
+    const auto* desc_spk_man{dynamic_cast<const DescriptorScriptPubKeyMan*>(spk_man)};
+    if (!desc_spk_man || !desc_spk_man->HasShrincsKeys() || GetPQRules().shrincs_active) return std::nullopt;
+    return SHRINCS_INACTIVE_ERROR;
+}
+
 util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, const std::string& label)
 {
     LOCK(cs_wallet);
@@ -2848,6 +2855,9 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
+    }
+    if (const auto error{ShrincsAddressError(spk_man)}) {
+        return util::Error{Untranslated(std::string{*error})};
     }
 
     auto op_dest = spk_man->GetNewDestination(type);
@@ -2930,6 +2940,9 @@ util::Result<CTxDestination> ReserveDestination::GetReservedDestination(bool int
     m_spk_man = pwallet->GetScriptPubKeyMan(type, internal);
     if (!m_spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
+    }
+    if (const auto error{pwallet->ShrincsAddressError(m_spk_man)}) {
+        return util::Error{Untranslated(std::string{*error})};
     }
 
     if (nIndex == -1) {

@@ -404,6 +404,8 @@ public:
     WalletDescriptor GetWalletDescriptor() const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
     //! Whether `pubkey` is among the SHRINCS keys this descriptor has derived.
     bool HasShrincsPubKey(const ShrincsPubKey& pubkey) const;
+    //! Whether the descriptor has a shrincs() key.
+    bool HasShrincsKeys() const;
     std::unordered_set<CScript, SaltedSipHasher> GetScriptPubKeys() const override;
     std::unordered_set<CScript, SaltedSipHasher> GetScriptPubKeys(int32_t minimum_index) const;
     int32_t GetEndRange() const;
