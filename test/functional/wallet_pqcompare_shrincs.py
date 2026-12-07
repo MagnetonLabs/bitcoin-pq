@@ -590,6 +590,32 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             self.sync_blocks()
             assert_equal(self.measure("fix", f"seen_just_before_{trial}", s.w, res["txid"])["path"], ["stateless"])
 
+    def test_locked_sendall(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for variant in ("key_advanced", "turned_stateless"):
+            self.log.info(f"sendall from a locked wallet, signed later ({variant}): the fee covers the signature")
+            name = f"locked_{variant}"
+            s = Signer(self, self.nodes[0], name)
+            self.fund_many(s.w.getnewaddress("", "p2mr"), 4)
+            self.mine()
+            s.w.encryptwallet("pass")
+            x = self.coin(s.w)
+            unsigned = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[x])
+            assert_equal(unsigned["complete"], False)
+            s.w.walletpassphrase("pass", 60)
+            if variant == "key_advanced":
+                s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude={(x["txid"], x["vout"])})])
+            else:
+                other = ExtendedPrivateKey.from_seed(random.randbytes(32))
+                desc = descsum_create(f"mr({{pk({other.derive_path('360h/1h/0h').to_string()}/0/*),shrincs({other.to_string()}/360h/1h/3h/0h/*h)}})")
+                assert s.w.importdescriptors([{"desc": desc, "timestamp": "now", "range": [0, 1]}])[0]["success"]
+                assert_equal(s.state()["mode"], "stateless-only")
+            signed = s.w.walletprocesspsbt(unsigned["psbt"])
+            txid = self.nodes[0].sendrawtransaction(signed["hex"])
+            self.mine()
+            self.measure("fix", f"locked_sendall_{variant}", s.w, txid)
+            s.w.walletlock()
+
     def test_keys_per_call(self):
         self.log.info("One-time keys used by sendtoaddress and sendall: one per input, none for a candidate that is dropped")
         s = Signer(self, self.nodes[0], "calls")
@@ -1091,6 +1117,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_state_file_rolled_back_alone()
         self.test_two_copies_one_node()
         self.test_signature_seen_just_before_signing()
+        self.test_locked_sendall()
         self.test_w6_concurrent()
         self.test_w3_stale_backup()
         self.test_w8_cloned_signer()

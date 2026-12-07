@@ -1489,9 +1489,10 @@ RPCMethod sendall()
             // The transaction is made and signed under one reading of the rules for the next block.
             const PQRules rules{pwallet->GetPQRules()};
             coin_control.m_pq_rules = rules;
-            // It is signed under this hold of cs_wallet too: its SHRINCS inputs are sized for the
-            // one-time keys the state gives next.
-            coin_control.m_shrincs_size_from_state = true;
+            // A wallet that can sign signs under this hold of cs_wallet too: its SHRINCS inputs
+            // are sized for the one-time keys the state gives next. A locked wallet, or one without
+            // private keys, returns a PSBT that is signed later: sized for the stateless path.
+            coin_control.m_shrincs_size_from_state = !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && !pwallet->IsLocked();
 
             // sendall does not go through CreateTransaction, which refuses such an output for the
             // other commands.

@@ -130,10 +130,12 @@ ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* c
 {
     const bool from_state{coin_control && coin_control->m_shrincs_size_from_state};
     const ShrincsState* state{from_state ? wallet.GetShrincsState() : nullptr};
-    return [from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
+    return [&wallet, from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
         // A transaction signed under the same lock is signed by this wallet with SIGHASH_DEFAULT:
         // no hash type byte. One signed later may be signed with another hash type: one byte more.
         if (!from_state) return ShrincsSignatureSize(std::nullopt) + 1;
+        // A key whose private key this wallet does not hold is signed elsewhere, later.
+        if (!WITH_LOCK(wallet.cs_wallet, return wallet.HasShrincsPrivateKey(pubkey))) return ShrincsSignatureSize(std::nullopt) + 1;
         const uint64_t earlier{used[pubkey]++};
         const std::optional<uint64_t> next{state ? state->NextIndex(pubkey) : std::nullopt};
         return ShrincsSignatureSize(next ? std::optional{*next + earlier} : std::nullopt);
