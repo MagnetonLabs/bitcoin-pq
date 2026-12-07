@@ -25,10 +25,13 @@ transactions are written to it.
 With --crashruns=N, each point of -testshrincscrash is hit N times (default 2).
 """
 
+import http.client
 import json
 import os
 import random
+import shutil
 import struct
+import threading
 
 from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
@@ -48,6 +51,7 @@ from test_framework.shrincs import (
     wallet_signature_size,
 )
 from test_framework.address import address_to_scriptpubkey
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -250,6 +254,14 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         txid = self.miner.sendtoaddress(address, amount)
         return txid
 
+    @property
+    def miner(self):
+        return self.nodes[0].get_wallet_rpc("miner")
+
+    @property
+    def receiver(self):
+        return self.nodes[0].get_wallet_rpc("receiver")
+
     def fund_many(self, address, count, amount=0.01):
         """`count` outputs to one address in one transaction of the miner wallet."""
         spk = address_to_scriptpubkey(address)
@@ -432,6 +444,346 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.restart_node(1, self.base_args)
         self.connect_nodes(0, 1)
 
+    def restart0(self, names, extra=()):
+        """Restart node 0 with the wallets `names` (and the miner and receiver), and connect it to node 1."""
+        self.restart_node(0, self.base_args + [f"-wallet={n}" for n in ["miner", "receiver", *names]] + list(extra))
+        self.connect_nodes(0, 1)
+
+    def start0_after_stop(self, names, extra=()):
+        self.start_node(0, self.base_args + [f"-wallet={n}" for n in ["miner", "receiver", *names]] + list(extra))
+        self.connect_nodes(0, 1)
+        # A killed node has not written the index of its latest blocks; it gets them back from node 1.
+        self.sync_blocks()
+
+    def coin(self, wallet, exclude=()):
+        """A confirmed coin of wallet that is not in `exclude`."""
+        for u in wallet.listunspent():
+            if (u["txid"], u["vout"]) not in exclude:
+                return {"txid": u["txid"], "vout": u["vout"]}
+        raise AssertionError("no coin left")
+
+    def test_w6_concurrent(self):
+        self.log.info("W6: 8 calls at the same time, each signing a transaction that spends a coin of the same key")
+        s = Signer(self, self.nodes[0], "w6")
+        address = s.w.getnewaddress("", "p2mr")
+        coins = self.fund_many(address, 8)
+        self.mine()
+        dest = self.receiver.getnewaddress("", "p2mr")
+        results = [None] * len(coins)
+        errors = []
+
+        def pay(n):
+            try:
+                rpc = self.nodes[0].create_new_rpc_connection() / "wallet/w6"
+                results[n] = rpc.sendall([dest], fee_rate=FEE_RATE, inputs=[{"txid": coins[n][0], "vout": coins[n][1]}])
+            except Exception as e:  # noqa: BLE001 (reported below)
+                errors.append(e)
+        threads = [threading.Thread(target=pay, args=(n,)) for n in range(len(coins))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert_equal(errors, [])
+        for res in results:
+            s.w.report("sendall", res)
+        self.mine()
+        used = []
+        for n, res in enumerate(results):
+            row = self.measure("W6", f"concurrent_{n + 1}", s.w, res["txid"])
+            used += row["one_time_keys"]
+            assert_greater_than_or_equal(row["estimate_error_vb"], 0)
+        assert_equal(sorted(used), list(range(len(coins))))
+        assert_equal(s.state()["next"], {s.pubkey(0, 0).hex(): len(coins)})
+
+    def test_w4_kill_after_signing(self):
+        self.log.info("W4: the node is killed after a signed transaction was returned, before any broadcast")
+        s = Signer(self, self.nodes[0], "w4")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        dest = self.receiver.getnewaddress("", "p2mr")
+        for how in ("signrawtransactionwithwallet", "walletprocesspsbt"):
+            coin = self.coin(s.w)
+            before = s.state()["next"].get(s.pubkey(0, 0).hex(), 0)
+            if how == "signrawtransactionwithwallet":
+                raw = self.nodes[0].createrawtransaction([coin], [{dest: 0.005}])
+                funded = s.w.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})
+                signed = s.w.signrawtransactionwithwallet(funded["hex"])["hex"]
+            else:
+                funded = s.w.walletcreatefundedpsbt([coin], [{dest: 0.005}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})
+                signed = s.w.walletprocesspsbt(funded["psbt"])["hex"]
+            assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(signed))], [before])
+            # SIGKILL, by the process id of the node that this test started.
+            names = [s.name]
+            self.nodes[0].process.kill()
+            self.nodes[0].wait_until_stopped(expected_ret_code=-9)
+            self.start0_after_stop(names)
+            s.rebind(self.nodes[0])
+            # The one-time key of the returned signature stays used.
+            assert_equal(s.state()["next"][s.pubkey(0, 0).hex()], before + 1)
+            accept = self.nodes[0].testmempoolaccept([signed])[0]
+            assert accept["allowed"], accept
+            res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+            self.mine()
+            row = self.measure("W4", f"after_kill_{how}", s.w, res["txid"])
+            assert_equal(row["one_time_keys"], [before + 1])
+
+    def crash_run(self, s, point, n, dest):
+        """Restart node 0 so that it stops at the n-th time a signature reaches `point`; sign until it does."""
+        key = s.pubkey(0, 0).hex()
+        before = s.state()["next"].get(key, 0)
+        names = [s.name]
+        self.restart0(names, extra=[f"-testshrincscrash={point}:{n}"])
+        s.rebind(self.nodes[0])
+        spent = set()
+        left = []
+        crashed = False
+        for _ in range(n):
+            coin = self.coin(s.w, exclude=spent)
+            spent.add((coin["txid"], coin["vout"]))
+            try:
+                res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+                left.append(res["txid"])
+            except (ConnectionError, OSError, http.client.HTTPException, JSONRPCException):
+                crashed = True
+                break
+        assert crashed, "the node did not stop"
+        self.nodes[0].wait_until_stopped()
+        # It stopped where it was told to, not for another reason.
+        with open(self.nodes[0].debug_log_path, encoding="utf-8") as log:
+            assert_equal(log.read().count(f"Simulating a crash at the SHRINCS signing point {point}."), self.crashes.get(point, 0) + 1)
+        self.crashes[point] = self.crashes.get(point, 0) + 1
+        self.start0_after_stop(names)
+        s.rebind(self.nodes[0])
+        # The state on the disk: the one-time keys of the signatures that left, and the one being
+        # signed if the state had reached the disk.
+        written = point in ("before_sign", "before_release")
+        after = s.state()["next"].get(key, 0)
+        assert_equal(after, before + len(left) + (1 if written else 0))
+        assert_equal(s.state()["mode"], "stateful")
+        # The wallet pays, with the next one-time key.
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude=spent)])
+        self.mine()
+        return after, res["txid"]
+
+    def test_w5_crash_points(self):
+        self.log.info(f"W5: the process stops at each point of a signature, {self.options.crashruns} times per point")
+        dest = self.receiver.getnewaddress("", "p2mr")
+        runs = self.options.crashruns
+        for point in CRASH_POINTS:
+            s = Signer(self, self.nodes[0], f"w5_{point}")
+            address = s.w.getnewaddress("", "p2mr")
+            self.fund_many(address, 4 * runs + 4)
+            self.mine()
+            counts = []
+            for r in range(runs):
+                n = 1 + (r % 3)
+                after, txid = self.crash_run(s, point, n, dest)
+                row = self.measure("W5", f"{point}_run_{r + 1}", s.w, txid, crash_point=point, crash_at=n)
+                assert_equal(row["one_time_keys"], [after])
+                counts.append(n)
+            self.extra.setdefault("crash_runs", {})[point] = {"runs": runs, "signature_hit": counts}
+            self.log.info(f"  {point}: {runs} runs, stopped at the 1st/2nd/3rd signature of a process {[counts.count(k) for k in (1, 2, 3)]} times")
+
+    def copy_wallet_dir(self, src_node, name, dst_node, dst_name, only_db=False):
+        src = Signer.dir_of(src_node, name)
+        dst = Signer.dir_of(dst_node, dst_name)
+        if only_db:
+            os.makedirs(dst)
+            shutil.copy2(src / "wallet.dat", dst / "wallet.dat")
+        else:
+            shutil.copytree(src, dst)
+
+    def test_w3_stale_backup(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        self.log.info("W3 (a): backupwallet, 3 more payments, restorewallet on a second node")
+        s = Signer(self, self.nodes[0], "w3")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 5)
+        self.mine()
+        s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+        self.mine()
+        backup = os.path.join(self.options.tmpdir, "w3.bak")
+        s.w.backupwallet(backup)
+        for _ in range(3):
+            s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+            self.mine()
+        assert_equal(s.state()["next"][s.pubkey(0, 0).hex()], 4)
+        self.sync_blocks()
+        self.nodes[1].restorewallet("w3_restored", backup)
+        restored = Signer(self, self.nodes[1], "w3_restored", master=s.master, create=False)
+        assert_equal(restored.state()["mode"], "stateless-only")
+        assert_equal(restored.state()["reason"], "the wallet was restored from a backup")
+        res = restored.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(restored.w)])
+        self.sync_mempools()
+        self.mine()
+        row = self.measure("W3", "restored_on_second_node", restored.w, res["txid"], why="restorewallet: the state file is written stateless-only before the wallet loads")
+        assert_equal((row["path"], row["signature_sizes"], row["vsize"]), (["stateless"], [STATELESS], 1561))
+        assert_equal(row["estimate_error_vb"], 0)
+
+        self.log.info("W3 (b): wallet.dat replaced by the old backup while the state file stays")
+        s = Signer(self, self.nodes[0], "w3b")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        backup = os.path.join(self.options.tmpdir, "w3b.bak")
+        s.w.backupwallet(backup)
+        for _ in range(2):
+            s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+            self.mine()
+        self.nodes[0].unloadwallet("w3b")
+        shutil.copy2(backup, s.wallet_dir() / "wallet.dat")
+        self.nodes[0].loadwallet("w3b")
+        assert_equal(s.state()["mode"], "stateful")
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+        self.mine()
+        row = self.measure("W3", "database_rolled_back_state_file_kept", s.w, res["txid"])
+        assert_equal(row["one_time_keys"], [2])
+
+        self.log.info("W3 (c1): the whole directory rolled back; the later signatures were mined before it signs")
+        s = Signer(self, self.nodes[0], "w3c1")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        snapshot = os.path.join(self.options.tmpdir, "w3c1.snapshot")
+        self.nodes[0].unloadwallet("w3c1")
+        shutil.copytree(s.wallet_dir(), snapshot)
+        self.nodes[0].loadwallet("w3c1")
+        for _ in range(2):
+            s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+            self.mine()
+        self.nodes[0].unloadwallet("w3c1")
+        shutil.rmtree(s.wallet_dir())
+        shutil.copytree(snapshot, s.wallet_dir())
+        self.nodes[0].loadwallet("w3c1")
+        # Loading rescans the blocks since the snapshot: signatures with one-time keys 0 and 1,
+        # which the rolled-back state would give out again.
+        assert_equal(s.state()["mode"], "stateless-only")
+        assert "is on the chain or in the mempool" in s.state()["reason"]
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
+        self.mine()
+        row = self.measure("W3", "directory_rolled_back_later_signatures_mined", s.w, res["txid"])
+        assert_equal(row["path"], ["stateless"])
+
+        self.log.info("W3 (c2): the whole directory rolled back; the later signatures were not broadcast")
+        s = Signer(self, self.nodes[0], "w3c2")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        snapshot = os.path.join(self.options.tmpdir, "w3c2.snapshot")
+        self.nodes[0].unloadwallet("w3c2")
+        shutil.copytree(s.wallet_dir(), snapshot)
+        self.nodes[0].loadwallet("w3c2")
+        unsent = []
+        spent = set()
+        for _ in range(2):
+            coin = self.coin(s.w, exclude=spent)
+            spent.add((coin["txid"], coin["vout"]))
+            raw = self.nodes[0].createrawtransaction([coin], [{dest: 0.005}])
+            unsent.append(s.w.signrawtransactionwithwallet(s.w.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})["hex"])["hex"])
+        self.nodes[0].unloadwallet("w3c2")
+        shutil.rmtree(s.wallet_dir())
+        shutil.copytree(snapshot, s.wallet_dir())
+        self.nodes[0].loadwallet("w3c2")
+        assert_equal(s.state()["mode"], "stateful")
+        reuses_before = len(self.oracle.reuses)
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude=spent)])
+        # The oracle sees one-time key 0 sign two messages: nothing in the wallet could know.
+        assert_equal(len(self.oracle.reuses), reuses_before + 1)
+        self.expected_reuses.append("W3 (c2)")
+        self.mine()
+        self.measure("W3", "directory_rolled_back_later_signature_not_broadcast", s.w, res["txid"], reuse=True)
+        assert_equal(s.state()["mode"], "stateful")
+        # The earlier signatures are broadcast. One-time key 0 is below the state's next key (1):
+        # not caught. One-time key 1 is not: from then on the wallet signs stateless only.
+        self.nodes[0].sendrawtransaction(unsent[0])
+        self.mine()
+        assert_equal(s.state()["mode"], "stateful")
+        self.nodes[0].sendrawtransaction(unsent[1])
+        self.mine()
+        assert_equal(s.state()["mode"], "stateless-only")
+        self.log.info("  the chain rule caught the rollback at the earlier signature with one-time key 1, after the reuse of key 0")
+
+    def test_w8_cloned_signer(self):
+        dest = self.receiver.getnewaddress("", "p2mr")
+        self.log.info("W8 (a): only wallet.dat copied to a second node")
+        s = Signer(self, self.nodes[0], "w8a")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        self.sync_blocks()
+        self.nodes[0].unloadwallet("w8a")
+        os.makedirs(Signer.dir_of(self.nodes[1], "w8a_copy"))
+        shutil.copy2(s.wallet_dir() / "wallet.dat", Signer.dir_of(self.nodes[1], "w8a_copy") / "wallet.dat")
+        self.nodes[0].loadwallet("w8a")
+        self.nodes[1].loadwallet("w8a_copy")
+        copy = Signer(self, self.nodes[1], "w8a_copy", master=s.master, create=False)
+        assert_equal(copy.state()["mode"], "stateless-only")
+        assert_equal(copy.state()["reason"], "the SHRINCS state file is missing")
+        coin = self.coin(s.w)
+        res0 = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+        res1 = copy.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(copy.w, exclude={(coin["txid"], coin["vout"])})])
+        self.sync_mempools()
+        self.mine()
+        assert_equal(self.measure("W8", "db_copied_original", s.w, res0["txid"])["one_time_keys"], [0])
+        assert_equal(self.measure("W8", "db_copied_copy", copy.w, res1["txid"])["path"], ["stateless"])
+
+        self.log.info("W8 (b): the whole directory copied; both sign before either sees the other's transaction")
+        s = Signer(self, self.nodes[0], "w8b")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 6)
+        self.mine()
+        self.sync_blocks()
+        self.nodes[0].unloadwallet("w8b")
+        shutil.copytree(s.wallet_dir(), Signer.dir_of(self.nodes[1], "w8b_copy"))
+        self.nodes[0].loadwallet("w8b")
+        self.nodes[1].loadwallet("w8b_copy")
+        copy = Signer(self, self.nodes[1], "w8b_copy", master=s.master, create=False)
+        assert_equal(copy.state()["mode"], "stateful")
+        self.disconnect_nodes(0, 1)
+        coin = self.coin(s.w)
+        reuses_before = len(self.oracle.reuses)
+        res0 = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+        res1 = copy.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(copy.w, exclude={(coin["txid"], coin["vout"])})])
+        assert_equal(len(self.oracle.reuses), reuses_before + 1)
+        self.expected_reuses.append("W8 (b)")
+        self.connect_nodes(0, 1)
+        # A node does not announce transactions that were in its mempool before a peer connected.
+        self.nodes[1].sendrawtransaction(self.nodes[0].getrawtransaction(res0["txid"]))
+        self.nodes[0].sendrawtransaction(self.nodes[1].getrawtransaction(res1["txid"]))
+        self.sync_mempools()
+        self.mine()
+        self.sync_blocks()
+        self.measure("W8", "dir_copied_original", s.w, res0["txid"], reuse=True)
+        self.measure("W8", "dir_copied_copy", copy.w, res1["txid"], reuse=True)
+        # Each sees the other's signature with one-time key 0, below its own next key: not caught.
+        assert_equal((s.state()["mode"], copy.state()["mode"]), ("stateful", "stateful"))
+
+        self.log.info("W8 (b'): the whole directory copied; the copy sees the original's transaction before it signs")
+        s = Signer(self, self.nodes[0], "w8c")
+        address = s.w.getnewaddress("", "p2mr")
+        self.fund_many(address, 4)
+        self.mine()
+        self.sync_blocks()
+        self.nodes[0].unloadwallet("w8c")
+        shutil.copytree(s.wallet_dir(), Signer.dir_of(self.nodes[1], "w8c_copy"))
+        self.nodes[0].loadwallet("w8c")
+        self.nodes[1].loadwallet("w8c_copy")
+        copy = Signer(self, self.nodes[1], "w8c_copy", master=s.master, create=False)
+        coin = self.coin(s.w)
+        res0 = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[coin])
+        self.sync_mempools()
+        assert_equal(copy.state()["mode"], "stateless-only")
+        res1 = copy.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(copy.w, exclude={(coin["txid"], coin["vout"])})])
+        self.sync_mempools()
+        self.mine()
+        self.measure("W8", "dir_copied_seen_first_original", s.w, res0["txid"])
+        assert_equal(self.measure("W8", "dir_copied_seen_first_copy", copy.w, res1["txid"])["path"], ["stateless"])
+
+        self.log.info("W8: a second process cannot open a wallet directory that a node has open")
+        path = str(Signer.dir_of(self.nodes[0], "w8c"))
+        assert_raises_rpc_error(-4, "Unable to obtain an exclusive lock", self.nodes[1].loadwallet, path)
+
     def write_results(self):
         path = os.environ.get("PQCOMPARE_RESULTS")
         if not path:
@@ -452,14 +804,13 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
     def run_test(self):
         self.oracle = ReuseOracle(self.log)
         self.expected_reuses = []
+        self.crashes = {}
         self.rows = []
         self.extra = {}
         node = self.nodes[0]
         node.createwallet("miner")
-        self.miner = node.get_wallet_rpc("miner")
         self.generatetoaddress(node, 110, self.miner.getnewaddress())
         node.createwallet("receiver")
-        self.receiver = node.get_wallet_rpc("receiver")
         self.receiver.createwalletdescriptor("p2mr")
 
         self.test_w1_payment()
@@ -467,6 +818,11 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w10_estimate()
         self.test_w7_bumpfee()
         self.test_deployment_off()
+        self.test_w6_concurrent()
+        self.test_w3_stale_backup()
+        self.test_w8_cloned_signer()
+        self.test_w4_kill_after_signing()
+        self.test_w5_crash_points()
 
         # The only reuses are those of the cases that the wallet cannot see.
         assert_equal(len(self.oracle.reuses), len(self.expected_reuses))
