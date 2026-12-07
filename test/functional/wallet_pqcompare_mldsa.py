@@ -35,6 +35,7 @@ When the environment variable PQCOMPARE_RESULTS names a file, the rows (each wit
 import base64
 import json
 import os
+import threading
 import time
 
 from test_framework.descriptors import descsum_create
@@ -45,6 +46,7 @@ from test_framework.messages import (
 )
 from test_framework.mldsa import derive_from_bip32_child
 from test_framework.script import OP_CHECKMLDSA
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -287,6 +289,225 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         row = self.measure(node, wallet, "wallet_w7_bumpfee_mined", txids[-1], fee_rate=rates[-1])
         assert_equal((row["inputs"], row["outputs"]), (1, 2))
 
+    def reload_wallets(self, node, names):
+        loaded = node.listwallets()
+        for name in names:
+            if name not in loaded:
+                node.loadwallet(name)
+
+    def restart_after_kill(self, names):
+        """Start node 0 again after it was killed, connect it and load the wallets."""
+        self.start_node(0, extra_args=self.extra_args[0])
+        self.connect_nodes(0, 1)
+        self.reload_wallets(self.nodes[0], names)
+        # Connections made before the restart are closed.
+        self.funder = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
+        self.payee = self.nodes[0].get_wallet_rpc("payee")
+
+    def signing_proxy(self, name):
+        """A connection of its own to the wallet on node 0, for a thread."""
+        return self.nodes[0].create_new_rpc_connection(mode="AUTHPROXY") / f"wallet/{name}"
+
+    def fund_raw(self, wallet, coin, destination):
+        """A transaction that pays the coin to destination at FEE_RATE, funded and not signed."""
+        raw = wallet.createrawtransaction([coin], [{destination: 1}])
+        funded = wallet.fundrawtransaction(raw, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        return funded["hex"], round(funded["fee"] * COIN)
+
+    def test_stale_backup(self):
+        self.log.info("W3: a backup, restored after the wallet made three more payments, pays")
+        node, other = self.nodes[0], self.nodes[1]
+        wallet, keys = self.make_wallet(node, "w3", b"\x08" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1] * 4)
+        backup = os.path.join(node.datadir_path, "w3_backup.dat")
+        wallet.backupwallet(backup)
+        # After the backup: three payments, and coins to three addresses that the backup does not
+        # have the keys of yet.
+        later = [self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1])[0] for _ in range(3)]
+        for coin in coins[:3]:
+            self.sendall(wallet, coin, self.payee.getnewaddress("", "p2mr"))
+            self.generate(node, 1)
+        self.sync_blocks([node, other])
+
+        other.restorewallet("w3_restored", backup)
+        restored = other.get_wallet_rpc("w3_restored")
+        # The rescan found the coin that is left on the first address and the coins on the
+        # addresses made after the backup: the restored wallet made their ML-DSA keys again.
+        unspent = {(u["txid"], u["vout"]) for u in restored.listunspent()}
+        assert_equal(unspent, {(c["txid"], c["vout"]) for c in [coins[3], *later]})
+        for number, coin in enumerate([coins[3], later[2]], start=1):
+            txid = self.sendall(restored, coin, self.payee.getnewaddress("", "p2mr"))
+            self.generate(other, 1)
+            row = self.measure(other, restored, f"wallet_w3_restored_{number}", txid)
+            for field, value in STANDALONE.items():
+                assert_equal(row[field], value)
+        # The second payment went through the key of the last address made after the backup.
+        leaf = tx_from_hex(restored.gettransaction(txid)["hex"]).wit.vtxinwit[0].scriptWitness.stack[1]
+        assert_equal(leaf[3:-1], keys.mldsa_pubkey(0, 3))
+        self.sync_blocks([node, other])
+
+    def test_crash_after_signing(self):
+        self.log.info("W4: the node is killed after signed transactions were returned and before they were broadcast")
+        node = self.nodes[0]
+        wallet, _ = self.make_wallet(node, "w4", b"\x09" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1, 1, 1])
+        raw_hex, raw_fee = self.fund_raw(wallet, coins[0], self.payee.getnewaddress("", "p2mr"))
+        signed = wallet.signrawtransactionwithwallet(raw_hex)
+        assert_equal(signed["complete"], True)
+        funded = wallet.walletcreatefundedpsbt([coins[1]], [{self.payee.getnewaddress("", "p2mr"): 1}], 0, {"add_inputs": False, "subtractFeeFromOutputs": [0], "fee_rate": FEE_RATE})
+        processed = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal(processed["complete"], True)
+        names = node.listwallets()
+        node.kill_process()
+        self.restart_after_kill(names)
+        wallet = node.get_wallet_rpc("w4")
+
+        # Both are valid after the restart, and the wallet signs them again to the byte: the
+        # signatures are deterministic and no state was lost.
+        assert_equal(wallet.signrawtransactionwithwallet(raw_hex)["hex"], signed["hex"])
+        assert_equal([r["allowed"] for r in node.testmempoolaccept([signed["hex"], processed["hex"]])], [True, True])
+        txids = [node.sendrawtransaction(signed["hex"]), node.sendrawtransaction(processed["hex"])]
+        txids.append(self.sendall(wallet, coins[2], self.payee.getnewaddress("", "p2mr")))
+        self.generate(node, 1)
+        for name, txid, fee in zip(("raw_before_kill", "psbt_before_kill", "after_restart"), txids, (raw_fee, round(funded["fee"] * COIN), None)):
+            row = self.measure(node, wallet, f"wallet_w4_{name}", txid, fee_sat=fee)
+            for field, value in STANDALONE.items():
+                assert_equal(row[field], value)
+
+    def test_concurrent_signing(self):
+        self.log.info("W6: 8 signing calls at the same time, each for a different coin of the same key")
+        node = self.nodes[0]
+        wallet, _ = self.make_wallet(node, "w6", b"\x0a" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1] * 8)
+        raws = [self.fund_raw(wallet, coin, self.payee.getnewaddress("", "p2mr")) for coin in coins]
+        barrier = threading.Barrier(len(raws))
+        results = [None] * len(raws)
+
+        def sign(i):
+            proxy = self.signing_proxy("w6")
+            barrier.wait()
+            results[i] = proxy.signrawtransactionwithwallet(raws[i][0])
+
+        threads = [threading.Thread(target=sign, args=(i,)) for i in range(len(raws))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert all(r["complete"] for r in results)
+        hexes = [r["hex"] for r in results]
+        assert_equal([r["allowed"] for r in node.testmempoolaccept(hexes)], [True] * len(hexes))
+        txids = [node.sendrawtransaction(h) for h in hexes]
+        self.generate(node, 1)
+        leaves = set()
+        for i, (txid, (_, fee)) in enumerate(zip(txids, raws)):
+            row = self.measure(node, wallet, f"wallet_w6_concurrent_{i + 1}", txid, fee_sat=fee)
+            for field, value in STANDALONE.items():
+                assert_equal(row[field], value)
+            leaves.add(tx_from_hex(wallet.gettransaction(txid)["hex"]).wit.vtxinwit[0].scriptWitness.stack[1])
+            if i > 0:
+                self.rows.remove(row)
+        assert_equal(len(leaves), 1)
+
+    def test_crash_inside_signing(self):
+        self.log.info("W5: the node is killed while signing calls are in flight")
+        node = self.nodes[0]
+        wallet, _ = self.make_wallet(node, "w5", b"\x0b" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1] * 8)
+        raws = [self.fund_raw(wallet, coin, self.payee.getnewaddress("", "p2mr")) for coin in coins]
+        returned = [[] for _ in raws]
+        failed = [0] * len(raws)
+        stop = threading.Event()
+
+        def sign(i):
+            proxy = self.signing_proxy("w5")
+            while not stop.is_set():
+                try:
+                    returned[i].append(proxy.signrawtransactionwithwallet(raws[i][0])["hex"])
+                except Exception:
+                    failed[i] += 1
+                    return
+
+        threads = [threading.Thread(target=sign, args=(i,)) for i in range(len(raws))]
+        for t in threads:
+            t.start()
+        # Kill once every thread has had signatures returned to it: the calls run in a loop, so
+        # calls are in flight when the signal arrives.
+        self.wait_until(lambda: all(len(r) >= 3 for r in returned))
+        names = node.listwallets()
+        node.kill_process()
+        stop.set()
+        for t in threads:
+            t.join()
+        in_flight = sum(failed)
+        self.log.info(f"W5: {sum(len(r) for r in returned)} signed transactions returned before the kill, {in_flight} calls cut off by it")
+        self.restart_after_kill(names)
+        wallet = node.get_wallet_rpc("w5")
+
+        # Every signature that left the process is valid, the wallet signs each transaction again
+        # to the byte, and it pays.
+        for i, hexes in enumerate(returned):
+            assert_equal(set(hexes), {hexes[0]})
+            assert_equal(wallet.signrawtransactionwithwallet(raws[i][0])["hex"], hexes[0])
+        firsts = [hexes[0] for hexes in returned]
+        assert_equal([r["allowed"] for r in node.testmempoolaccept(firsts)], [True] * len(firsts))
+        txid = node.sendrawtransaction(firsts[0])
+        paid = self.sendall(wallet, coins[1], self.payee.getnewaddress("", "p2mr"))
+        self.generate(node, 1)
+        for name, t, fee in (("signed_before_kill", txid, raws[0][1]), ("after_restart", paid, None)):
+            row = self.measure(node, wallet, f"wallet_w5_{name}", t, fee_sat=fee)
+            for field, value in STANDALONE.items():
+                assert_equal(row[field], value)
+        self.measurements["w5_kill"] = {"signed_returned": sum(len(r) for r in returned), "calls_cut_off": in_flight}
+
+    def test_cloned_signer(self):
+        self.log.info("W8: a copy of the wallet file on node 1 and the wallet on node 0 pay from the same key")
+        node, other = self.nodes[0], self.nodes[1]
+        wallet, _ = self.make_wallet(node, "w8", b"\x0c" * 32)
+        coins = self.fund(wallet, wallet.getnewaddress("", "p2mr"), [1] * 3)
+        self.sync_blocks([node, other])
+        copy = os.path.join(node.datadir_path, "w8_copy.dat")
+        wallet.backupwallet(copy)
+        other.restorewallet("w8_clone", copy)
+        clone = other.get_wallet_rpc("w8_clone")
+        self.disconnect_nodes(0, 1)
+
+        # Neither knows of the other: both give out the same next address.
+        assert_equal(wallet.getnewaddress("", "p2mr"), clone.getnewaddress("", "p2mr"))
+        destinations = [self.payee.getnewaddress("", "p2mr") for _ in range(4)]
+        # Different coins of the same key.
+        txid_wallet = self.sendall(wallet, coins[0], destinations[0])
+        txid_clone = self.sendall(clone, coins[1], destinations[1])
+        # The same coin, to two different payees.
+        conflict_wallet = self.sendall(wallet, coins[2], destinations[2])
+        conflict_clone = self.sendall(clone, coins[2], destinations[3])
+        assert conflict_wallet != conflict_clone
+
+        self.connect_nodes(0, 1)
+        # A node does not announce what is in its mempool to a peer that connects later: the
+        # clone's transactions reach node 0 as a broadcast of them would.
+        node.sendrawtransaction(clone.gettransaction(txid_clone)["hex"])
+        # The clone's spend of the coin that the wallet spent too is refused there: it pays the
+        # same fee, so it cannot replace the wallet's.
+        try:
+            node.sendrawtransaction(clone.gettransaction(conflict_clone)["hex"])
+            raise AssertionError("the conflicting spend was accepted")
+        except JSONRPCException as e:
+            assert_equal(e.error["code"], -26)
+            self.measurements["w8_conflict_reject_reason"] = e.error["message"]
+            self.log.info(f"W8: the clone's spend of the same coin is refused by node 0: {e.error['message']}")
+        self.generate(node, 1)
+        for w, n, name, txid in ((wallet, node, "wallet", txid_wallet), (clone, other, "clone", txid_clone), (wallet, node, "conflict_mined", conflict_wallet)):
+            row = self.measure(n, w, f"wallet_w8_{name}", txid)
+            for field, value in STANDALONE.items():
+                assert_equal(row[field], value)
+        # The clone's spend of the same coin lost: it is conflicted, and both wallets agree on
+        # what is left.
+        assert_equal(clone.gettransaction(conflict_clone)["confirmations"], -1)
+        assert_equal(wallet.getbalance(), 0)
+        assert_equal(clone.getbalance(), 0)
+        leaves = {tx_from_hex(w.gettransaction(t)["hex"]).wit.vtxinwit[0].scriptWitness.stack[1] for w, t in ((wallet, txid_wallet), (clone, txid_clone), (wallet, conflict_wallet), (clone, conflict_clone))}
+        assert_equal(len(leaves), 1)
+
     def test_key_pool_and_file_size(self):
         self.log.info("The descriptor cache and the wallet file, with key pools of 1,000 keys, against SLH-DSA")
         node = self.nodes[0]
@@ -353,6 +574,11 @@ class WalletPQCompareMLDSATest(BitcoinTestFramework):
         self.test_repeat()
         self.test_estimate()
         self.test_bumpfee()
+        self.test_stale_backup()
+        self.test_crash_after_signing()
+        self.test_crash_inside_signing()
+        self.test_concurrent_signing()
+        self.test_cloned_signer()
         self.test_key_pool_and_file_size()
         self.write_results()
 
