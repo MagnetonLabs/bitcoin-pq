@@ -41,13 +41,13 @@ uint256 Message(uint32_t n)
 
 std::vector<char> ReadAll(const fs::path& file)
 {
-    std::ifstream in{static_cast<const std::filesystem::path&>(file), std::ios::binary};
+    std::ifstream in{file.std_path(), std::ios::binary};
     return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 }
 
 void WriteAll(const fs::path& file, const std::vector<char>& bytes)
 {
-    std::ofstream out{static_cast<const std::filesystem::path&>(file), std::ios::binary | std::ios::trunc};
+    std::ofstream out{file.std_path(), std::ios::binary | std::ios::trunc};
     out.write(bytes.data(), bytes.size());
 }
 
@@ -271,7 +271,7 @@ BOOST_AUTO_TEST_CASE(signature_seen_on_chain)
     BOOST_CHECK(!state->SignatureSeen(Key(1), 5));
 
     // A key this state has never signed with.
-    std::filesystem::remove(file);
+    fs::remove(file);
     auto other{Fresh()};
     BOOST_CHECK(other->SignatureSeen(Key(9), 0));
     BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
@@ -329,7 +329,9 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
 {
     auto state{Fresh()};
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
-    fs::remove_all(dir);
+    // The directory holds the state file only: without it, the next write fails.
+    fs::remove(file);
+    fs::remove(dir);
     std::optional<uint64_t> index;
     BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
@@ -410,7 +412,7 @@ BOOST_AUTO_TEST_CASE(every_write_is_recorded)
     BOOST_CHECK(ShrincsState::Load(file, id, recorded.back()).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 
     // A switch whose record fails: stateless-only in memory and in the file, never stateful.
-    std::filesystem::remove(file);
+    fs::remove(file);
     auto other{Fresh()};
     other->SetGenerationRecord([&](uint64_t) { return false; });
     BOOST_CHECK(!other->SetStatelessOnly("imported"));

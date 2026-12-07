@@ -1006,7 +1006,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w)])
             self.mine()
         self.nodes[0].unloadwallet("w3c1")
-        shutil.rmtree(s.wallet_dir())
+        self.cleanup_folder(s.wallet_dir())
         shutil.copytree(snapshot, s.wallet_dir())
         self.nodes[0].loadwallet("w3c1")
         # Loading rescans the blocks since the snapshot: signatures with one-time keys 0 and 1,
@@ -1035,7 +1035,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             raw = self.nodes[0].createrawtransaction([coin], [{dest: 0.005}])
             unsent.append(s.w.signrawtransactionwithwallet(s.w.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})["hex"])["hex"])
         self.nodes[0].unloadwallet("w3c2")
-        shutil.rmtree(s.wallet_dir())
+        self.cleanup_folder(s.wallet_dir())
         shutil.copytree(snapshot, s.wallet_dir())
         self.nodes[0].loadwallet("w3c2")
         assert_equal(s.state()["mode"], "stateful")

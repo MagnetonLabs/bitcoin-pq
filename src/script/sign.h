@@ -67,7 +67,7 @@ struct SignOptions {
     //! The state of SHRINCS keys, for stateful signatures. Not owned.
     ShrincsStateKeeper* shrincs_keeper{nullptr};
     //! The last one-time key a signature of a SHRINCS key may use (its fee was set for it).
-    std::map<ShrincsPubKey, uint64_t> shrincs_limits;
+    std::map<ShrincsPubKey, uint64_t> shrincs_limits{};
 };
 
 /** The flags a signer checks an input against: the standard ones, with the P2MR rules if it signs

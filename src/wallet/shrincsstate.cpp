@@ -36,8 +36,8 @@ struct FileContents {
     uint256 instance_id;
     uint64_t generation{0};
     ShrincsState::Mode mode{ShrincsState::Mode::STATEFUL};
-    std::string reason;
-    std::map<ShrincsPubKey, uint64_t> next;
+    std::string reason{};
+    std::map<ShrincsPubKey, uint64_t> next{};
 };
 
 std::vector<unsigned char> Serialize(const FileContents& contents)
