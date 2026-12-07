@@ -2356,7 +2356,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, /*shrincs=*/options.p2mr_leaf == common::P2MRLeaf::SHRINCS);
     }
 
     return {};

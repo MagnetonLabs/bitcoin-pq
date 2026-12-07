@@ -1,0 +1,264 @@
+// Copyright (c) 2026-present The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <key.h>
+#include <key_io.h>
+#include <outputtype.h>
+#include <coins.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
+#include <script/descriptor.h>
+#include <script/interpreter.h>
+#include <script/sign.h>
+#include <script/script.h>
+#include <script/signingprovider.h>
+#include <shrincskey.h>
+#include <test/util/setup_common.h>
+#include <tinyformat.h>
+#include <util/bip32.h>
+#include <util/strencodings.h>
+#include <util/translation.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+//! Master key of BIP 32 test vector 1 (seed 000102030405060708090a0b0c0d0e0f), fingerprint 3442193e.
+const std::string XPRV{"xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"};
+//! m/360h/1h/3h/0h, the node of the receiving SHRINCS keys.
+const std::string NODE_PATH{"/360h/1h/3h/0h"};
+
+CExtKey Derive(std::vector<uint32_t> path)
+{
+    CExtKey key{DecodeExtKey(XPRV)};
+    for (const uint32_t step : path) BOOST_REQUIRE(key.Derive(key, step));
+    return key;
+}
+constexpr uint32_t H{0x80000000U};
+//! pk() with m/360h/1h/0h, the node above the keys of the pk() leaves (coin type 1h, as on regtest).
+std::string PK() { return "pk([3442193e/360h/1h/0h]" + EncodeExtKey(Derive({360 | H, 1 | H, 0 | H})) + "/0/*)"; }
+std::string PRIVATE() { return "mr({" + PK() + ",shrincs(" + XPRV + NODE_PATH + "/*h)})"; }
+
+std::unique_ptr<Descriptor> ParseOne(const std::string& desc, FlatSigningProvider& keys)
+{
+    std::string error;
+    auto parsed{Parse(desc, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+    BOOST_REQUIRE_MESSAGE(parsed.size() == 1, desc + ": " + error);
+    return std::move(parsed[0]);
+}
+
+std::string ParseError(const std::string& desc)
+{
+    FlatSigningProvider keys;
+    std::string error;
+    BOOST_CHECK_MESSAGE(Parse(desc, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true).empty(), desc + " was parsed");
+    return error;
+}
+
+CExtKey Node() { return Derive({360 | H, 1 | H, 3 | H, 0 | H}); }
+
+//! The SHRINCS key that the wallet makes from hardened child i of the node.
+ShrincsKey KeyAt(uint32_t i)
+{
+    CExtKey child;
+    BOOST_REQUIRE(Node().Derive(child, i | 0x80000000U));
+    return ShrincsKey::FromBIP32Child(child.key);
+}
+
+//! The leaf script <48-byte key> OP_CHECKSHRINCS.
+CScript LeafOf(const ShrincsPubKey& pubkey)
+{
+    return CScript{} << std::vector<unsigned char>(pubkey.Bytes().begin(), pubkey.Bytes().end()) << OP_CHECKSHRINCS;
+}
+
+//! The leaves of the tree of the output that pos of the descriptor expands to.
+std::vector<CScript> LeavesAt(const Descriptor& desc, int pos, const SigningProvider& provider, FlatSigningProvider& out, DescriptorCache* write_cache = nullptr, const DescriptorCache* read_cache = nullptr)
+{
+    std::vector<CScript> scripts;
+    if (read_cache) {
+        BOOST_REQUIRE(desc.ExpandFromCache(pos, *read_cache, scripts, out));
+    } else {
+        BOOST_REQUIRE(desc.Expand(pos, provider, scripts, out, write_cache));
+    }
+    BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+    BOOST_REQUIRE_EQUAL(out.mr_trees.size(), 1U);
+    std::vector<CScript> leaves;
+    for (const auto& [leaf, control] : out.mr_trees.begin()->second.scripts) leaves.emplace_back(leaf.first.begin(), leaf.first.end());
+    return leaves;
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(shrincs_descriptor_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(private_ranged_keys)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    BOOST_CHECK(desc->IsRange());
+    BOOST_CHECK(desc->GetOutputType() == OutputType::P2MR);
+    for (const int pos : {0, 1, 7}) {
+        FlatSigningProvider out;
+        const auto leaves{LeavesAt(*desc, pos, keys, out)};
+        const ShrincsPubKey pubkey{KeyAt(pos).GetPubKey()};
+        BOOST_CHECK(std::ranges::find(leaves, LeafOf(pubkey)) != leaves.end());
+        // Where the key comes from: the node and the hardened child.
+        KeyOriginInfo info;
+        BOOST_REQUIRE(out.GetShrincsKeyOrigin(pubkey, info));
+        BOOST_CHECK_EQUAL(HexStr(info.fingerprint), "3442193e");
+        BOOST_CHECK_EQUAL(FormatHDKeypath(info.path), strprintf("/360h/1h/3h/0h/%dh", pos));
+        // The private key, from the node's private key.
+        FlatSigningProvider priv;
+        desc->ExpandPrivate(pos, keys, priv);
+        ShrincsKey key;
+        BOOST_REQUIRE(priv.GetShrincsKey(pubkey, key));
+        BOOST_CHECK(key.GetPubKey() == pubkey);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(public_form_shows_no_extended_public_key)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    const CExtKey node{Node()};
+    const std::string expected{"shrincs([3442193e/360h/1h/3h/0h]" + HexStr(node.key.GetPubKey().GetID()) + ":" + HexStr(node.chaincode) + "/*h)"};
+    const std::string pub{desc->ToString()};
+    BOOST_CHECK_MESSAGE(pub.find(expected) != std::string::npos, pub);
+    BOOST_CHECK(pub.find("xpub") == std::string::npos || pub.find("xpub") < pub.find("shrincs("));
+
+    // The public form expands from a cache only: without the node's private key the keys cannot be made.
+    DescriptorCache cache;
+    FlatSigningProvider out;
+    const auto leaves{LeavesAt(*desc, 3, keys, out, &cache)};
+    FlatSigningProvider no_keys;
+    const auto public_desc{ParseOne(pub.substr(0, pub.find('#')), no_keys)};
+    std::vector<CScript> scripts;
+    FlatSigningProvider out2;
+    BOOST_CHECK(!public_desc->Expand(3, no_keys, scripts, out2));
+    FlatSigningProvider out3;
+    BOOST_CHECK(LeavesAt(*public_desc, 3, no_keys, out3, nullptr, &cache) == leaves);
+    BOOST_CHECK_EQUAL(cache.GetCachedShrincsPubKeys().at(1).size(), 1U);
+
+    // The private form gives the node as an extended private key, as slh() does.
+    std::string priv;
+    BOOST_REQUIRE(desc->ToPrivateString(keys, priv));
+    BOOST_CHECK(priv.find("shrincs([3442193e/360h/1h/3h/0h]xprv") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(fixed_key)
+{
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+    const std::string x_only{"a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
+    const std::string str{"mr({pk(" + x_only + "),shrincs(" + HexStr(pubkey.Bytes()) + ")})"};
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(str, keys)};
+    BOOST_CHECK(!desc->IsRange());
+    BOOST_CHECK_EQUAL(desc->ToString().substr(0, str.size()), str);
+    FlatSigningProvider out;
+    const auto leaves{LeavesAt(*desc, 0, keys, out)};
+    BOOST_CHECK(std::ranges::find(leaves, LeafOf(pubkey)) != leaves.end());
+
+    // The same descriptor, inferred from the script and the tree.
+    std::vector<CScript> scripts;
+    FlatSigningProvider out2;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, out2));
+    const auto inferred{InferDescriptor(scripts[0], out2)};
+    BOOST_CHECK(inferred->ToString().find(",shrincs(" + HexStr(pubkey.Bytes()) + ")})") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(not_parsable)
+{
+    // Never an extended public key (it leads a quantum computer to the private keys).
+    CExtPubKey node_pub{Node().Neuter()};
+    BOOST_CHECK_EQUAL(ParseError("mr({" + PK() + ",shrincs(" + EncodeExtPubKey(node_pub) + "/*h)})"), "shrincs(): an extended public key is not allowed");
+    BOOST_CHECK_EQUAL(ParseError("mr({" + PK() + ",shrincs(" + XPRV + NODE_PATH + "/*)})"), "shrincs(): the key path must end with a hardened step");
+    BOOST_CHECK_EQUAL(ParseError("mr({" + PK() + ",shrincs(" + std::string(94, 'a') + ")})"), "shrincs(): '" + std::string(94, 'a') + "' is not a valid key");
+    // A key of pk() on the path of the node: refused, as for slh().
+    BOOST_CHECK_EQUAL(ParseError("mr({pk(" + XPRV + NODE_PATH + "/0),shrincs(" + XPRV + NODE_PATH + "/*h)})"), "mr(): the key in pk() must not be above, at or below the node of the shrincs() keys");
+    BOOST_CHECK_EQUAL(ParseError("mr({pk(" + XPRV + "/360h/1h/0),shrincs(" + XPRV + NODE_PATH + "/*h)})"), "mr(): the key in pk() must not be above, at or below the node of the shrincs() keys");
+    // Outside mr() there is no shrincs().
+    BOOST_CHECK(!ParseError("shrincs(" + HexStr(KeyAt(0).GetPubKey().Bytes()) + ")").empty());
+}
+
+BOOST_AUTO_TEST_CASE(satisfaction_size_by_one_time_key)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    std::vector<CScript> scripts;
+    FlatSigningProvider out;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, out));
+    // A wallet estimates from the descriptor inferred from its signing provider.
+    const auto inferred{InferDescriptor(scripts[0], out)};
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+    for (const std::optional<uint64_t> index : {std::optional<uint64_t>{0}, std::optional<uint64_t>{1}, std::optional<uint64_t>{9}, std::optional<uint64_t>{255}, std::optional<uint64_t>{}}) {
+        size_t calls{0};
+        const auto weight{inferred->P2MRShrincsSatisfactionWeight([&](const ShrincsPubKey& key) {
+            BOOST_CHECK(key == pubkey);
+            ++calls;
+            return ShrincsSignatureSize(index);
+        })};
+        BOOST_REQUIRE(weight);
+        BOOST_CHECK_EQUAL(calls, 1U);
+        // The signature with a hash type byte, the leaf script of 50 bytes and a control block of
+        // 33 bytes, each with its length.
+        const int64_t sig{static_cast<int64_t>(ShrincsSignatureSize(index)) + 1};
+        BOOST_CHECK_EQUAL(*weight, GetSizeOfCompactSize(sig) + sig + 1 + 50 + 1 + 33);
+    }
+    BOOST_CHECK_EQUAL(*inferred->P2MRShrincsSatisfactionWeight([](const ShrincsPubKey&) { return ShrincsSignatureSize(0); }), 3 + 549 + 51 + 34);
+    // The largest is the stateless signature.
+    BOOST_CHECK_EQUAL(*inferred->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS), 3 + 5778 + 51 + 34);
+    // The Schnorr leaf is sized without the SHRINCS leaf, and the other way round.
+    BOOST_CHECK_EQUAL(*inferred->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SCHNORR), 1 + 65 + 1 + 34 + 1 + 33);
+    BOOST_CHECK(!inferred->MaxP2MRSatisfactionWeight(common::P2MRLeaf::SLHDSA));
+    // A ranged descriptor that is not expanded has no fixed key to ask about.
+    BOOST_CHECK(!desc->P2MRShrincsSatisfactionWeight([](const ShrincsPubKey&) { return size_t{0}; }));
+}
+
+BOOST_AUTO_TEST_CASE(signs_through_the_leaf_that_is_asked_for)
+{
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+    const CTxOut utxo{COIN, scripts[0]};
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+
+    for (const auto leaf : {P2MRLeaf::SHRINCS, P2MRLeaf::SCHNORR}) {
+        CMutableTransaction tx;
+        tx.version = 2;
+        tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+        tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+        const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{utxo, 1, false}}};
+        std::map<int, bilingual_str> errors;
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf}, errors));
+        const auto& witness{tx.vin[0].scriptWitness.stack};
+        BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+        if (leaf == P2MRLeaf::SHRINCS) {
+            // Without a keeper of the key's state, the signer uses the stateless path only.
+            BOOST_CHECK_EQUAL(witness[0].size(), shrincs::STATELESS_SIGNATURE_SIZE);
+            BOOST_CHECK(CScript(witness[1].begin(), witness[1].end()) == LeafOf(pubkey));
+            BOOST_CHECK(!ShrincsOneTimeIndex(witness[0]));
+        } else {
+            BOOST_CHECK_EQUAL(witness[0].size(), 64U);
+            BOOST_CHECK_EQUAL(witness[1].size(), 34U);
+        }
+        // Valid under the rules of the leaf, and not standard without the rule of OP_CHECKSHRINCS.
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, {utxo}, /*force=*/true);
+        const MutableTransactionSignatureChecker checker{&tx, 0, utxo.nValue, txdata, MissingDataBehavior::FAIL};
+        BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, utxo.scriptPubKey, &tx.vin[0].scriptWitness, SignerScriptVerifyFlags(leaf), checker));
+        BOOST_CHECK_EQUAL(VerifyScript(tx.vin[0].scriptSig, utxo.scriptPubKey, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), checker), leaf == P2MRLeaf::SCHNORR);
+        // An input that is valid is not signed again.
+        const auto before{tx.vin[0].scriptWitness.stack};
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf}, errors));
+        BOOST_CHECK(tx.vin[0].scriptWitness.stack == before);
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

@@ -15,6 +15,7 @@
 #include <script/keyorigin.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
+#include <shrincskey.h>
 #include <uint256.h>
 
 #include <cstdint>
@@ -47,6 +48,12 @@ struct SignOptions {
     P2MRLeaf p2mr_leaf{P2MRLeaf::SCHNORR};
 };
 
+/** The flags a signer checks an input against: the standard ones, with the P2MR rules if it signs
+ *  inputs that spend P2MR outputs (through a leaf of the given kind), and with the rule of
+ *  OP_CHECKSHRINCS if that leaf is the SHRINCS leaf. A signer chooses that leaf only where the
+ *  rule is active: without it the opcode is OP_SUCCESS129, which the standard flags refuse. */
+script_verify_flags SignerScriptVerifyFlags(std::optional<P2MRLeaf> leaf);
+
 /** Interface for signature creators. */
 class BaseSignatureCreator {
 public:
@@ -61,6 +68,9 @@ public:
     virtual bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const =0;
     /** Create a signature for OP_CHECKSLHDSA in the leaf with the given hash of a P2MR (BIP 360) script tree. */
     virtual bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const SLHDSAPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const =0;
+    /** Create a signature for OP_CHECKSHRINCS in the leaf with the given hash of a P2MR (BIP 360)
+     *  script tree. A stateful signature uses up one of the key's one-time keys. */
+    virtual bool CreateShrincsSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const ShrincsPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const { return false; }
     /** The kind of leaf through which inputs that spend a P2MR output are signed. Without a
      *  value they are not signed: such an output is a witness program of an unknown version. */
     virtual std::optional<P2MRLeaf> P2MRLeafToSign() const { return std::nullopt; }
@@ -88,6 +98,7 @@ public:
     bool CreateMuSig2PartialSig(const SigningProvider& provider, uint256& partial_sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const CPubKey& part_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
     bool CreateMuSig2AggregateSig(const std::vector<CPubKey>& participants, std::vector<uint8_t>& sig, const CPubKey& aggregate_pubkey, const CPubKey& script_pubkey, const uint256* leaf_hash, const std::vector<std::pair<uint256, bool>>& tweaks, SigVersion sigversion, const SignatureData& sigdata) const override;
     bool CreateSLHDSASig(const SigningProvider& provider, std::vector<unsigned char>& sig, const SLHDSAPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override;
+    bool CreateShrincsSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const ShrincsPubKey& pubkey, const uint256& leaf_hash, SigVersion sigversion) const override;
     std::optional<P2MRLeaf> P2MRLeafToSign() const override;
 };
 
@@ -99,7 +110,8 @@ extern const BaseSignatureCreator& DUMMY_SIGNATURE_CREATOR;
 extern const BaseSignatureCreator& DUMMY_MAXIMUM_SIGNATURE_CREATOR;
 /** A creator like one of the two above (the second with max_sig) that also signs for P2MR
  *  (BIP 360) outputs, through the given kind of leaf: with 64 zero bytes for a Schnorr
- *  signature and 7,856 for an SLH-DSA signature. */
+ *  signature, 7,856 for an SLH-DSA signature and 5,777 (the largest, a stateless signature) for
+ *  a SHRINCS signature. */
 const BaseSignatureCreator& DummySignatureCreatorP2MR(P2MRLeaf leaf, bool max_sig);
 
 typedef std::pair<CPubKey, std::vector<unsigned char>> SigPair;
@@ -125,6 +137,8 @@ struct SignatureData {
     P2MRSpendData p2mr_spenddata; ///< Script tree of the P2MR (BIP 360) output that the input spends: the leaves that are known.
     std::map<std::pair<SLHDSAPubKey, uint256>, std::vector<unsigned char>> slhdsa_sigs; ///< SLH-DSA signatures, indexed by SLHDSAPubKey and leaf_hash. Schnorr signatures for a P2MR leaf are in taproot_script_sigs.
     std::map<SLHDSAPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> slhdsa_misc_pubkeys; ///< SLH-DSA public keys involved in this input along with their leaf script hashes and key origin data. (Those of the Schnorr keys of a P2MR leaf are in taproot_misc_pubkeys.)
+    std::map<std::pair<ShrincsPubKey, uint256>, std::vector<unsigned char>> shrincs_sigs; ///< SHRINCS signatures, indexed by ShrincsPubKey and leaf_hash.
+    std::map<ShrincsPubKey, std::pair<std::set<uint256>, KeyOriginInfo>> shrincs_misc_pubkeys; ///< SHRINCS public keys involved in this input along with their leaf script hashes and key origin data.
     std::vector<CKeyID> missing_pubkeys; ///< KeyIDs of pubkeys which could not be found
     std::vector<CKeyID> missing_sigs; ///< KeyIDs of pubkeys for signatures which could not be found
     uint160 missing_redeem_script; ///< ScriptID of the missing redeemScript (if any)

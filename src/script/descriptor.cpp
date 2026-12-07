@@ -14,6 +14,7 @@
 #include <key_io.h>
 #include <musig.h>
 #include <pqkey.h>
+#include <shrincskey.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
@@ -585,6 +586,167 @@ public:
     std::unique_ptr<PubkeyProvider> Clone() const override
     {
         return std::make_unique<SLHDerivedPubkeyProvider>(m_expr_index, m_node_id, m_chaincode, m_origin, m_index);
+    }
+    bool CanSelfExpand() const final { return false; }
+};
+
+/** The form in which a SHRINCS public key passes through the functions that were written for
+ *  secp256k1 keys: 65 bytes, the first 0x04 as for an uncompressed key, then the 48 bytes of the
+ *  key and 16 zero bytes. It is not a point on the curve, and nothing may use it as one or put it
+ *  among the public keys of a signing provider. SHRINCSDescriptor takes the 48 bytes out again. */
+CPubKey ShrincsAsCPubKey(const ShrincsPubKey& pubkey)
+{
+    unsigned char full[CPubKey::SIZE] = {0x04};
+    std::ranges::copy(pubkey.Bytes(), full + 1);
+    return CPubKey{std::span<const unsigned char>{full}};
+}
+
+/** A fixed SHRINCS public key in shrincs(), with the key origin if one was given. */
+class SHRINCSConstPubkeyProvider final : public PubkeyProvider
+{
+    ShrincsPubKey m_pubkey;
+    std::optional<KeyOriginInfo> m_origin;
+
+public:
+    SHRINCSConstPubkeyProvider(uint32_t exp_index, const ShrincsPubKey& pubkey, std::optional<KeyOriginInfo> origin) : PubkeyProvider(exp_index), m_pubkey(pubkey), m_origin(std::move(origin)) {}
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider&, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (m_origin) out.shrincs_origins.emplace(m_pubkey, *m_origin);
+        return ShrincsAsCPubKey(m_pubkey);
+    }
+    bool IsRange() const override { return false; }
+    size_t GetSize() const override { return ShrincsPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override { return (m_origin ? SLHOriginString(*m_origin) : "") + HexStr(m_pubkey.Bytes()); }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        // There is no text form for a SHRINCS private key.
+        ret = ToString(StringType::PUBLIC);
+        return false;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        ShrincsKey key;
+        if (arg.GetShrincsKey(m_pubkey, key)) out.shrincs_keys.emplace(m_pubkey, std::move(key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        ShrincsKey key;
+        return arg.GetShrincsKey(m_pubkey, key);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<SHRINCSConstPubkeyProvider>(m_expr_index, m_pubkey, m_origin);
+    }
+    bool CanSelfExpand() const final { return true; }
+};
+
+/** SHRINCS keys in shrincs() that are made from hardened children of a BIP 32 key, the node. The
+ *  same as SLHDerivedPubkeyProvider: what is held and printed is the identifier of the node's
+ *  public key, with the chain code and the key origin, never an extended public key. */
+class SHRINCSDerivedPubkeyProvider final : public PubkeyProvider
+{
+    //! The identifier of the public key of the node.
+    CKeyID m_node_id;
+    //! The chain code of the node.
+    ChainCode m_chaincode;
+    //! The key origin of the node.
+    KeyOriginInfo m_origin;
+    //! The hardened child number for a single key; nothing for a range of them (*h).
+    std::optional<uint32_t> m_index;
+
+    uint32_t ChildNumber(int pos) const { return m_index ? *m_index : (static_cast<uint32_t>(pos) | 0x80000000U); }
+    uint32_t CacheIndex(int pos) const { return m_index ? 0 : static_cast<uint32_t>(pos); }
+    std::string StepString() const { return m_index ? FormatHDKeypath(KeyPath{*m_index}) : "/*h"; }
+
+    std::optional<ShrincsKey> DeriveKey(int pos, const SigningProvider& arg) const
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid() || node.GetPubKey().GetID() != m_node_id) return std::nullopt;
+        CKey child;
+        ChainCode child_chaincode;
+        if (!node.Derive(child, child_chaincode, ChildNumber(pos), m_chaincode)) return std::nullopt;
+        ShrincsKey key{ShrincsKey::FromBIP32Child(child)};
+        if (!key.IsValid()) return std::nullopt;
+        return key;
+    }
+
+public:
+    SHRINCSDerivedPubkeyProvider(uint32_t exp_index, const CKeyID& node_id, const ChainCode& chaincode, KeyOriginInfo origin, std::optional<uint32_t> index) : PubkeyProvider(exp_index), m_node_id(node_id), m_chaincode(chaincode), m_origin(std::move(origin)), m_index(index)
+    {
+        // The children of a node are hardened, so that its extended public key gives none of them.
+        Assert(!m_index || (*m_index >> 31));
+    }
+    std::optional<CPubKey> GetPubKey(int pos, const SigningProvider& arg, FlatSigningProvider& out, const DescriptorCache* read_cache = nullptr, DescriptorCache* write_cache = nullptr) const override
+    {
+        if (pos < 0) return std::nullopt;
+        ShrincsPubKey pubkey;
+        if (read_cache) {
+            if (!read_cache->GetCachedShrincsPubKey(m_expr_index, CacheIndex(pos), pubkey)) return std::nullopt;
+        } else {
+            const auto key{DeriveKey(pos, arg)};
+            if (!key) return std::nullopt;
+            pubkey = key->GetPubKey();
+        }
+        if (write_cache) write_cache->CacheShrincsPubKey(m_expr_index, CacheIndex(pos), pubkey);
+        KeyOriginInfo info{m_origin};
+        info.path.push_back(ChildNumber(pos));
+        out.shrincs_origins.emplace(pubkey, std::move(info));
+        return ShrincsAsCPubKey(pubkey);
+    }
+    bool IsRange() const override { return !m_index; }
+    size_t GetSize() const override { return ShrincsPubKey::SIZE; }
+    bool IsBIP32() const override { return false; }
+    std::string ToString(StringType type) const override
+    {
+        return SLHOriginString(m_origin) + HexStr(m_node_id) + ":" + HexStr(m_chaincode) + StepString();
+    }
+    bool ToPrivateString(const SigningProvider& arg, std::string& ret) const override
+    {
+        CKey node;
+        if (!arg.GetKey(m_node_id, node) || !node.IsValid()) {
+            ret = ToString(StringType::PUBLIC);
+            return false;
+        }
+        CExtKey extkey;
+        extkey.nDepth = static_cast<unsigned char>(std::min<size_t>(m_origin.path.size(), 255));
+        extkey.fingerprint = {};
+        extkey.nChild = m_origin.path.empty() ? 0 : m_origin.path.back();
+        extkey.chaincode = m_chaincode;
+        extkey.key = node;
+        ret = SLHOriginString(m_origin) + EncodeExtKey(extkey) + StepString();
+        return true;
+    }
+    bool ToNormalizedString(const SigningProvider& arg, std::string& ret, const DescriptorCache* cache) const override
+    {
+        ret = ToString(StringType::PUBLIC);
+        return true;
+    }
+    void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const override
+    {
+        if (pos < 0) return;
+        auto key{DeriveKey(pos, arg)};
+        if (!key) return;
+        const ShrincsPubKey pubkey{key->GetPubKey()};
+        out.shrincs_keys.emplace(pubkey, std::move(*key));
+    }
+    bool HavePrivateKeys(const SigningProvider& arg) const override
+    {
+        CKey node;
+        return arg.GetKey(m_node_id, node);
+    }
+    std::optional<CPubKey> GetRootPubKey() const override { return std::nullopt; }
+    std::optional<CExtPubKey> GetRootExtPubKey() const override { return std::nullopt; }
+    std::unique_ptr<PubkeyProvider> Clone() const override
+    {
+        return std::make_unique<SHRINCSDerivedPubkeyProvider>(m_expr_index, m_node_id, m_chaincode, m_origin, m_index);
     }
     bool CanSelfExpand() const final { return false; }
 };
@@ -1458,6 +1620,52 @@ public:
     }
 };
 
+/** A parsed shrincs(KEY) descriptor: a leaf of mr() that a SHRINCS signature satisfies. */
+class SHRINCSDescriptor final : public DescriptorImpl
+{
+protected:
+    std::vector<CScript> MakeScripts(const std::vector<CPubKey>& keys, std::span<const CScript>, FlatSigningProvider&) const override
+    {
+        // The key is a SHRINCS public key in a CPubKey, see ShrincsAsCPubKey.
+        return Vector(CScript() << std::vector<unsigned char>(keys[0].begin() + 1, keys[0].begin() + 1 + ShrincsPubKey::SIZE) << OP_CHECKSHRINCS);
+    }
+public:
+    SHRINCSDescriptor(std::unique_ptr<PubkeyProvider> prov) : DescriptorImpl(Vector(std::move(prov)), "shrincs") {}
+    bool IsSingleType() const final { return true; }
+
+    std::optional<int64_t> ScriptSize() const override { return 1 + ShrincsPubKey::SIZE + 1; }
+
+    /** The size of the satisfaction with a signature of sig_size bytes and a hash type byte. */
+    static int64_t SatSize(size_t sig_size)
+    {
+        const int64_t size{static_cast<int64_t>(sig_size) + 1};
+        return GetSizeOfCompactSize(size) + size;
+    }
+
+    std::optional<int64_t> MaxSatSize(bool) const override
+    {
+        // The largest signature: a stateless one.
+        return SatSize(shrincs::STATELESS_SIGNATURE_SIZE);
+    }
+
+    /** The public key, if it does not depend on the position in a range. */
+    std::optional<ShrincsPubKey> FixedPubKey() const
+    {
+        if (m_pubkey_args.at(0)->IsRange()) return std::nullopt;
+        FlatSigningProvider out;
+        const auto pubkey{m_pubkey_args.at(0)->GetPubKey(0, DUMMY_SIGNING_PROVIDER, out)};
+        if (!pubkey || pubkey->size() != CPubKey::SIZE) return std::nullopt;
+        return ShrincsPubKey{std::span<const uint8_t, ShrincsPubKey::SIZE>{pubkey->begin() + 1, ShrincsPubKey::SIZE}};
+    }
+
+    std::optional<int64_t> MaxSatisfactionElems() const override { return 1; }
+
+    std::unique_ptr<DescriptorImpl> Clone() const override
+    {
+        return std::make_unique<SHRINCSDescriptor>(m_pubkey_args.at(0)->Clone());
+    }
+};
+
 /** A parsed pkh(P) descriptor. */
 class PKHDescriptor final : public DescriptorImpl
 {
@@ -1880,14 +2088,22 @@ public:
 
     std::optional<int64_t> ScriptSize() const override { return 1 + 1 + 32; }
 
+    /** The kind of leaf that leaf pos is. */
+    common::P2MRLeaf LeafKind(size_t pos) const
+    {
+        const DescriptorImpl* leaf{m_subdescriptor_args[pos].get()};
+        if (dynamic_cast<const SLHDescriptor*>(leaf)) return common::P2MRLeaf::SLHDSA;
+        if (dynamic_cast<const SHRINCSDescriptor*>(leaf)) return common::P2MRLeaf::SHRINCS;
+        return common::P2MRLeaf::SCHNORR;
+    }
+
     /** The size of the largest witness, without the number of its elements, over the leaves of
      *  one kind or, with no kind given, over all leaves. Nothing if there is no such leaf. */
     std::optional<int64_t> MaxWitnessSize(bool use_max_sig, std::optional<common::P2MRLeaf> kind) const
     {
         std::optional<int64_t> max_size;
         for (size_t pos = 0; pos < m_depths.size(); ++pos) {
-            const bool slhdsa{dynamic_cast<const SLHDescriptor*>(m_subdescriptor_args[pos].get()) != nullptr};
-            if (kind && slhdsa != (*kind == common::P2MRLeaf::SLHDSA)) continue;
+            if (kind && LeafKind(pos) != *kind) continue;
             const auto sat_size{m_subdescriptor_args[pos]->MaxSatSize(use_max_sig)};
             const auto script_size{m_subdescriptor_args[pos]->ScriptSize()};
             if (!sat_size || !script_size) return {};
@@ -1908,6 +2124,22 @@ public:
     {
         // The deepest leaf of the kind. A signer takes the least deep one that it has the key of.
         return MaxWitnessSize(/*use_max_sig=*/true, leaf);
+    }
+
+    std::optional<int64_t> P2MRShrincsSatisfactionWeight(const std::function<size_t(const ShrincsPubKey&)>& sig_size) const override
+    {
+        std::optional<int64_t> max_size;
+        for (size_t pos = 0; pos < m_depths.size(); ++pos) {
+            const auto* leaf{dynamic_cast<const SHRINCSDescriptor*>(m_subdescriptor_args[pos].get())};
+            if (!leaf) continue;
+            const auto pubkey{leaf->FixedPubKey()};
+            if (!pubkey) return {};
+            const int64_t sat_size{SHRINCSDescriptor::SatSize(sig_size(*pubkey))};
+            const int64_t script_size{*leaf->ScriptSize()};
+            const int64_t control_size{static_cast<int64_t>(P2MR_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * m_depths[pos])};
+            max_size = std::max<int64_t>(max_size.value_or(0), sat_size + GetSizeOfCompactSize(script_size) + script_size + GetSizeOfCompactSize(control_size) + control_size);
+        }
+        return max_size;
     }
 
     void ExpandPrivateWithoutSLHDSA(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
@@ -3346,6 +3578,128 @@ std::unique_ptr<PubkeyProvider> ParseSLHKey(uint32_t& key_exp_index, std::span<c
     return std::make_unique<SLHDerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
 }
 
+/** Parse the key in shrincs(), as ParseSLHKey parses the key in slh(). It is one of:
+ *  - 96 hex characters: a fixed SHRINCS public key;
+ *  - an extended private key and a path that ends with a hardened step or with *h: the keys made
+ *    from those children. The key before that last step is the node;
+ *  - KEYID:CHAINCODE and one hardened step or *h, the same without the private key: the HASH160
+ *    of the public key of the node and its chain code, in hex. This form needs a key origin.
+ *  An extended public key is refused. */
+std::unique_ptr<PubkeyProvider> ParseSHRINCSKey(uint32_t& key_exp_index, std::span<const char> sp, FlatSigningProvider& out, MRKeyPlace& place, std::string& error)
+{
+    if (sp.empty()) {
+        error = "no key provided";
+        return nullptr;
+    }
+    std::optional<KeyOriginInfo> origin;
+    if (!ParseMRKeyOrigin(sp, origin, error)) return nullptr;
+    auto split{Split(sp, '/')};
+    const std::string str{split[0].begin(), split[0].end()};
+    if (str.empty()) {
+        error = "no key provided";
+        return nullptr;
+    }
+
+    if (str.size() == 2 * ShrincsPubKey::SIZE && IsHex(str)) {
+        if (split.size() > 1) {
+            error = "a fixed key has no key path";
+            return nullptr;
+        }
+        const auto bytes{ParseHex(str)};
+        if (origin) place.origins.push_back(*origin);
+        return std::make_unique<SHRINCSConstPubkeyProvider>(key_exp_index++, ShrincsPubKey{std::span<const uint8_t, ShrincsPubKey::SIZE>{bytes}}, std::move(origin));
+    }
+
+    // The node, by its identifier or as a private key.
+    const bool by_id{str.find(':') != std::string::npos};
+    CKeyID node_id;
+    ChainCode chaincode;
+    CExtKey extkey;
+    if (by_id) {
+        const std::string id_hex{str.substr(0, str.find(':'))}, chaincode_hex{str.substr(str.find(':') + 1)};
+        if (id_hex.size() != 2 * CKeyID::size() || chaincode_hex.size() != 2 * ChainCode::size() || !IsHex(id_hex) || !IsHex(chaincode_hex)) {
+            error = strprintf("'%s' is not a valid key", str);
+            return nullptr;
+        }
+        if (!origin) {
+            error = "a key identifier needs a key origin";
+            return nullptr;
+        }
+        node_id = CKeyID{uint160{std::span<const unsigned char>{ParseHex(id_hex)}}};
+        chaincode = ChainCode{std::span<const unsigned char>{ParseHex(chaincode_hex)}};
+    } else {
+        extkey = DecodeExtKey(str);
+        if (!extkey.key.IsValid()) {
+            error = DecodeExtPubKey(str).pubkey.IsValid() ? "an extended public key is not allowed" : strprintf("'%s' is not a valid key", str);
+            return nullptr;
+        }
+    }
+
+    // The path to the node, and the last step.
+    bool apostrophe{false};
+    const DeriveType type{ParseDeriveType(split, apostrophe)};
+    std::vector<KeyPath> paths;
+    if (!ParseKeyPath(split, paths, apostrophe, error, /*allow_multipath=*/true)) return nullptr;
+    if (paths.size() != 1) {
+        error = "multipath key expressions are not supported";
+        return nullptr;
+    }
+    KeyPath path{std::move(paths[0])};
+    std::optional<uint32_t> index;
+    if (type == DeriveType::NON_RANGED && !path.empty() && (path.back() >> 31)) {
+        index = path.back();
+        path.pop_back();
+    } else if (type != DeriveType::HARDENED_RANGED) {
+        error = "the key path must end with a hardened step";
+        return nullptr;
+    }
+
+    if (by_id) {
+        if (!path.empty()) {
+            error = "only one step is allowed after the key identifier";
+            return nullptr;
+        }
+        place.ids.push_back(node_id);
+    } else {
+        const CKeyID given_id{extkey.key.GetPubKey().GetID()};
+        place.ids.push_back(given_id);
+        if (extkey.nDepth > 0) place.parents.push_back(extkey.fingerprint);
+        CExtKey node{extkey};
+        for (size_t i{0}; i < path.size(); ++i) {
+            if (!node.Derive(node, path[i])) {
+                error = "the key cannot be derived";
+                return nullptr;
+            }
+            place.ids.push_back(node.key.GetPubKey().GetID());
+            // The rest of the path, as a key origin that starts at this key.
+            KeyOriginInfo from_here;
+            from_here.fingerprint = place.ids.back().fingerprint();
+            from_here.path.assign(path.begin() + i + 1, path.end());
+            place.origins.push_back(std::move(from_here));
+        }
+        KeyOriginInfo from_given;
+        from_given.fingerprint = given_id.fingerprint();
+        from_given.path = path;
+        if (origin) {
+            origin->path.insert(origin->path.end(), path.begin(), path.end());
+            place.origins.push_back(std::move(from_given));
+        } else {
+            origin = std::move(from_given);
+        }
+        node_id = place.ids.back();
+        chaincode = node.chaincode;
+        out.keys.emplace(node_id, node.key);
+    }
+    place.origins.push_back(*origin);
+    if (by_id) {
+        // The node as the start of a path, as pk() may give a key origin that starts there.
+        KeyOriginInfo from_node;
+        from_node.fingerprint = node_id.fingerprint();
+        place.origins.push_back(std::move(from_node));
+    }
+    return std::make_unique<SHRINCSDerivedPubkeyProvider>(key_exp_index++, node_id, chaincode, std::move(*origin), index);
+}
+
 /** For an extended key in pk(), without its key origin: add the fingerprint of the key above it
  *  and the identifier of every key that follows from it on the fixed steps of its path. A step
  *  that is not hardened follows from the public key, any step from the private key. */
@@ -3376,7 +3730,7 @@ void AddMRPathKeys(std::span<const char> key, MRKeyPlace& place)
 
 /** Parse a leaf of mr(): pk(KEY) with an x-only key as in tr(), or slh(KEY). */
 // NOLINTNEXTLINE(misc-no-recursion)
-std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::vector<MRKeyPlace>& pk_places, std::vector<MRKeyPlace>& slh_places, std::string& error)
+std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<const char> expr, FlatSigningProvider& out, std::vector<MRKeyPlace>& pk_places, std::vector<MRKeyPlace>& slh_places, std::vector<MRKeyPlace>& shrincs_places, std::string& error)
 {
     using namespace script;
     if (Func("pk", expr)) {
@@ -3420,6 +3774,14 @@ std::unique_ptr<DescriptorImpl> ParseMRLeaf(uint32_t& key_exp_index, std::span<c
         }
         return std::make_unique<SLHDescriptor>(std::move(provider));
     }
+    if (Func("shrincs", expr)) {
+        auto provider{ParseSHRINCSKey(key_exp_index, expr, out, shrincs_places.emplace_back(), error)};
+        if (!provider) {
+            error = strprintf("shrincs(): %s", error);
+            return nullptr;
+        }
+        return std::make_unique<SHRINCSDescriptor>(std::move(provider));
+    }
     error = "mr(): only pk() and slh() are allowed as leaves";
     return nullptr;
 }
@@ -3431,7 +3793,7 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
     using namespace script;
     std::vector<std::unique_ptr<DescriptorImpl>> leaves;
     std::vector<int> depths;
-    std::vector<MRKeyPlace> pk_places, slh_places;
+    std::vector<MRKeyPlace> pk_places, slh_places, shrincs_places;
     /** The path from the top of the tree to the leaf that is being read: false for a left
      *  branch, true for a right one. */
     std::vector<bool> branches;
@@ -3443,7 +3805,7 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
                 return nullptr;
             }
         }
-        auto leaf{ParseMRLeaf(key_exp_index, Expr(expr), out, pk_places, slh_places, error)};
+        auto leaf{ParseMRLeaf(key_exp_index, Expr(expr), out, pk_places, slh_places, shrincs_places, error)};
         if (!leaf) return nullptr;
         leaves.push_back(std::move(leaf));
         depths.push_back(branches.size());
@@ -3492,13 +3854,26 @@ std::unique_ptr<DescriptorImpl> ParseMR(uint32_t& key_exp_index, std::span<const
                 return nullptr;
             }
         }
+        // The same for the node of shrincs() keys.
+        for (const MRKeyPlace& shrincs : shrincs_places) {
+            if (OnOnePath(pk, shrincs)) {
+                error = "mr(): the key in pk() must not be above, at or below the node of the shrincs() keys";
+                return nullptr;
+            }
+        }
     }
     return std::make_unique<MRDescriptor>(std::move(leaves), std::move(depths));
 }
 
-/** A leaf of a P2MR script tree as pk() or slh(), or nullptr if it is neither. */
+/** A leaf of a P2MR script tree as pk(), slh() or shrincs(), or nullptr if it is none of them. */
 std::unique_ptr<DescriptorImpl> InferMRLeaf(std::span<const unsigned char> script, const SigningProvider& provider)
 {
+    if (script.size() == 1 + ShrincsPubKey::SIZE + 1 && script[0] == ShrincsPubKey::SIZE && script.back() == OP_CHECKSHRINCS) {
+        const ShrincsPubKey pubkey{script.subspan<1, ShrincsPubKey::SIZE>()};
+        std::optional<KeyOriginInfo> origin;
+        if (KeyOriginInfo info; provider.GetShrincsKeyOrigin(pubkey, info)) origin = std::move(info);
+        return std::make_unique<SHRINCSDescriptor>(std::make_unique<SHRINCSConstPubkeyProvider>(0, pubkey, std::move(origin)));
+    }
     if (script.size() != 34 || script[0] != 32) return nullptr;
     const auto key{script.subspan(1, 32)};
     if (script[33] == OP_CHECKSIG) {
@@ -3874,6 +4249,19 @@ DescriptorCache DescriptorCache::MergeAndDiff(const DescriptorCache& other)
             diff.CacheSLHDSAPubKey(key_exp_pos, der_index, other_pubkey);
         }
     }
+    for (const auto& [key_exp_pos, pubkeys] : other.m_shrincs_pubkeys) {
+        for (const auto& [der_index, other_pubkey] : pubkeys) {
+            ShrincsPubKey pubkey;
+            if (GetCachedShrincsPubKey(key_exp_pos, der_index, pubkey)) {
+                if (pubkey != other_pubkey) {
+                    throw std::runtime_error(std::string(__func__) + ": New cached SHRINCS public key does not match already cached SHRINCS public key");
+                }
+                continue;
+            }
+            CacheShrincsPubKey(key_exp_pos, der_index, other_pubkey);
+            diff.CacheShrincsPubKey(key_exp_pos, der_index, other_pubkey);
+        }
+    }
     return diff;
 }
 
@@ -3895,6 +4283,26 @@ bool DescriptorCache::GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_i
 std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> DescriptorCache::GetCachedSLHDSAPubKeys() const
 {
     return m_slhdsa_pubkeys;
+}
+
+void DescriptorCache::CacheShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, const ShrincsPubKey& pubkey)
+{
+    m_shrincs_pubkeys[key_exp_pos][der_index] = pubkey;
+}
+
+bool DescriptorCache::GetCachedShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, ShrincsPubKey& pubkey) const
+{
+    const auto key_exp_it{m_shrincs_pubkeys.find(key_exp_pos)};
+    if (key_exp_it == m_shrincs_pubkeys.end()) return false;
+    const auto der_it{key_exp_it->second.find(der_index)};
+    if (der_it == key_exp_it->second.end()) return false;
+    pubkey = der_it->second;
+    return true;
+}
+
+std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>> DescriptorCache::GetCachedShrincsPubKeys() const
+{
+    return m_shrincs_pubkeys;
 }
 
 ExtPubKeyMap DescriptorCache::GetCachedParentExtPubKeys() const

@@ -8,11 +8,13 @@
 #include <common/types.h>
 #include <outputtype.h>
 #include <pqkey.h>
+#include <shrincskey.h>
 #include <pubkey.h>
 #include <uint256.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -38,6 +40,8 @@ private:
     ExtPubKeyMap m_last_hardened_xpubs;
     /** Map key expression index -> map of (key derivation index -> SLH-DSA public key) */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> m_slhdsa_pubkeys;
+    /** Map key expression index -> map of (key derivation index -> SHRINCS public key) */
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>> m_shrincs_pubkeys;
 
 public:
     /** Cache a parent xpub
@@ -103,6 +107,11 @@ public:
     bool GetCachedSLHDSAPubKey(uint32_t key_exp_pos, uint32_t der_index, SLHDSAPubKey& pubkey) const;
     /** Retrieve all cached SLH-DSA public keys */
     std::unordered_map<uint32_t, std::unordered_map<uint32_t, SLHDSAPubKey>> GetCachedSLHDSAPubKeys() const;
+    /** The same three for the SHRINCS public keys of shrincs(), which are made from private keys
+     *  only, as SLH-DSA public keys are. */
+    void CacheShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, const ShrincsPubKey& pubkey);
+    bool GetCachedShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, ShrincsPubKey& pubkey) const;
+    std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>> GetCachedShrincsPubKeys() const;
 
     /** Combine another DescriptorCache into this one.
      * Returns a cache containing the items from the other cache unknown to current cache
@@ -224,6 +233,17 @@ struct Descriptor {
      * @return Nothing for a descriptor that is not mr(), and for a tree without such a leaf.
      */
     virtual std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const { return {}; }
+
+    /** The size of a satisfaction of a P2MR (BIP 360) output through a shrincs() leaf, in weight
+     *  units, when the signature of a leaf's key has the size that sig_size gives for that key.
+     *  The size of a SHRINCS signature depends on the one-time key it is made with (see
+     *  ShrincsSignatureSize), which only the signer's state knows. sig_size is called once for
+     *  each shrincs() leaf, in the order of the leaves; the largest witness is returned.
+     *
+     * @return Nothing for a descriptor that is not mr(), for a tree without a shrincs() leaf, and
+     *         if the public key of such a leaf is not known (a range of keys that is not expanded).
+     */
+    virtual std::optional<int64_t> P2MRShrincsSatisfactionWeight(const std::function<size_t(const ShrincsPubKey&)>& sig_size) const { return {}; }
 
     /** Return all (extended) public keys for this descriptor, including any from subdescriptors.
      *

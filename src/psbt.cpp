@@ -745,7 +745,7 @@ bool PSBTInputSigned(const PSBTInput& input)
     return !input.final_script_sig.empty() || !input.final_script_witness.IsNull();
 }
 
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset)
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset, bool shrincs)
 {
     CTxOut utxo;
     assert(input_index < psbt.inputs.size());
@@ -773,7 +773,9 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
     }
     const CMutableTransaction& tx = *unsigned_tx;
     // p2mr_active only changes the result for an input that spends a P2MR output.
-    const script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
+    // With shrincs, also the rule of OP_CHECKSHRINCS, for a signer that signs through its leaf.
+    script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
+    if (p2mr_active && shrincs) flags |= SCRIPT_VERIFY_SHRINCS;
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
@@ -857,7 +859,7 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     }
     const CMutableTransaction& tx = *unsigned_tx;
 
-    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active)) {
+    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active, /*pq_sunset=*/false, /*shrincs=*/options.p2mr_leaf == P2MRLeaf::SHRINCS)) {
         return {};
     }
 
