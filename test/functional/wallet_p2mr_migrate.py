@@ -10,7 +10,8 @@ leaf and, if its tree has one, through the SHRINCS leaf. A backup of the wallet 
 P2MR addresses finds the coins again.
 
 Node 0 has pqshrincs active, as by default on regtest, so the wallets that it makes have
-three-leaf addresses; the last test also moves coins to a two-leaf address.
+three-leaf addresses; the last test also moves coins to a two-leaf address. With --pqshrincsoff
+the wallets make two-leaf addresses, and the last test moves coins to a two-leaf address only.
 """
 
 from decimal import Decimal
@@ -292,13 +293,14 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         assert_equal(restored.migratetop2mr(), {"transactions": [], "remaining": 0, "complete": True, "dry_run": True})
 
         # This node spends through the SLH-DSA leaf, at depth 2 of the three-leaf tree that the
-        # wallet makes while pqshrincs is active: the control block has two hashes.
+        # wallet makes while pqshrincs is active: the control block has two hashes. With pqshrincs
+        # off the tree has two leaves: one hash.
         destination = node.get_wallet_rpc(self.default_wallet_name).getnewaddress()
         txid = restored.sendall(recipients=[destination], fee_rate=FEE_RATE)["txid"]
         decoded = restored.gettransaction(txid=txid, verbose=True)["decoded"]
         assert_equal(len(decoded["vin"]), 5)
         for vin in decoded["vin"]:
-            assert_equal([len(item) // 2 for item in vin["txinwitness"]], [7856, 34, 65])
+            assert_equal([len(item) // 2 for item in vin["txinwitness"]], [7856, 34, 33 if self.options.pqshrincsoff else 65])
         self.generate(node_restore, 1)
         assert_equal(restored.gettransaction(txid)["confirmations"], 1)
         assert_equal(restored.getbalance(), 0)
@@ -424,7 +426,7 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         # The change addresses become ones with an SLH-DSA key that the wallet has no private key of:
         # a tree of two leaves, the Schnorr leaf of the wallet's own three-leaf tree and that key.
         (internal,) = [d["desc"] for d in wallet.listdescriptors(True)["descriptors"] if d["desc"].startswith("mr(") and d["internal"]]
-        schnorr_leaf = internal[len("mr({"):internal.index(",{shrincs(")]
+        schnorr_leaf = internal[len("mr({"):internal.index(",slh(" if self.options.pqshrincsoff else ",{shrincs(")]
         foreign = descsum_create("mr({%s,slh(%s)})" % (schnorr_leaf, "5a" * 32))
         assert_equal(wallet.importdescriptors([{"desc": foreign, "active": True, "internal": True, "range": [0, 9], "timestamp": "now"}])[0]["success"], True)
         address = wallet.getrawchangeaddress("p2mr")
@@ -636,6 +638,9 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
         assert is_p2mr(coin)
         assert_equal(coin["address"], result["transactions"][0]["address"])
         assert all("shrincs(" not in d["desc"] for d in mr_descriptors(wallet))
+        if self.options.pqshrincsoff:
+            # Without pqshrincs the wallet has no three-leaf descriptor to move coins to.
+            return
 
         wallet = three_leaf_wallet("three_leaf")
         state_file = (node.wallets_path if node.wallets_path.exists() else node.chain_path) / "three_leaf" / "wallet.dat.shrincs"

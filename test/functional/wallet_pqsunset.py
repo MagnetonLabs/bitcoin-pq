@@ -14,6 +14,9 @@ SLH-DSA leaf of a two-leaf tree, and pays the fee for that leaf; it never select
 P2MR, refuses such a coin when it is named, and reports no transaction as complete that the
 mempool refuses. getbalances still counts such a coin.
 
+With --pqshrincsoff the wallet's trees have two leaves, Phase B signs through the SLH-DSA leaf, and
+the cases that need a SHRINCS leaf are left out.
+
 Node 0 has the pqsunset deployment active from the genesis block. Node 1 has the post-quantum
 deployment ("pq", always active on regtest) but not pqsunset: it follows the chain of node 0,
 and its wallet keeps the behaviour of a node without the sunset rules.
@@ -78,6 +81,8 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.skip_if_no_wallet()
 
     def run_test(self):
+        # The leaf that Phase B signs a coin of the wallet's own tree through, and its signature size.
+        self.phase_b_leaf, self.phase_b_signature = ("SLH-DSA", SLHDSA_SIGNATURE_SIZE) if self.options.pqshrincsoff else ("SHRINCS", SHRINCS_SIGNATURE_SIZE)
         self.prepare()
         self.test_before_phase_a()
         self.test_payments_in_phase_a()
@@ -300,22 +305,22 @@ class WalletPQSunsetTest(BitcoinTestFramework):
 
     def test_payment_in_phase_b(self):
         node = self.nodes[0]
-        self.log.info("sendtoaddress spends a three-leaf P2MR coin through the SHRINCS leaf whatever -p2mrspend says")
+        self.log.info(f"sendtoaddress spends a P2MR coin of the wallet's tree through the {self.phase_b_leaf} leaf whatever -p2mrspend says")
         txid = self.frozen.sendtoaddress(address=self.destination, amount=Decimal("1"), fee_rate=FEE_RATE)
         tx = self.frozen.gettransaction(txid=txid, verbose=True)
         assert txid in node.getrawmempool(), node.testmempoolaccept([tx["hex"]])
         for txin in tx["decoded"]["vin"]:
-            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SHRINCS_SIGNATURE_SIZE)
+            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), self.phase_b_signature)
 
         self.log.info("Its fee is at least the fee rate times its size")
         entry = node.getmempoolentry(txid)
         assert entry["fees"]["base"] * COIN >= FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
 
-        self.log.info("bumpfee replaces the dropped payment from P2MR coins with one through the SHRINCS leaf")
+        self.log.info(f"bumpfee replaces the dropped payment from P2MR coins with one through the {self.phase_b_leaf} leaf")
         bumped = self.mr.bumpfee(self.p2mr_pending, {"fee_rate": 2 * FEE_RATE})["txid"]
         tx = self.mr.gettransaction(txid=bumped, verbose=True)
         for txin in tx["decoded"]["vin"]:
-            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), SHRINCS_SIGNATURE_SIZE)
+            assert_equal(len(bytes.fromhex(txin["txinwitness"][0])), self.phase_b_signature)
         entry = node.getmempoolentry(bumped)
         assert entry["fees"]["base"] * COIN >= 2 * FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
 
@@ -370,22 +375,22 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         assert not processed["complete"]
         assert "hex" not in processed
 
-        self.log.info("They complete a spend of a three-leaf P2MR coin, through the SHRINCS leaf")
+        self.log.info(f"They complete a spend of a P2MR coin of the wallet's tree, through the {self.phase_b_leaf} leaf")
         coin = [coin for coin in self.frozen.listunspent() if is_p2mr(coin["address"])][0]
         p2mr_input = [{"txid": coin["txid"], "vout": coin["vout"]}]
         outputs = [{self.destination: coin["amount"] - Decimal("0.001")}]
         signed = self.frozen.signrawtransactionwithwallet(node.createrawtransaction(p2mr_input, outputs))
         processed = self.frozen.walletprocesspsbt(node.createpsbt(p2mr_input, outputs))
         for hex_tx in (signed["hex"], processed["hex"]):
-            assert_equal(len(bytes.fromhex(node.decoderawtransaction(hex_tx)["vin"][0]["txinwitness"][0])), SHRINCS_SIGNATURE_SIZE)
+            assert_equal(len(bytes.fromhex(node.decoderawtransaction(hex_tx)["vin"][0]["txinwitness"][0])), self.phase_b_signature)
             assert node.testmempoolaccept([hex_tx])[0]["allowed"]
         assert signed["complete"] and processed["complete"]
 
-        self.log.info("walletprocesspsbt completes the PSBT with the Schnorr signature through the SHRINCS leaf")
+        self.log.info(f"walletprocesspsbt completes the PSBT with the Schnorr signature through the {self.phase_b_leaf} leaf")
         processed = self.mr.walletprocesspsbt(self.schnorr_partial)
         final_witness = node.decodepsbt(processed["psbt"])["inputs"][0].get("final_scriptwitness", [])
         assert processed["complete"], f"final witness element sizes {[len(element) // 2 for element in final_witness]}"
-        assert_equal(len(bytes.fromhex(node.decoderawtransaction(processed["hex"])["vin"][0]["txinwitness"][0])), SHRINCS_SIGNATURE_SIZE)
+        assert_equal(len(bytes.fromhex(node.decoderawtransaction(processed["hex"])["vin"][0]["txinwitness"][0])), self.phase_b_signature)
         assert node.testmempoolaccept([processed["hex"]])[0]["allowed"]
 
     def test_migratetop2mr_in_phase_b(self):
@@ -415,9 +420,10 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.mr = node.get_wallet_rpc("mr")
         node.createwallet("shrincs", blank=True)
         wallet = node.get_wallet_rpc("shrincs")
-        # Two-leaf addresses first, as a wallet made before SHRINCS has them, then three-leaf ones.
+        # Two-leaf addresses first, as a wallet made before SHRINCS has them, then three-leaf ones
+        # (not with pqshrincs off: the wallet refuses a descriptor with shrincs() keys then).
         addresses = {}
-        for three_leaf in (False, True):
+        for three_leaf in (False,) if self.options.pqshrincsoff else (False, True):
             master = ExtendedPrivateKey.from_seed(random.randbytes(32))
             fp, account = master._fingerprint().hex(), master.derive_path("360h/1h/0h").to_string()
             request = []
@@ -470,6 +476,8 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         assert entry["fees"]["base"] * COIN >= 2 * FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
         self.mine()
         assert_equal(two_leaf.gettransaction(bumped)["confirmations"], 1)
+        if self.options.pqshrincsoff:
+            return
 
         self.log.info("A three-leaf coin whose SHRINCS private key the wallet does not hold is spent in Phase B through its SLH-DSA leaf, whose key it holds")
         node.createwallet("shrincs_public", blank=True)

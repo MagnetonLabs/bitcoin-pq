@@ -2015,7 +2015,7 @@ statelessly; the wallet's other keys stay stateful.
 | In Phase B of `pqsunset`, a three-leaf coin is signed through its SHRINCS leaf and a two-leaf coin through its SLH-DSA leaf, whatever `-p2mrspend` says, and both are mined; a three-leaf coin whose descriptor gives the SLH-DSA private key and not the SHRINCS one is spent through its SLH-DSA leaf, in Phase B and with `-p2mrspend=shrincs` outside it; a wallet with only two-leaf coins completes a PSBT (`walletcreatefundedpsbt`, `walletprocesspsbt`) and a `sendtoaddress` and its `bumpfee` through the SLH-DSA leaf with a 33-byte control block, at least at the fee rate (`test_shrincs_in_phase_b`; also `test_payment_in_phase_b` and `test_signing_in_phase_b`) | `test/functional/wallet_pqsunset.py` |
 | `migratetop2mr` to a three-leaf address shows that it can spend through all three leaves and uses no one-time key, and to a two-leaf address (`test_three_leaf_destination`) | `test/functional/wallet_p2mr_migrate.py` |
 | The tree of two leaves with `pqshrincs` off: these tests start their nodes with `-vbparams=pqshrincs:-2:9223372036854775807` | `test/functional/wallet_p2mr.py`, `test/functional/feature_pqcompare_slhdsa.py` |
-| Parts 1 to 3 with `pqshrincs` off: the test runner runs these tests a second time with the framework option `--pqshrincsoff`, which gives every regtest node `-vbparams=pqshrincs:-2:9223372036854775807` last | `test/functional/feature_p2mr.py --pqshrincsoff`, `test/functional/feature_pq_sig.py --pqshrincsoff` |
+| Parts 1 to 3 with `pqshrincs` off: the test runner runs these tests a second time with the framework option `--pqshrincsoff`, which gives every regtest node `-vbparams=pqshrincs:-2:9223372036854775807` last. With it, the two wallet tests assert the two-leaf tree where they otherwise assert three leaves (SLH-DSA in Phase B, a control block of 33 bytes) and leave out the cases that need a SHRINCS leaf | `test/functional/feature_p2mr.py --pqshrincsoff`, `test/functional/feature_pq_sig.py --pqshrincsoff`, `test/functional/wallet_pqsunset.py --pqshrincsoff`, `test/functional/wallet_p2mr_migrate.py --pqshrincsoff` |
 | `createwalletdescriptor` makes P2MR pairs active again, and no other type (`test_imported_other_keys`) | `test/functional/wallet_createwalletdescriptor.py` |
 | The Python implementation: sizes, key generation, signing and verifying, the signer's state, keys from BIP 32 children | `test/functional/test_framework/shrincs.py` (run by `feature_framework_unit_tests.py`) |
 | Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
@@ -2025,15 +2025,9 @@ statelessly; the wallet's other keys stay stateful.
 | The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
 | Key generation, signing (stateful at the first, tenth and deepest one-time key, and stateless) and verification, also with portable SHA-256 (benchmarks, not tests: the numbers of Cost) | `src/bench/shrincs.cpp` |
 
-With `pqshrincs` off, these are checked: the four tests of the two rows above, run with it off; the
+With `pqshrincs` off, these are checked: the six tests of the two rows above, run with it off; the
 cases with it off in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off`) and
 `wallet_shrincs_create.py`; and `checkshrincs_tests.cpp` and `pqsignet_tests.cpp` for the
-deployment. No other test runs with it off. Any functional test can be run so by hand with
+deployment. No other test runs with it off. Any other functional test can be run so by hand with
 `--pqshrincsoff`, but a test that asserts the tree of three leaves then fails at that assertion
-and checks nothing after it: `wallet_pqsunset.py --pqshrincsoff` fails in
-`test_payment_in_phase_b` ("not(7856 == 5777)": with `pqshrincs` off the wallet has two-leaf
-addresses and signs through the SLH-DSA leaf in Phase B, as this part says), and
-`wallet_p2mr_migrate.py --pqshrincsoff` in `test_backup_from_before` ("not([7856, 34, 33] ==
-[7856, 34, 65])": the SLH-DSA leaf of a two-leaf tree has a control block of 33 bytes). Both
-failures are assertions about the tree of three leaves, not wrong behaviour; these two tests are
-not in the runner with the option.
+and checks nothing after it.
