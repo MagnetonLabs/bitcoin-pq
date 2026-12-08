@@ -706,6 +706,9 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         node.replace_in_config([("regtest=", "signet="), ("[regtest]", "[signet]")])
         node.assert_start_raises_init_error(["-signetchallenge=51", "-maxconnections=0", "-nowallet", "-testshrincscrash=restore:1"], "Error: -testshrincscrash is for regtest only")
         self.start_node(1, extra_args=["-signetchallenge=51", "-maxconnections=0"])
+        # Difference 10 from v32.1 in doc/pq/spec.md, on a network where pqshrincs cannot be active.
+        help_text = node.help("createwalletdescriptor")
+        assert "shrincs_stateful" in help_text and '"warnings"' in help_text, help_text
         node.createwallet("signet_wallet")
         wallet = node.get_wallet_rpc("signet_wallet")
         backup = os.path.join(self.options.tmpdir, "signet_wallet.bak")

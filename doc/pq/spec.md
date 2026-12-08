@@ -153,7 +153,9 @@ There are ten differences from Bitcoin Core v32.1 that do not depend on the depl
    With `"shrincs_stateful": true` a request for a descriptor without `shrincs()` keys fails with
    "shrincs_stateful is only for descriptors with shrincs() keys". v32.1 ignores the field.
 10. `help createwalletdescriptor` and `help getwalletinfo` show the option `shrincs_stateful` and
-    the field `shrincs_signing` (Part 6) on every network. `createwalletdescriptor` accepts
+    the field `shrincs_signing` (Part 6) on every network, and `help createwalletdescriptor` also
+    the optional result field `warnings` (Part 6; no result has it while `pqshrincs` is not
+    active). `createwalletdescriptor` accepts
     `{"shrincs_stateful": false}` there, and refuses `true` while `pqshrincs` is not active
     ("shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes
     while pqshrincs is active for the next block"). The help of `migratetop2mr` (item 3) names the
