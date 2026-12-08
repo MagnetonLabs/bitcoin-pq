@@ -391,6 +391,27 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
 }
 
+BOOST_AUTO_TEST_CASE(failed_write_then_reload)
+{
+    // A write that fails before its rename counts the one-time key as used in this process only:
+    // a reload before a later write reads the file of before, which gives that key again. No
+    // signature was made with it.
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    fs::path tmp{file};
+    tmp += ".new";
+    fs::create_directories(tmp);
+    std::optional<uint64_t> index;
+    BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK(state->NextIndex(Key(1)) == 2U);
+    fs::remove(tmp);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
+    // After a later write that succeeds, the reload has it as used too.
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
+}
+
 BOOST_AUTO_TEST_CASE(flush_that_does_not_happen_fails)
 {
 #ifndef WIN32

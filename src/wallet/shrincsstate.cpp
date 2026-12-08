@@ -467,6 +467,8 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     MaybeCrash(ShrincsCrashPoint::BEFORE_WRITE);
     // The one-time key counts as used from here on, also if the write fails: the file may hold
     // the new state or the old one, and either is safe while no signature with this key exists.
+    // (In this process only: a reload before a later write can read the old file and give the
+    // key again, which is safe for the same reason.)
     m_next[pubkey] = next + 1;
     if (!WriteLocked()) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
