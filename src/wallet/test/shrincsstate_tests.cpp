@@ -1127,6 +1127,40 @@ BOOST_AUTO_TEST_CASE(restore_mark_is_in_the_copied_database)
     BOOST_CHECK(!Stateful(*restored));
 }
 
+BOOST_AUTO_TEST_CASE(restore_refused_beside_a_state_file)
+{
+    // A wallet directory without a database that holds another wallet's stateful state file: the
+    // restore is refused before it writes anything, and the file is left byte for byte.
+    auto source{CreateSQLiteWallet("source")};
+    const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
+    BOOST_REQUIRE(source->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(source));
+    auto other{CreateStatefulWallet("other")};
+    const fs::path other_file{ShrincsState::FileFor(fs::PathFromString(other->GetDatabase().Filename()))};
+    TestUnloadWallet(std::move(other));
+    const fs::path wallet_path{GetWalletDir() / "restored"};
+    fs::create_directories(wallet_path);
+    const fs::path state_file{ShrincsState::FileFor(wallet_path / "wallet.dat")};
+    fs::copy_file(other_file, state_file, fs::copy_options::none);
+    const std::vector<char> before{ReadAll(state_file)};
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    BOOST_CHECK(!RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings));
+    BOOST_CHECK(status == DatabaseStatus::FAILED_ALREADY_EXISTS);
+    BOOST_CHECK_MESSAGE(error.original.find("SHRINCS state file") != std::string::npos && error.original.find(fs::PathToString(state_file)) != std::string::npos, error.original);
+    BOOST_CHECK(ReadAll(state_file) == before);
+    BOOST_CHECK(!fs::exists(wallet_path / "wallet.dat"));
+    // Without that file the same restore succeeds.
+    fs::remove(state_file);
+    error = {};
+    auto restored{RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings)};
+    BOOST_REQUIRE_MESSAGE(restored, error.original);
+    BOOST_CHECK_EQUAL(restored->ShrincsStatelessOnlyReason().value_or(""), "the wallet was restored from a backup");
+    BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
+    TestUnloadWallet(std::move(restored));
+}
+
 BOOST_AUTO_TEST_CASE(failed_restore_keeps_what_it_did_not_make)
 {
     // A wallet directory without a database, holding a state file and a temporary state file that

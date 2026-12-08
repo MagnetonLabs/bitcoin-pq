@@ -475,7 +475,7 @@ void MaybeCrashInRestore(const ArgsManager& args)
 }
 
 //! Where a SQLite file holds its application id, which IsSQLiteFile() compares with the network's.
-constexpr long SQLITE_APPLICATION_ID_OFFSET{68};
+constexpr int64_t SQLITE_APPLICATION_ID_OFFSET{68};
 
 /** Copy the wallet database `from` to the new file `to` with its application id zeroed: no call
  *  takes the copy for a wallet database (IsSQLiteFile()), and none loads it, at any point until
@@ -484,13 +484,13 @@ bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsig
 {
     FILE* in{fsbridge::fopen(from, "rb")};
     if (!in) return false;
-    FILE* out{fsbridge::fopen(to, "wb")};
+    FILE* out{fsbridge::fopen(to, "wbx")};
     if (!out) {
         fclose(in);
         return false;
     }
     std::vector<unsigned char> buffer(1 << 20);
-    long pos{0};
+    int64_t pos{0};
     bool ok{true};
     while (ok) {
         const size_t n{fread(buffer.data(), 1, buffer.size(), in)};
@@ -499,13 +499,13 @@ bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsig
             break;
         }
         for (size_t i{0}; i < n; ++i) {
-            const long at{pos + long(i)};
+            const int64_t at{pos + int64_t(i)};
             if (at >= SQLITE_APPLICATION_ID_OFFSET && at < SQLITE_APPLICATION_ID_OFFSET + 4) {
                 app_id[at - SQLITE_APPLICATION_ID_OFFSET] = buffer[i];
                 buffer[i] = 0;
             }
         }
-        pos += long(n);
+        pos += int64_t(n);
         ok = fwrite(buffer.data(), 1, n, out) == n;
     }
     fclose(in);
@@ -518,7 +518,7 @@ bool SetApplicationId(const fs::path& file, const std::array<unsigned char, 4>& 
 {
     FILE* f{fsbridge::fopen(file, "r+b")};
     if (!f) return false;
-    const bool ok{fseek(f, SQLITE_APPLICATION_ID_OFFSET, SEEK_SET) == 0 && fwrite(app_id.data(), 1, app_id.size(), f) == app_id.size() && FileCommit(f)};
+    const bool ok{fseek(f, long{SQLITE_APPLICATION_ID_OFFSET}, SEEK_SET) == 0 && fwrite(app_id.data(), 1, app_id.size(), f) == app_id.size() && FileCommit(f)};
     return fclose(f) == 0 && ok;
 }
 
@@ -587,6 +587,13 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
                 status = DatabaseStatus::FAILED_ALREADY_EXISTS;
                 return nullptr;
             }
+            // A SHRINCS state file there is another wallet's: loading the restored wallet would
+            // rewrite it. Where pqshrincs cannot be active, nothing changes.
+            if (const fs::path state_file{ShrincsState::FileFor(wallet_file)}; ShrincsCanBeActive() && fs::exists(state_file)) {
+                error = Untranslated(strprintf("Failed to restore wallet. A SHRINCS state file exists at '%s'; move it away first.", fs::PathToString(state_file)));
+                status = DatabaseStatus::FAILED_ALREADY_EXISTS;
+                return nullptr;
+            }
         } else {
             // The directory doesn't exist, create it
             if (!TryCreateDirectories(wallet_path)) {
@@ -603,9 +610,9 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // database itself, in a copy under a name that no other call uses, before the copy gets
         // the wallet's name: no wallet that a call can load, at any point and whatever another
         // call does at the same time, is without it. Until the mark is written the copy's
-        // application id is zeroed, so that not even a call given the copy's own path loads it. The copy gets its name by a hard link, which
-        // fails if a database file is there already (where the file system has no hard links, by
-        // a copy that fails then too). Where pqshrincs cannot be active, and for a backup that is
+        // application id is zeroed, so that not even a call given the copy's own path loads
+        // it. The copy gets its name by a hard link, which fails if a database file is there
+        // already (where the file system has no hard links, by a copy that fails then too). Where pqshrincs cannot be active, and for a backup that is
         // not a wallet database of this network (no wallet loads from it), the backup is copied
         // as in v32.1.
         if (ShrincsCanBeActive() && IsSQLiteFile(backup_file)) {
@@ -2410,6 +2417,13 @@ util::Result<void> CWallet::LoadShrincsState()
 {
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return {};
+    // A copy that a restore stopped by a crash left beside the database: no call loads it.
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(file.parent_path(), ec)) {
+        if (fs::PathToString(entry.path().filename()).starts_with("wallet.dat.restore-")) {
+            WalletLogPrintf("%s was left by a restore that did not finish; it can be deleted\n", fs::PathToString(entry.path()));
+        }
+    }
     WalletBatch batch{GetDatabase()};
     // A SHRINCS record that is there but cannot be read is not taken for one that is not there:
     // the wallet signs statelessly, for good, and leaves that record as it is. (Refusing to load
