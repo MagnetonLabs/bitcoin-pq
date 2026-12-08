@@ -2081,6 +2081,16 @@ statelessly; the wallet's other keys stay stateful.
   SHRINCS keys, and `deriveaddresses` and `generatetodescriptor` still make and pay such
   addresses. Until `pqshrincs` activates, anyone can spend an output paid to one of them through
   its SHRINCS leaf (by reading the code, not tested).
+* A wallet file for `pqsignet` can be made under a network where nothing is recorded. Run
+  `bitcoin-wallet createfromdump`, or `restorewallet` on a node (which also needs
+  `-walletcrosschain`), with `-chain=signet -signetchallenge=<the challenge of pqsignet>`, and
+  write the wallet into the wallet directory of a `pqsignet` node. That signet is a network where
+  `pqshrincs` is never active (`ShrincsCanBeActive()` is false), so no state file and no record is
+  written; and its message start is derived from the challenge alone, the same as `pqsignet`'s,
+  so the `pqsignet` node loads the file. The wallet then carries no mark: it can opt in with
+  `shrincs_stateful`, as can the wallet it was made from, and neither can detect the other unless
+  both are loaded in the same process. Two stateful holders can sign two messages with one
+  one-time key. It needs that setup done by hand; it is not fixed.
 * Where `pqshrincs` can be active, `restorewallet` of a backup that is a wallet database of the
   network copies it to `wallet.dat.restore-<16 hex digits>` in the wallet's directory with the
   application id zeroed, writes the mark ("the wallet was restored from a backup") into that
@@ -2150,7 +2160,7 @@ statelessly; the wallet's other keys stay stateful.
 | Parts 1 to 3 with `pqshrincs` off: the test runner runs these tests a second time with the framework option `--pqshrincsoff`, which gives every regtest node `-vbparams=pqshrincs:-2:9223372036854775807` last. With it, the two wallet tests assert the two-leaf tree where they otherwise assert three leaves (SLH-DSA in Phase B, a control block of 33 bytes) and leave out the cases that need a SHRINCS leaf | `test/functional/feature_p2mr.py --pqshrincsoff`, `test/functional/feature_pq_sig.py --pqshrincsoff`, `test/functional/wallet_pqsunset.py --pqshrincsoff`, `test/functional/wallet_p2mr_migrate.py --pqshrincsoff` |
 | `createwalletdescriptor` makes P2MR pairs active again, and no other type (`test_imported_other_keys`) | `test/functional/wallet_createwalletdescriptor.py` |
 | The Python implementation: sizes, key generation, signing and verifying, the signer's state, keys from BIP 32 children | `test/functional/test_framework/shrincs.py` (run by `feature_framework_unit_tests.py`) |
-| Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
+| Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature that the target makes (stateful at depths 1, 10 and 255, and stateless, each with an empty context) verifies, and with one bit of it, of its key or of its message flipped, with bytes added to its context, or with other changes, it does not. A bit of a non-empty context is flipped only for an input that carries a valid signature made with a context, which random inputs do not reach; no such input is in the repository | `src/test/fuzz/shrincs.cpp` |
 | Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with the opcode `0x81` (parsed as the interpreter parses, not a byte of pushed data) that failed as `OP_SUCCESS129`, and the opcode flags alone, with the other flags as before, give the same result | `src/test/fuzz/script_flags.cpp` |
 | Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
 | Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags, on an initial stack whose elements can have the sizes of SHRINCS and SLH-DSA signatures | `src/test/fuzz/signature_checker.cpp` |
