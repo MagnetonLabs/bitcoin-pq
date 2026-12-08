@@ -657,6 +657,9 @@ def run_tests(*, test_list, build_dir, tmpdir, jobs=1, enable_coverage=False, ar
         # Populate cache
         try:
             subprocess.check_output([sys.executable, tests_dir + 'create_cache.py'] + flags + ["--tmpdir=%s/cache" % tmpdir])
+            # Tests run with --pqshrincsoff have a cache of their own, made under those rules.
+            if any("--pqshrincsoff" in test.split() for test in test_list) and "--pqshrincsoff" not in flags:
+                subprocess.check_output([sys.executable, tests_dir + 'create_cache.py'] + flags + ["--pqshrincsoff", "--tmpdir=%s/cache_pqshrincsoff" % tmpdir])
         except subprocess.CalledProcessError as e:
             sys.stdout.buffer.write(e.output)
             raise

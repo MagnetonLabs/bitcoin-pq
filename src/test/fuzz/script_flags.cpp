@@ -86,20 +86,35 @@ FUZZ_TARGET(script_flags)
                 const ScriptError failure{ret ? serror_fuzzed : serror};
                 const auto changed = [&](script_verify_flags flag) { return bool(first_flags & flag) != bool(verify_flags & flag); };
                 // All apply only to a native P2MR output, the opcode flags only to a leaf script that
-                // contains their opcode (the element before the control block, once an annex is removed).
+                // has their opcode as an opcode, not as a byte of pushed data (the element before the
+                // control block, once an annex is removed, parsed as the interpreter parses it).
                 const bool p2mr_spend{prevout.scriptPubKey.IsPayToMerkleRoot() && tx.vin.at(i).scriptSig.empty()};
                 const auto leaf_has_opcode = [&](opcodetype opcode) {
                     auto stack{tx.vin.at(i).scriptWitness.stack};
                     if (stack.size() >= 2 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) stack.pop_back();
                     if (stack.size() < 2) return false;
-                    const auto& leaf_script{stack[stack.size() - 2]};
-                    return std::find(leaf_script.begin(), leaf_script.end(), opcode) != leaf_script.end();
+                    const CScript leaf_script(stack[stack.size() - 2].begin(), stack[stack.size() - 2].end());
+                    opcodetype op{OP_INVALIDOPCODE};
+                    for (CScript::const_iterator pc{leaf_script.begin()}; pc < leaf_script.end();) {
+                        if (!leaf_script.GetOp(pc, op)) return false;
+                        if (op == opcode) return true;
+                    }
+                    return false;
+                };
+                // The opcode flags alone explain the change: with only them changed, the result is
+                // that of the fuzzed flags.
+                const auto opcode_flags_alone = [&] {
+                    const script_verify_flags opcode_flags{SCRIPT_VERIFY_SLHDSA | SCRIPT_VERIFY_SHRINCS};
+                    const script_verify_flags isolated{(first_flags & ~opcode_flags) | (verify_flags & opcode_flags)};
+                    if (!IsValidFlagCombination(isolated)) return false;
+                    ScriptError serror_isolated{SCRIPT_ERR_UNKNOWN_ERROR};
+                    return VerifyScript(tx.vin.at(i).scriptSig, prevout.scriptPubKey, &tx.vin.at(i).scriptWitness, isolated, checker, &serror_isolated) == ret_fuzzed;
                 };
                 const auto opcode_defined = [&](script_verify_flags flag, opcodetype opcode) {
                     return p2mr_spend && failure == SCRIPT_ERR_DISCOURAGE_OP_SUCCESS && changed(flag) && leaf_has_opcode(opcode);
                 };
                 const bool program_defined{p2mr_spend && failure == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM && changed(SCRIPT_VERIFY_P2MR)};
-                assert(program_defined || opcode_defined(SCRIPT_VERIFY_SLHDSA, OP_CHECKSLHDSA) || opcode_defined(SCRIPT_VERIFY_SHRINCS, OP_CHECKSHRINCS));
+                assert(program_defined || ((opcode_defined(SCRIPT_VERIFY_SLHDSA, OP_CHECKSLHDSA) || opcode_defined(SCRIPT_VERIFY_SHRINCS, OP_CHECKSHRINCS)) && opcode_flags_alone()));
             }
         }
     } catch (const std::ios_base::failure&) {

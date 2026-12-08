@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <crypto/shrincs.h>
 #include <pubkey.h>
 #include <script/interpreter.h>
 #include <test/fuzz/FuzzedDataProvider.h>
@@ -76,7 +77,19 @@ FUZZ_TARGET(signature_checker)
         execdata.m_validation_weight_left_init = true;
         execdata.m_slhdsa_active = (flags & SCRIPT_VERIFY_SLHDSA) != 0;
         execdata.m_shrincs_active = (flags & SCRIPT_VERIFY_SHRINCS) != 0;
+        // The initial stack, as a witness gives it: an element can be as large as a SHRINCS or an
+        // SLH-DSA signature (with or without a hash type byte), which a script cannot push.
         std::vector<std::vector<unsigned char>> leaf_stack;
+        const size_t elements{fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, 3)};
+        for (size_t n{0}; n < elements; ++n) {
+            const size_t size{fuzzed_data_provider.ConsumeBool() ?
+                fuzzed_data_provider.PickValueInArray<size_t>({0, 64, 65, shrincs::STATEFUL_SIGNATURE_SIZE_MIN, shrincs::STATEFUL_SIGNATURE_SIZE_MAX + 1,
+                                                               shrincs::STATELESS_SIGNATURE_SIZE, shrincs::STATELESS_SIGNATURE_SIZE + 1, SLHDSA_SIGNATURE_SIZE, SLHDSA_SIGNATURE_SIZE + 1}) :
+                fuzzed_data_provider.ConsumeIntegralInRange<size_t>(0, SLHDSA_SIGNATURE_SIZE + 1)};
+            std::vector<unsigned char> element{fuzzed_data_provider.ConsumeBytes<unsigned char>(size)};
+            element.resize(size);
+            leaf_stack.push_back(std::move(element));
+        }
         (void)EvalScript(leaf_stack, script_1, flags, FuzzedSignatureChecker(fuzzed_data_provider), SigVersion::TAPSCRIPT, execdata, nullptr);
     }
     if (!IsValidFlagCombination(flags)) {

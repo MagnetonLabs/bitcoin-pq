@@ -912,13 +912,16 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
         Afterward, create num_nodes copies from the cache."""
 
         CACHE_NODE_ID = 0  # Use node 0 to create the cache for all other nodes
-        cache_node_dir = get_datadir_path(self.options.cachedir, CACHE_NODE_ID)
+        # The chain of the cache is made under the rules the test runs with: --pqshrincsoff has a
+        # cache of its own.
+        cachedir = os.path.join(self.options.cachedir, "pqshrincsoff") if self.options.pqshrincsoff else self.options.cachedir
+        cache_node_dir = get_datadir_path(cachedir, CACHE_NODE_ID)
         assert self.num_nodes <= MAX_NODES
 
         if not os.path.isdir(cache_node_dir):
             self.log.debug("Creating cache directory {}".format(cache_node_dir))
 
-            initialize_datadir(self.options.cachedir, CACHE_NODE_ID, self.chain, self.disable_autoconnect)
+            initialize_datadir(cachedir, CACHE_NODE_ID, self.chain, self.disable_autoconnect)
             self.nodes.append(
                 TestNode(
                     CACHE_NODE_ID,
@@ -933,6 +936,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
                     coverage_dir=None,
                     cwd=self.options.tmpdir,
                     uses_wallet=self.uses_wallet,
+                    pqshrincs_off=self.options.pqshrincsoff,
                 ))
             self.start_node(CACHE_NODE_ID)
             cache_node = self.nodes[CACHE_NODE_ID]

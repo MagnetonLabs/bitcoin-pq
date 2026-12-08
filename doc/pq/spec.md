@@ -2081,9 +2081,9 @@ statelessly; the wallet's other keys stay stateful.
 | `createwalletdescriptor` makes P2MR pairs active again, and no other type (`test_imported_other_keys`) | `test/functional/wallet_createwalletdescriptor.py` |
 | The Python implementation: sizes, key generation, signing and verifying, the signer's state, keys from BIP 32 children | `test/functional/test_framework/shrincs.py` (run by `feature_framework_unit_tests.py`) |
 | Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
-| Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with byte `0x81` that failed as `OP_SUCCESS129` | `src/test/fuzz/script_flags.cpp` |
+| Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with the opcode `0x81` (parsed as the interpreter parses, not a byte of pushed data) that failed as `OP_SUCCESS129`, and the opcode flags alone, with the other flags as before, give the same result | `src/test/fuzz/script_flags.cpp` |
 | Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
-| Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags | `src/test/fuzz/signature_checker.cpp` |
+| Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags, on an initial stack whose elements can have the sizes of SHRINCS and SLH-DSA signatures | `src/test/fuzz/signature_checker.cpp` |
 | The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
 | Key generation, signing (stateful at the first, tenth and deepest one-time key, and stateless) and verification, also with portable SHA-256 (benchmarks, not tests: the numbers of Cost) | `src/bench/shrincs.cpp` |
 

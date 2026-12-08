@@ -870,8 +870,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(signed))], [before])
             # SIGKILL, by the process id of the node that this test started.
             names = [s.name]
-            self.nodes[0].process.kill()
-            self.nodes[0].wait_until_stopped(expected_ret_code=-9)
+            self.nodes[0].kill_process()
             self.start0_after_stop(names)
             s.rebind(self.nodes[0])
             # The one-time key of the returned signature stays used.
