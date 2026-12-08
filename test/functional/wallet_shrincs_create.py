@@ -715,6 +715,9 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         assert "shrincs_stateful" in help_text and '"warnings"' in help_text, help_text
         # Difference 11: the named conversion of the option, on this network too.
         assert ["createwalletdescriptor", 1, "shrincs_stateful", False] in node.help("dump_all_command_conversions")
+        # The listing with hidden commands has the description of migratetop2mr of difference 10.
+        (migrate,) = [m for m in node.getopenrpcinfo(True)["methods"] if m["name"] == "migratetop2mr"]
+        assert "if the address has a SHRINCS leaf, one through that leaf" in " ".join(migrate["description"].split()), migrate["description"]
         node.createwallet("signet_wallet")
         wallet = node.get_wallet_rpc("signet_wallet")
         # Where pq is not active the address type p2mr does not exist: that error comes first, as in
@@ -803,6 +806,8 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
 
         self.log.info("A failed multipath import that cannot change the SHRINCS mode leaves what v32.1 leaves: pqshrincs off")
         node = self.nodes[2]
+        self.restart_node(2, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF])
+        assert "pqshrincs" not in node.getdeploymentinfo()["deployments"]
         node.createwallet("multipath_off", blank=True)
         wallet = failed_update(node, "multipath_off", master.to_string(), changed)
         assert "shrincs_signing" not in wallet.getwalletinfo()

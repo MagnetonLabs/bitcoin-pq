@@ -167,8 +167,9 @@ There are ten differences from Bitcoin Core v32.1 that do not depend on the depl
     `shrincs_stateful` of `importdescriptors` and of the options of `createwalletdescriptor`, the
     result field `warnings` of `createwalletdescriptor` and the result field `shrincs_signing` of
     `getwalletinfo`; `help dump_all_command_conversions` has the entry
-    `["createwalletdescriptor", 1, "shrincs_stateful", false]`. Nothing else in either differs
-    from the main line before SHRINCS.
+    `["createwalletdescriptor", 1, "shrincs_stateful", false]`. `getopenrpcinfo true`, which also
+    lists hidden commands, has besides these the description of `migratetop2mr` of item 10.
+    Nothing else in any of them differs from the main line before SHRINCS.
 
 ## Part 1: P2MR
 
