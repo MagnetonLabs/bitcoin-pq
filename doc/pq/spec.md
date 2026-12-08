@@ -1809,7 +1809,9 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    signature is stateless (5,777 bytes). A transaction that is signed in the call that funds it
    (`sendtoaddress`, `sendmany`, `bumpfee`, `sendall`, and `send`, also with `psbt: true` or
    `add_to_wallet: false`, which return it signed) is sized from the state under the same hold of
-   the wallet lock that signs it. The wallet keeps the size that the fee was set for, computed
+   the wallet lock that signs it. The inputs of one SHRINCS key are sized at one one-time key after
+   the other, counted once for the whole transaction: its preset inputs first, then the coins that
+   coin selection may add (`wallet_shrincs_samekey.py`). The wallet keeps the size that the fee was set for, computed
    when the fee was set, and refuses a signed transaction that is larger, by any amount (an input
    sized for a one-time key and signed statelessly, because the state changed in between), with
    "The signed transaction is larger than its fee was set for (for example, ...). Nothing was

@@ -318,7 +318,8 @@ static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
 // Fetch and validate the coin control selected inputs.
 // Coins could be internal (from the wallet) or external.
 util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoinControl& coin_control,
-                                            const CoinSelectionParams& coin_selection_params)
+                                            const CoinSelectionParams& coin_selection_params,
+                                            const ShrincsSigSizer* shrincs_sizer_of_tx)
 {
     CoinsResult result;
     const bool can_grind_r = wallet.CanGrindR();
@@ -329,7 +330,8 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
     // Each further coin of a SHRINCS key is sized one one-time key later: whichever of them the
     // transaction takes, no input is then larger than its size.
-    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(wallet, &coin_control)};
+    const ShrincsSigSizer own_sizer{shrincs_sizer_of_tx ? ShrincsSigSizer{} : MakeShrincsSigSizer(wallet, &coin_control)};
+    const ShrincsSigSizer& shrincs_sizer{shrincs_sizer_of_tx ? *shrincs_sizer_of_tx : own_sizer};
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
         if (input_bytes != -1) {
@@ -383,7 +385,8 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
 CoinsResult AvailableCoins(const CWallet& wallet,
                            const CCoinControl* coinControl,
                            std::optional<CFeeRate> feerate,
-                           const CoinFilterParams& params)
+                           const CoinFilterParams& params,
+                           const ShrincsSigSizer* shrincs_sizer_of_tx)
 {
     AssertLockHeld(wallet.cs_wallet);
 
@@ -406,8 +409,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
     std::set<Txid> trusted_parents;
     // Each further coin of a SHRINCS key is sized one one-time key later: whichever of them a
-    // transaction takes, no input is then larger than its size.
-    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(wallet, coinControl)};
+    // transaction takes, no input is then larger than its size. With the sizer of the transaction,
+    // its preset coins come first.
+    const ShrincsSigSizer own_sizer{shrincs_sizer_of_tx ? ShrincsSigSizer{} : MakeShrincsSigSizer(wallet, coinControl)};
+    const ShrincsSigSizer& shrincs_sizer{shrincs_sizer_of_tx ? *shrincs_sizer_of_tx : own_sizer};
     // Cache for whether each tx passes the tx level checks (first bool), and whether the transaction is "safe" (second bool)
     std::unordered_map<Txid, std::pair<bool, bool>, SaltedTxidHasher> tx_safe_cache;
     for (const auto& [outpoint, txo] : wallet.GetTXOs()) {
@@ -1304,10 +1309,14 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{_("Transaction requires one destination of non-zero value, a non-zero feerate, or a pre-selected input")};
     }
 
+    // One sizer for the transaction: the coins of a SHRINCS key that it may take are sized at one
+    // one-time key after the other, the preset coins first.
+    const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(wallet, &coin_control)};
+
     // Fetch manually selected coins
     CoinsResult preset_inputs;
     if (coin_control.HasSelected()) {
-        auto res_fetch_inputs = FetchSelectedInputs(wallet, coin_control, coin_selection_params);
+        auto res_fetch_inputs = FetchSelectedInputs(wallet, coin_control, coin_selection_params, &shrincs_sizer);
         if (!res_fetch_inputs) return util::Error{util::ErrorString(res_fetch_inputs)};
         preset_inputs = *res_fetch_inputs;
     }
@@ -1316,7 +1325,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // allowed (coins automatically selected by the wallet)
     CoinsResult available_coins;
     if (coin_control.m_allow_other_inputs) {
-        available_coins = AvailableCoins(wallet, &coin_control, coin_selection_params.m_effective_feerate);
+        available_coins = AvailableCoins(wallet, &coin_control, coin_selection_params.m_effective_feerate, /*params=*/{}, &shrincs_sizer);
     }
 
     // Choose coins to use

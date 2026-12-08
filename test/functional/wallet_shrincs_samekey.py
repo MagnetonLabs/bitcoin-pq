@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026-present The Bitcoin Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test the size of a transaction with a preset coin and an added coin of one SHRINCS key.
+
+A stateful wallet signs two inputs of one SHRINCS key with two one-time keys, one after the other,
+and the second signature is larger. The preset coin and the coin that coin selection adds are both
+sized as part of one transaction, the preset coin first. The fee then covers the signed transaction: send, walletcreatefundedpsbt and a
+bumpfee that has to add a coin succeed, pay at least their fee rate, and use one one-time key per
+input.
+"""
+
+from decimal import Decimal
+
+from test_framework.messages import COIN, tx_from_hex
+from test_framework.script import OP_CHECKSHRINCS
+from test_framework.shrincs import wallet_one_time_index, wallet_signature_size
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_greater_than_or_equal
+
+FEE_RATE = 10  # sat/vB
+
+
+class WalletShrincsSameKeyTest(BitcoinTestFramework):
+    def set_test_params(self):
+        self.num_nodes = 1
+        self.extra_args = [["-p2mrspend=shrincs"]]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def wallet_with_two_coins(self, name):
+        """A stateful wallet with two coins of 0.01 at one address, that is of one SHRINCS key."""
+        node = self.nodes[0]
+        node.createwallet(name)
+        w = node.get_wallet_rpc(name)
+        assert all("shrincs(" in d for d in w.createwalletdescriptor("p2mr", shrincs_stateful=True)["descs"])
+        address = w.getnewaddress("", "p2mr")
+        coins = []
+        for _ in range(2):
+            txid = self.miner.sendtoaddress(address, Decimal("0.01"))
+            vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
+            coins.append({"txid": txid, "vout": vout})
+        self.generate(node, 1)
+        return w, coins
+
+    def check_signed(self, tx_hex, fee, rate, first_key=0):
+        """Both inputs are signed through the SHRINCS leaf with two one-time keys in a row, from
+        first_key, and the fee is at least the fee rate times the size of the signed transaction."""
+        tx = tx_from_hex(tx_hex)
+        sigs = [wit.scriptWitness.stack[0] for wit in tx.wit.vtxinwit]
+        assert all(wit.scriptWitness.stack[1][-1] == OP_CHECKSHRINCS for wit in tx.wit.vtxinwit)
+        keys = [first_key, first_key + 1]
+        assert_equal(sorted(wallet_one_time_index(sig) for sig in sigs), keys)
+        assert_equal(sorted(len(sig) for sig in sigs), [wallet_signature_size(k) for k in keys])
+        assert_greater_than_or_equal(fee, rate * tx.get_vsize())
+        return tx
+
+    def wallet_tx(self, w, txid):
+        wtx = w.gettransaction(txid)
+        return wtx["hex"], round(-wtx["fee"] * COIN)
+
+    def test_send(self):
+        self.log.info("send: a preset coin and a coin added by coin selection, of one SHRINCS key")
+        w, coins = self.wallet_with_two_coins("send")
+        res = w.send({self.dest: Decimal("0.015")}, fee_rate=FEE_RATE, inputs=[coins[0]], add_inputs=True)
+        assert res["complete"]
+        self.check_signed(*self.wallet_tx(w, res["txid"]), FEE_RATE)
+
+    def test_walletcreatefundedpsbt(self):
+        self.log.info("walletcreatefundedpsbt: the same")
+        w, coins = self.wallet_with_two_coins("psbt")
+        funded = w.walletcreatefundedpsbt([coins[0]], [{self.dest: Decimal("0.015")}], 0, {"fee_rate": FEE_RATE, "add_inputs": True})
+        processed = w.walletprocesspsbt(funded["psbt"])
+        assert processed["complete"]
+        self.check_signed(processed["hex"], round(funded["fee"] * COIN), FEE_RATE)
+
+    def test_bumpfee(self):
+        self.log.info("bumpfee of a transaction without change that has to add the other coin of the key")
+        w, coins = self.wallet_with_two_coins("bump")
+        txid = w.sendall([self.dest], fee_rate=FEE_RATE, inputs=[coins[0]])["txid"]
+        res = w.bumpfee(txid, fee_rate=3 * FEE_RATE)
+        # The transaction that it replaces used the first one-time key.
+        self.check_signed(w.gettransaction(res["txid"])["hex"], round(res["fee"] * COIN), 3 * FEE_RATE, first_key=1)
+
+    def run_test(self):
+        node = self.nodes[0]
+        node.createwallet("miner")
+        self.miner = node.get_wallet_rpc("miner")
+        self.generatetoaddress(node, 110, self.miner.getnewaddress())
+        self.dest = self.miner.getnewaddress()
+
+        self.test_send()
+        self.test_walletcreatefundedpsbt()
+        self.test_bumpfee()
+
+
+if __name__ == '__main__':
+    WalletShrincsSameKeyTest(__file__).main()

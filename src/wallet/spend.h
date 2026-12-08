@@ -114,11 +114,14 @@ struct CoinFilterParams {
 
 /**
  * Populate the CoinsResult struct with vectors of available COutputs, organized by OutputType.
+ * shrincs_sizer: the sizer of the transaction that the coins are for, which may already have sized
+ * its preset coins (FetchSelectedInputs); without one, a sizer of their own.
  */
 CoinsResult AvailableCoins(const CWallet& wallet,
                            const CCoinControl* coinControl = nullptr,
                            std::optional<CFeeRate> feerate = std::nullopt,
-                           const CoinFilterParams& params = {}) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+                           const CoinFilterParams& params = {},
+                           const ShrincsSigSizer* shrincs_sizer = nullptr) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
 
 /**
  * Find non-change parent output.
@@ -183,7 +186,8 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
  * Coins could be internal (from the wallet) or external.
 */
 util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoinControl& coin_control,
-                                                    const CoinSelectionParams& coin_selection_params) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+                                                    const CoinSelectionParams& coin_selection_params,
+                                                    const ShrincsSigSizer* shrincs_sizer = nullptr) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
 
 /**
  * Select a set of coins such that nTargetValue is met; never select unconfirmed coins if they are not ours
