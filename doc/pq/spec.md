@@ -1645,7 +1645,9 @@ beside `wallet.dat`.
   wallet that imported the same seed before this rule), can opt in as if it were the only one.
   If two of them sign statefully, a one-time key can sign two messages, and then anyone can forge
   a spend of that key. The wallet notices only another stateful wallet of the same keys loaded
-  in the same process (both turn stateless-only) and the other wallet's signatures that reach it.
+  in the same process (both turn stateless-only; an opt-in that ends so returns a warning,
+  "shrincs_stateful was accepted, but the wallet signs with the stateless path only from now on:
+  REASON") and the other wallet's signatures that reach it.
   Only opt in on a wallet that has never left the one device that signs with it.
 
 | Test | File |
