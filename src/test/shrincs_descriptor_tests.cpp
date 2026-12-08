@@ -489,4 +489,68 @@ BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
     BOOST_CHECK(torn.inputs[0].GetP2MRFields().shrincs_sigs.empty());
 }
 
+BOOST_AUTO_TEST_CASE(finalizer_takes_a_signature_of_any_permitted_kind)
+{
+    // The tree {Schnorr, {SHRINCS, SLH-DSA}}, with the private keys of all three leaves.
+    FlatSigningProvider keys;
+    const auto desc{ParseOne("mr({" + PK() + ",{shrincs(" + XPRV + NODE_PATH + "/*h),slh(" + XPRV + "/360h/1h/1h/0h/*h)}})", keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+
+    CMutableTransaction tx;
+    tx.version = 2;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+    PartiallySignedTransaction unsigned_psbt{tx};
+    unsigned_psbt.inputs[0].witness_utxo = CTxOut{COIN, scripts[0]};
+
+    const auto sign{[](const SigningProvider& signer, PartiallySignedTransaction& p, const common::PSBTFillOptions& options) {
+        const auto txdata{PrecomputePSBTData(p)};
+        BOOST_REQUIRE(txdata);
+        return SignPSBTInput(signer, p, 0, &*txdata, options);
+    }};
+    //! The PSBT with a signature of one kind in its fields, not finalized.
+    const auto signed_by{[&](P2MRLeaf leaf) {
+        PartiallySignedTransaction p{unsigned_psbt};
+        BOOST_REQUIRE(sign(provider, p, {.finalize = false, .p2mr_active = true, .p2mr_leaf = leaf, .shrincs_active = true}).has_value());
+        BOOST_REQUIRE(p.inputs[0].final_script_witness.IsNull());
+        return p;
+    }};
+    const PartiallySignedTransaction schnorr{signed_by(P2MRLeaf::SCHNORR)}, slhdsa{signed_by(P2MRLeaf::SLHDSA)}, shrincs_sig{signed_by(P2MRLeaf::SHRINCS)};
+    PartiallySignedTransaction both{slhdsa};
+    BOOST_REQUIRE(both.Merge(shrincs_sig));
+
+    //! Finalizes p with a signer without keys; the size of the signature in the witness, or 0.
+    const auto finalize{[&](PartiallySignedTransaction p, P2MRLeaf preferred, bool pq_sunset, bool shrincs_active = true) -> size_t {
+        if (!sign(DUMMY_SIGNING_PROVIDER, p, {.finalize = true, .p2mr_active = true, .p2mr_leaf = preferred, .pq_sunset = pq_sunset, .shrincs_active = shrincs_active}).has_value()) return 0;
+        const auto txdata{PrecomputePSBTData(p)};
+        BOOST_REQUIRE(txdata);
+        BOOST_CHECK(PSBTInputSignedAndVerified(p, 0, &*txdata, /*p2mr_active=*/true, pq_sunset, shrincs_active));
+        return p.inputs[0].final_script_witness.stack.at(0).size();
+    }};
+
+    // A finalizer set to the SHRINCS leaf completes the input with the SLH-DSA signature that is
+    // there, in Phase B of pqsunset too.
+    for (const bool pq_sunset : {false, true}) {
+        BOOST_CHECK_EQUAL(finalize(slhdsa, P2MRLeaf::SHRINCS, pq_sunset), SLHDSA_SIGNATURE_SIZE);
+        BOOST_CHECK_EQUAL(finalize(shrincs_sig, P2MRLeaf::SCHNORR, pq_sunset), shrincs::STATELESS_SIGNATURE_SIZE);
+        // A Schnorr signature alone completes it outside Phase B only.
+        BOOST_CHECK_EQUAL(finalize(schnorr, P2MRLeaf::SHRINCS, pq_sunset), pq_sunset ? 0U : 64U);
+        BOOST_CHECK_EQUAL(finalize(schnorr, P2MRLeaf::SLHDSA, pq_sunset), pq_sunset ? 0U : 64U);
+    }
+    // With an SLH-DSA and a SHRINCS signature, a finalizer set to neither takes the smaller witness;
+    // one set to either takes that one.
+    BOOST_CHECK_EQUAL(finalize(both, P2MRLeaf::SCHNORR, /*pq_sunset=*/false), shrincs::STATELESS_SIGNATURE_SIZE);
+    BOOST_CHECK_EQUAL(finalize(both, P2MRLeaf::SHRINCS, /*pq_sunset=*/true), shrincs::STATELESS_SIGNATURE_SIZE);
+    BOOST_CHECK_EQUAL(finalize(both, P2MRLeaf::SLHDSA, /*pq_sunset=*/false), SLHDSA_SIGNATURE_SIZE);
+    PartiallySignedTransaction keyless{both};
+    BOOST_REQUIRE(FinalizePSBT(keyless, /*p2mr_active=*/true, /*shrincs_active=*/true));
+    BOOST_CHECK_EQUAL(keyless.inputs[0].final_script_witness.stack.at(0).size(), shrincs::STATELESS_SIGNATURE_SIZE);
+    // Where the rule of OP_CHECKSHRINCS does not apply, the SHRINCS signature is not taken.
+    BOOST_CHECK_EQUAL(finalize(both, P2MRLeaf::SCHNORR, /*pq_sunset=*/false, /*shrincs_active=*/false), SLHDSA_SIGNATURE_SIZE);
+    BOOST_CHECK_EQUAL(finalize(shrincs_sig, P2MRLeaf::SCHNORR, /*pq_sunset=*/false, /*shrincs_active=*/false), 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

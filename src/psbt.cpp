@@ -994,20 +994,18 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     } else {
         MutableTransactionSignatureCreator creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = options.p2mr_active, .p2mr_leaf = options.p2mr_leaf, .shrincs_keeper = options.shrincs_keeper});
         sig_complete = ProduceSignature(provider, creator, utxo.scriptPubKey, sigdata);
-        const P2MRLeaf other_leaf{options.p2mr_leaf == P2MRLeaf::SCHNORR ? P2MRLeaf::SLHDSA : P2MRLeaf::SCHNORR};
-        // In Phase B of pqsunset a witness of the Schnorr leaf is refused, so a Schnorr signature in
-        // the PSBT does not complete the input.
-        if (!sig_complete && p2mr && !(options.pq_sunset && other_leaf == P2MRLeaf::SCHNORR)) {
-            // A signature for the leaf of the other kind that is in the PSBT completes the input
-            // as well: whoever made that signature chose the leaf. None is made here.
+        // A signature for a leaf of another kind that is in the PSBT completes the input as well:
+        // whoever made that signature chose the leaf. None is made here: the provider has no keys.
+        // The kinds are tried from the smallest witness. In Phase B of pqsunset a witness of the
+        // Schnorr leaf is refused, so a Schnorr signature does not complete the input; a SHRINCS
+        // signature completes it only while the rule of OP_CHECKSHRINCS applies.
+        for (const P2MRLeaf other_leaf : {P2MRLeaf::SCHNORR, P2MRLeaf::SHRINCS, P2MRLeaf::SLHDSA}) {
+            if (sig_complete || !p2mr) break;
+            if (other_leaf == options.p2mr_leaf) continue;
+            if (other_leaf == P2MRLeaf::SCHNORR && options.pq_sunset) continue;
+            if (other_leaf == P2MRLeaf::SHRINCS && (!options.shrincs_active || sigdata.shrincs_sigs.empty())) continue;
             MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
-        }
-        // So does a SHRINCS signature in the PSBT, while the rule of OP_CHECKSHRINCS applies. Only a
-        // signer that keeps the state of its key makes one, and none is made here.
-        if (!sig_complete && p2mr && options.shrincs_active && options.p2mr_leaf != P2MRLeaf::SHRINCS && !sigdata.shrincs_sigs.empty()) {
-            MutableTransactionSignatureCreator shrincs_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS});
-            sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, shrincs_creator, utxo.scriptPubKey, sigdata);
         }
     }
     // Verify that a witness signature was produced in case one was required.
