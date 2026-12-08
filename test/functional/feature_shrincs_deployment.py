@@ -9,7 +9,8 @@ blocks do not lock it in, 108 do, and the rule of OP_CHECKSHRINCS applies to blo
 mempool from the first block of the period after that, and not one block before.
 
 Node 1 has pq off and pqshrincs always active: getdeploymentinfo and getblocktemplate list
-pqshrincs, and nothing is enforced.
+pqshrincs, and nothing is enforced. Then pq is scheduled and not active yet, with pqshrincs and
+pqsunset always active: both are listed as active, and neither is enforced.
 
 Node 2 is in Phase B of pqsunset with pqshrincs off and -p2mrspend=shrincs: its wallet spends a
 two-leaf coin through the SLH-DSA leaf.
@@ -197,6 +198,29 @@ class SHRINCSDeploymentTest(BitcoinTestFramework):
         assert_equal(res, None)
         assert_equal(node.getbestblockhash(), block.hash_hex)
 
+    def test_listed_active_before_pq(self):
+        self.log.info("pq scheduled and not active yet: pqshrincs and pqsunset are listed as active, as pqsunset always was, and neither is enforced")
+        node = self.nodes[1]
+        self.restart_node(1, extra_args=["-acceptnonstdtxn=0", "-vbparams=pq:0:9223372036854775807:1000", SHRINCS_ALWAYS, "-vbparams=pqsunset:-1:9223372036854775807"])
+        info = node.getdeploymentinfo()
+        deployments = info["deployments"]
+        assert_equal(deployments["pq"]["active"], False)
+        for name in ("pqshrincs", "pqsunset"):
+            assert_equal((deployments[name]["active"], deployments[name]["height"]), (True, 0))
+        assert not {"P2MR", "SLHDSA", "SHRINCS", "PQ_SUNSET"} & set(info["script_flags"])
+        assert_equal(node.getblocktemplate({"rules": ["segwit", "pqsunset"]})["rules"], ["csv", "!segwit", "taproot", "pqshrincs", "!pqsunset"])
+        # Neither rule applies: a block spends through a SHRINCS leaf with a changed signature, and
+        # its coinbase pays P2WPKH, which Phase A of pqsunset would refuse.
+        wallet = MiniWallet(node)
+        signer = shrincs.Signer.generate(bytes(range(3, 51)))
+        tree = self.tree(signer)
+        utxo = self.fund(wallet, node, tree)
+        self.generate(node, 1, sync_fun=self.no_op)
+        block, res = self.submit(node, txs=[self.spend(utxo, tree, signer, valid=False)])
+        assert_equal(res, None)
+        assert_equal(node.getbestblockhash(), block.hash_hex)
+        assert "SHRINCS" not in node.getdeploymentinfo()["script_flags"]
+
     def test_phase_b_with_shrincs_off(self):
         self.log.info("Phase B with pqshrincs off and -p2mrspend=shrincs: a two-leaf coin is spent through its SLH-DSA leaf")
         node = self.nodes[2]
@@ -222,6 +246,7 @@ class SHRINCSDeploymentTest(BitcoinTestFramework):
             raise SkipTest("this test sets the pqshrincs deployment of each node itself")
         self.test_activation_by_signalling()
         self.test_always_active_with_pq_off()
+        self.test_listed_active_before_pq()
         if self.is_wallet_compiled():
             self.test_phase_b_with_shrincs_off()
 
