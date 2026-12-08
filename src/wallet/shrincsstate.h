@@ -34,7 +34,7 @@ enum class ShrincsCrashPoint : uint8_t {
     BEFORE_SIGN,    //!< The new state file and the database's generation are on the disk; no signature exists yet.
     BEFORE_RELEASE, //!< The signature exists in memory; it has not left the signer.
     STATELESS_SWITCH, //!< A switch to stateless-only that is not a signature: one of its two writes (state file, database) is done, the other is not.
-    RESTORE,        //!< restorewallet: one of its two writes (the stateless-only state file, the copy of the backup) is done, the other is not.
+    RESTORE,        //!< restorewallet: the marked copy of the backup has the wallet's name; the copy under its own name is not removed yet.
 };
 
 /** "<point>:<n>": stop at the n-th time (n >= 1) a signature reaches the point. Points:
@@ -85,10 +85,11 @@ public:
      * The state in `file`, of the wallet instance whose database holds `instance_id` (nothing if
      * the database holds none) and generation `database_generation` (0 if it holds none).
      * Stateless-only, and written so, if the file is missing, cannot be read, fails its checksum,
-     * has another instance id, or has a generation below the database's; and for `distrust`, the
-     * reason why a SHRINCS record of the database could not be read, unless the file is
-     * stateless-only already. Fails only if a stateless-only state that it has to write cannot be
-     * written.
+     * has another instance id, or has a generation below the database's; and for `distrust` (the
+     * reason why a SHRINCS record of the database could not be read, or the database's
+     * stateless-only mark), unless the file is stateless-only already. A missing file gives the
+     * reason `distrust` if there is one. Fails only if a stateless-only state that it has to write
+     * cannot be written.
      */
     static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation = 0, const std::optional<std::string>& distrust = std::nullopt);
 

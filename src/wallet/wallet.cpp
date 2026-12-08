@@ -70,12 +70,14 @@
 #include <wallet/db.h>
 #include <wallet/external_signer_scriptpubkeyman.h>
 #include <wallet/scriptpubkeyman.h>
+#include <wallet/sqlite.h>
 #include <wallet/transaction.h>
 #include <wallet/types.h>
 #include <wallet/walletdb.h>
 #include <wallet/walletutil.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
@@ -460,8 +462,8 @@ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string&
 }
 
 namespace {
-//! -testshrincscrash=restore:<n> (regtest only): stop the process the n-th time a restore is
-//! between its two writes.
+//! -testshrincscrash=restore:<n> (regtest only): stop the process the n-th time a restore has
+//! given the marked copy of the backup the wallet's name and has not removed the copy yet.
 void MaybeCrashInRestore(const ArgsManager& args)
 {
     static std::atomic<int> restores{0};
@@ -470,6 +472,71 @@ void MaybeCrashInRestore(const ArgsManager& args)
     if (!crash || crash->first != ShrincsCrashPoint::RESTORE || ++restores != crash->second) return;
     LogError("Simulating a crash at the SHRINCS point restore. Goodbye.");
     std::_Exit(EXIT_SUCCESS);
+}
+
+//! Where a SQLite file holds its application id, which IsSQLiteFile() compares with the network's.
+constexpr long SQLITE_APPLICATION_ID_OFFSET{68};
+
+/** Copy the wallet database `from` to the new file `to` with its application id zeroed: no call
+ *  takes the copy for a wallet database (IsSQLiteFile()), and none loads it, at any point until
+ *  SetApplicationId() puts `app_id` back, also if the process stops before. */
+bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsigned char, 4>& app_id)
+{
+    FILE* in{fsbridge::fopen(from, "rb")};
+    if (!in) return false;
+    FILE* out{fsbridge::fopen(to, "wb")};
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    std::vector<unsigned char> buffer(1 << 20);
+    long pos{0};
+    bool ok{true};
+    while (ok) {
+        const size_t n{fread(buffer.data(), 1, buffer.size(), in)};
+        if (n == 0) {
+            ok = !ferror(in);
+            break;
+        }
+        for (size_t i{0}; i < n; ++i) {
+            const long at{pos + long(i)};
+            if (at >= SQLITE_APPLICATION_ID_OFFSET && at < SQLITE_APPLICATION_ID_OFFSET + 4) {
+                app_id[at - SQLITE_APPLICATION_ID_OFFSET] = buffer[i];
+                buffer[i] = 0;
+            }
+        }
+        pos += long(n);
+        ok = fwrite(buffer.data(), 1, n, out) == n;
+    }
+    fclose(in);
+    ok = ok && pos >= SQLITE_APPLICATION_ID_OFFSET + 4 && FileCommit(out);
+    return fclose(out) == 0 && ok;
+}
+
+//! Put the application id back into the copy made by CopyUnrecognized(), and flush it.
+bool SetApplicationId(const fs::path& file, const std::array<unsigned char, 4>& app_id)
+{
+    FILE* f{fsbridge::fopen(file, "r+b")};
+    if (!f) return false;
+    const bool ok{fseek(f, SQLITE_APPLICATION_ID_OFFSET, SEEK_SET) == 0 && fwrite(app_id.data(), 1, app_id.size(), f) == app_id.size() && FileCommit(f)};
+    return fclose(f) == 0 && ok;
+}
+
+//! Record in the wallet database `file`, not loaded and not visible as a wallet, that the wallet
+//! signs SHRINCS keys statelessly, for good. A mark already there, or a record that may be one,
+//! is kept.
+bool MarkRestoredCopy(const fs::path& file, const DatabaseOptions& options, const std::string& reason)
+{
+    try {
+        SQLiteDatabase database{file.parent_path(), file, options};
+        WalletBatch batch{database};
+        const auto mark{batch.ReadShrincsStatelessOnly()};
+        if (!mark || *mark) return true;
+        return batch.WriteShrincsStatelessOnly(reason);
+    } catch (const std::runtime_error& e) {
+        LogError("Cannot open the copy %s of the backup: %s", fs::PathToString(file), e.what());
+        return false;
+    }
 }
 } // namespace
 
@@ -494,9 +561,8 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     std::shared_ptr<CWallet> wallet;
     bool wallet_file_copied = false;
     bool created_parent_dir = false;
-    // Whether this attempt has tried to write the SHRINCS state file, and whether it wrote it.
-    bool shrincs_file_tried = false;
-    bool shrincs_file_written = false;
+    // The marked copy of the backup that this attempt made under a name of its own (see below).
+    fs::path marked_copy;
 
     try {
         if (!fs::exists(backup_file)) {
@@ -533,20 +599,39 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
 
         // A backup holds no state of SHRINCS keys that can be trusted: the wallet it was taken
         // from may have signed since, or may make the same SHRINCS keys from the same seed. The
-        // restored wallet signs with the stateless path only, for good (the wallet records that
-        // in its database when it loads). The state file is on the disk before the copy starts,
-        // so that a stop at any point leaves no restored wallet without it. Where pqshrincs
-        // cannot be active, nothing is written.
-        if (ShrincsCanBeActive()) {
-            shrincs_file_tried = true;
-            if (!ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
-                throw std::runtime_error("cannot write the SHRINCS state file");
+        // restored wallet signs with the stateless path only, for good. That mark goes into the
+        // database itself, in a copy under a name that no other call uses, before the copy gets
+        // the wallet's name: no wallet that a call can load, at any point and whatever another
+        // call does at the same time, is without it. Until the mark is written the copy's
+        // application id is zeroed, so that not even a call given the copy's own path loads it. The copy gets its name by a hard link, which
+        // fails if a database file is there already (where the file system has no hard links, by
+        // a copy that fails then too). Where pqshrincs cannot be active, and for a backup that is
+        // not a wallet database of this network (no wallet loads from it), the backup is copied
+        // as in v32.1.
+        if (ShrincsCanBeActive() && IsSQLiteFile(backup_file)) {
+            marked_copy = wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)));
+            // Until the mark is in it, the copy is not a wallet database that any call recognizes.
+            std::array<unsigned char, 4> app_id{};
+            if (!CopyUnrecognized(backup_file, marked_copy, app_id)) {
+                throw std::runtime_error("cannot copy the backup");
             }
-            shrincs_file_written = true;
+            if (!MarkRestoredCopy(marked_copy, options, "the wallet was restored from a backup") || !SetApplicationId(marked_copy, app_id)) {
+                throw std::runtime_error("cannot record in the copy of the backup that the wallet was restored");
+            }
+            std::error_code ec;
+            fs::create_hard_link(marked_copy, wallet_file, ec);
+            if (ec && fs::exists(wallet_file)) {
+                status = DatabaseStatus::FAILED_ALREADY_EXISTS;
+                throw std::runtime_error(strprintf("Failed to restore wallet. Database file exists in '%s'.", fs::PathToString(wallet_file)));
+            }
+            if (ec) fs::copy_file(marked_copy, wallet_file, fs::copy_options::none);
+            wallet_file_copied = true;
+            MaybeCrashInRestore(*context.args);
+            fs::remove(marked_copy, ec);
+        } else {
+            fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
+            wallet_file_copied = true;
         }
-        MaybeCrashInRestore(*context.args);
-        fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
-        wallet_file_copied = true;
 
         if (load_after_restore) {
             wallet = LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
@@ -557,23 +642,25 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         error += Untranslated(strprintf("Unexpected exception: %s", e.what()));
     }
 
+    // A cleanup that fails is reported after the first error. Only what this attempt made is
+    // removed.
+    const auto remove{[&](const fs::path& path) {
+        std::error_code ec;
+        fs::remove(path, ec);
+        if (ec) error += Untranslated(strprintf("\nCannot remove %s: %s", fs::PathToString(path), ec.message()));
+    }};
+    // The marked copy, and the journal SQLite may leave beside it, are this attempt's under any
+    // outcome (after a hard link the wallet's database is the same file under its own name).
+    if (!marked_copy.empty() && !wallet) {
+        fs::path journal{marked_copy};
+        journal += "-journal";
+        remove(marked_copy);
+        remove(journal);
+    }
+
     // Remove created wallet path only when loading fails
     if (load_after_restore && !wallet) {
-        // A cleanup that fails is reported after the first error.
-        const auto remove{[&](const fs::path& path) {
-            std::error_code ec;
-            fs::remove(path, ec);
-            if (ec) error += Untranslated(strprintf("\nCannot remove %s: %s", fs::PathToString(path), ec.message()));
-        }};
         if (wallet_file_copied) remove(wallet_file);
-        // The SHRINCS files of this attempt: its temporary file (a failed write can leave it) and
-        // the state file it wrote.
-        if (shrincs_file_tried) {
-            fs::path tmp{ShrincsState::FileFor(wallet_file)};
-            tmp += ".new";
-            remove(tmp);
-        }
-        if (shrincs_file_written) remove(ShrincsState::FileFor(wallet_file));
         // Clean up the parent directory if we created it during restoration.
         // As we have created it, it must be empty after deleting the wallet file.
         if (created_parent_dir) remove(wallet_path);
@@ -2336,7 +2423,10 @@ util::Result<void> CWallet::LoadShrincsState()
     if (!unreadable && !instance_id && !fs::exists(file)) return {};
     // A database without the record has recorded no write: 0.
     const uint64_t database_generation{generation_record.value_or(std::nullopt).value_or(0)};
-    auto state{ShrincsState::Load(file, instance_id, database_generation, unreadable)};
+    // The database's mark, if there is one, is the reason the state is not trusted: a wallet
+    // restored from a backup says so, whether its state file is there or not.
+    const std::optional<std::string> mark{mark_record.value_or(std::nullopt)};
+    auto state{ShrincsState::Load(file, instance_id, database_generation, unreadable ? unreadable : mark)};
     if (!state) return util::Error{util::ErrorString(state)};
     // A generation record that cannot be read is not overwritten, not even by a later write.
     SetUpShrincsState(std::move(*state), /*record_generation=*/generation_record.has_value());

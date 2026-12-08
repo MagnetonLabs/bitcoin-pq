@@ -315,7 +315,8 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
     const std::optional<FileContents> contents{exists ? Read(file) : std::nullopt};
     std::string reason;
     if (!exists) {
-        reason = "the SHRINCS state file is missing";
+        // A wallet whose database is marked (one restored from a backup) gives the mark's reason.
+        reason = distrust.value_or("the SHRINCS state file is missing");
     } else if (!contents) {
         reason = "the SHRINCS state file cannot be read";
     } else if (contents->mode == Mode::STATELESS_ONLY) {

@@ -19,6 +19,8 @@ Node 0 and node 1 have pqshrincs active, as it is on regtest by default. Node 2 
 
 import os
 import subprocess
+import threading
+import time
 
 from test_framework.address import (
     base58_to_byte,
@@ -57,6 +59,7 @@ RPC_WALLET_ERROR = -4
 RPC_WALLET_KEYPOOL_RAN_OUT = -12
 PASSPHRASE = "a passphrase"
 STATELESS_SIGNATURE = 5777
+RESTORE_RACES = 60
 STATELESS_DEFAULT = "shrincs_stateful was not set when the wallet made its first SHRINCS keys"
 RESTORED = "the wallet was restored from a backup"
 IMPORTED = "a descriptor with private keys was imported"
@@ -166,6 +169,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.test_pair_follows_the_deployment()
         self.test_restored_backup_on_second_node()
         self.test_restore_killed_between_its_writes()
+        self.test_concurrent_restores()
         self.test_import_is_a_copy()
         self.test_opt_in_that_ends_stateless()
         self.test_imported_seed()
@@ -411,8 +415,8 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
 
         node1.restorewallet("restored", backup)
         restored = node1.get_wallet_rpc("restored")
-        # The restore writes the state file stateless-only, as before.
-        assert state_file(node1, "restored").exists()
+        # The mark is in the restored database; the restore writes no state file.
+        assert not state_file(node1, "restored").exists()
         assert_raises_rpc_error(RPC_WALLET_ERROR, refused(RESTORED), restored.createwalletdescriptor, "p2mr", shrincs_stateful=True)
         assert_equal(mr_descriptors(restored), [])
         res_restored = restored.createwalletdescriptor("p2mr")
@@ -432,7 +436,8 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
             assert_equal(r["success"], False)
             assert_equal(r["error"]["message"], refused(RESTORED))
         node1.unloadwallet("restored")
-        os.remove(state_file(node1, "restored"))
+        if state_file(node1, "restored").exists():
+            os.remove(state_file(node1, "restored"))
         node1.loadwallet("restored")
         restored = node1.get_wallet_rpc("restored")
         assert_equal(restored.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": RESTORED})
@@ -449,7 +454,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.stop_node(1)
         node1.assert_start_raises_init_error(["-nowallet", "-testshrincscrash=bogus"], "Error: Unknown -testshrincscrash value 'bogus'")
 
-        self.log.info("restorewallet killed between its two writes leaves no restored wallet that can opt in")
+        self.log.info("restorewallet killed after the marked copy has the wallet's name leaves no restored wallet that can opt in")
         node0.createwallet("killed_original")
         original = node0.get_wallet_rpc("killed_original")
         backup = os.path.join(self.options.tmpdir, "killed_original.bak")
@@ -462,8 +467,12 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         node1.wait_until_stopped()
         with open(node1.debug_log_path, encoding="utf-8") as log:
             assert "Simulating a crash at the SHRINCS point restore." in log.read()
-        # The stateless-only state file is on the disk whether the copy was made or not.
-        assert state_file(node1, "killed_restore").exists()
+        # The database is there with the mark in it, and so is the marked copy under its own name,
+        # which no call loads.
+        names = sorted(p.name for p in wallet_dir(node1, "killed_restore").iterdir())
+        assert_equal(len(names), 2)
+        assert_equal(names[0], "wallet.dat")
+        assert names[1].startswith("wallet.dat.restore-"), names
         self.start_node(1, extra_args=self.extra_args[1] + ["-p2mrspend=shrincs"])
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
@@ -492,6 +501,60 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.restart_node(1)
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
+
+    def test_concurrent_restores(self):
+        self.log.info(f"Two restorewallet calls of one name at once, {RESTORE_RACES} times: every restored wallet that loads refuses the opt-in")
+        node0, node1 = self.nodes[0], self.nodes[1]
+        node0.createwallet("raced_original")
+        backup = os.path.join(self.options.tmpdir, "raced_original.bak")
+        node0.get_wallet_rpc("raced_original").backupwallet(backup)
+        conns = [node1.create_new_rpc_connection() for _ in range(2)]
+        loaded = 0
+        outcomes = {}
+        unmarked = []
+        for i in range(RESTORE_RACES):
+            name = f"raced_{i}"
+            # An empty wallet directory is allowed; with it both calls pass the directory check.
+            if i % 4:
+                os.mkdir(wallet_dir(node1, name))
+            barrier = threading.Barrier(2)
+            results = [None, None]
+
+            def restore(k):
+                barrier.wait()
+                # The second call starts a little later in most races: the window in which the
+                # first one has written its files and the second has passed its checks.
+                time.sleep(k * (i % 7) * 0.001)
+                try:
+                    results[k] = conns[k].restorewallet(name, backup)
+                except JSONRPCException as e:
+                    results[k] = e.error["message"]
+            threads = [threading.Thread(target=restore, args=(k,)) for k in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            kind = tuple(sorted("ok" if isinstance(r, dict) else r.split("'")[0][:50] for r in results))
+            outcomes[kind] = outcomes.get(kind, 0) + 1
+            if name not in node1.listwallets():
+                continue
+            loaded += 1
+            restored = node1.get_wallet_rpc(name)
+            for again in (False, True):
+                if again:
+                    # Also when loaded again.
+                    node1.loadwallet(name)
+                try:
+                    restored.createwalletdescriptor("p2mr", shrincs_stateful=True)
+                    unmarked.append(name)
+                    break
+                except JSONRPCException as e:
+                    assert_equal(e.error["message"], refused(RESTORED))
+                finally:
+                    node1.unloadwallet(name)
+        self.log.info(f"  {loaded} of {RESTORE_RACES} races left a restored wallet loaded; outcomes {outcomes}")
+        assert_equal(unmarked, [])
+        assert loaded > 0
 
     def test_import_is_a_copy(self):
         self.log.info("A wallet that made its SHRINCS keys statelessly cannot opt in later by importing them with shrincs_stateful")

@@ -974,32 +974,61 @@ BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
     TestUnloadWallet(std::move(wallet));
 }
 
-BOOST_AUTO_TEST_CASE(failed_restore_cleans_up)
+BOOST_AUTO_TEST_CASE(restore_mark_is_in_the_copied_database)
 {
     auto wallet{CreateSQLiteWallet("source")};
     const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
     BOOST_REQUIRE(wallet->BackupWallet(fs::PathToString(backup)));
     TestUnloadWallet(std::move(wallet));
 
-    // The directory of the restored wallet exists, and where its state file goes there is a
-    // directory that is not empty: the temporary state file is written, and cannot be renamed.
+    // Restored, not loaded; whatever lies beside the database is removed (as another restore of the
+    // same name that fails may do) before it is loaded: the mark is in the database itself.
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
     const fs::path wallet_path{GetWalletDir() / "restored"};
+    BOOST_CHECK(!RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings, /*load_after_restore=*/false));
+    BOOST_REQUIRE_MESSAGE(error.empty(), error.original);
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(wallet_path)) files.push_back(entry.path().filename());
+    // Nothing but the database: no temporary copy is left.
+    BOOST_CHECK_EQUAL(files.size(), 1U);
+    BOOST_CHECK(fs::exists(wallet_path / "wallet.dat"));
+    fs::remove(ShrincsState::FileFor(wallet_path / "wallet.dat"));
+
+    auto restored{LoadSQLiteWallet("restored")};
+    BOOST_CHECK_EQUAL(restored->ShrincsStatelessOnlyReason().value_or(""), "the wallet was restored from a backup");
+    {
+        LOCK(restored->cs_wallet);
+        BOOST_CHECK(!restored->MakeShrincsStateful());
+    }
+    BOOST_CHECK(!Stateful(*restored));
+}
+
+BOOST_AUTO_TEST_CASE(failed_restore_keeps_what_it_did_not_make)
+{
+    // A wallet directory without a database, holding a state file and a temporary state file that
+    // this restore did not make; the backup is not a wallet, so the load fails.
+    const fs::path backup{m_args.GetDataDirNet() / "not_a_wallet.dat"};
+    WriteAll(backup, std::vector<char>(4096, 'x'));
+    const fs::path wallet_path{GetWalletDir() / "restored"};
+    fs::create_directories(wallet_path);
     const fs::path state_file{ShrincsState::FileFor(wallet_path / "wallet.dat")};
     fs::path tmp{state_file};
     tmp += ".new";
-    fs::create_directories(state_file / "inside");
+    const std::vector<char> theirs{'t', 'h', 'e', 'i', 'r', 's'};
+    WriteAll(state_file, theirs);
+    WriteAll(tmp, theirs);
     DatabaseStatus status;
     bilingual_str error;
     std::vector<bilingual_str> warnings;
     std::shared_ptr<CWallet> restored;
     BOOST_CHECK_NO_THROW(restored = RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings));
     BOOST_CHECK(!restored);
-    // The first error is the one reported; this attempt's temporary file is gone, and what it did
-    // not make is left.
-    BOOST_CHECK_MESSAGE(error.original.starts_with("Unexpected exception: cannot write the SHRINCS state file"), error.original);
-    BOOST_CHECK(!fs::exists(tmp));
+    BOOST_CHECK_MESSAGE(error.original.find("Cannot remove") == std::string::npos, error.original);
     BOOST_CHECK(!fs::exists(wallet_path / "wallet.dat"));
-    BOOST_CHECK(fs::is_directory(state_file / "inside"));
+    BOOST_CHECK(ReadAll(state_file) == theirs);
+    BOOST_CHECK(ReadAll(tmp) == theirs);
 }
 
 BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)
