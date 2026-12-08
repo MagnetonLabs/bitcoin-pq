@@ -731,7 +731,7 @@ transaction, in a dry run too; lock it to leave it out.
 | PSBT fields: each field read and written, fields that are not well-formed, combining, finalizing | `src/test/p2mr_psbt_tests.cpp` |
 | Descriptors and PSBT through the RPCs, with the deployment on and off | `test/functional/feature_p2mr.py` |
 | The wallet: addresses, the keys of BIP 32, locked and encrypted wallets, copies, restarts, spending through each leaf, fees, change, 49 and 50 inputs, deployment off | `test/functional/wallet_p2mr.py` |
-| The check that a P2MR address can be spent from through each of its leaves (three-leaf trees: Part 6, Tests); no SLH-DSA private key to sign through the Schnorr leaf | `src/wallet/test/scriptpubkeyman_tests.cpp` |
+| The check that a P2MR address can be spent from through each of its leaves (three-leaf trees: Part 6, Tests); no SLH-DSA private key to sign through the Schnorr leaf, nor a SHRINCS private key (three-leaf trees) | `src/wallet/test/scriptpubkeyman_tests.cpp` |
 | `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before and one with a row of unused addresses, an address that cannot be spent from, a coin that cannot be signed for, coins that only count, a wallet that does not broadcast, transactions that the mempool refuses | `test/functional/wallet_p2mr_migrate.py` |
 | Fuzz targets `descriptor_parse`, `psbt` and `script_sign` cover `mr()`, the fields and the signer | `src/test/fuzz/` |
 | SHRINCS keys, `shrincs()`, the SHRINCS PSBT fields and the wallet's SHRINCS leaf | Part 6, Tests |

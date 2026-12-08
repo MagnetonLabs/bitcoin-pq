@@ -312,11 +312,12 @@ private:
     // Cached FlatSigningProviders to avoid regenerating them each time they are needed.
     mutable std::map<int32_t, FlatSigningProvider> m_map_signing_providers;
     // Fetch the SigningProvider for the given script and optionally include private keys. Without slh_keys
-    // the SLH-DSA private keys of a P2MR descriptor are not among them: a signer that signs through the
-    // Schnorr leaf does not use them, and making one takes about 9 ms.
-    std::unique_ptr<FlatSigningProvider> GetSigningProvider(const CScript& script, bool include_private = false, bool slh_keys = true) const;
+    // the SLH-DSA private keys of a P2MR descriptor are not among them, and without slh_keys and
+    // shrincs_keys neither are its SHRINCS private keys: a signer that signs through the Schnorr leaf does
+    // not use them, and making one takes about 9 ms.
+    std::unique_ptr<FlatSigningProvider> GetSigningProvider(const CScript& script, bool include_private = false, bool slh_keys = true, bool shrincs_keys = true) const;
     // Fetch the SigningProvider for a given index and optionally include private keys. Called by the above functions.
-    std::unique_ptr<FlatSigningProvider> GetSigningProvider(int32_t index, bool include_private = false, bool slh_keys = true) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
+    std::unique_ptr<FlatSigningProvider> GetSigningProvider(int32_t index, bool include_private = false, bool slh_keys = true, bool shrincs_keys = true) const EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man);
 public:
     //! Whether a signer that spends P2MR outputs through `leaf` signs through an SLH-DSA leaf of this
     //! descriptor (P2MRLeafForTree, with the private keys this wallet holds), and so needs its

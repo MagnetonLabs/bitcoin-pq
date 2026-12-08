@@ -2159,6 +2159,13 @@ public:
         }
     }
 
+    void ExpandPrivateWithoutHashBasedKeys(int pos, const SigningProvider& provider, FlatSigningProvider& out) const override
+    {
+        for (size_t i = 0; i < m_subdescriptor_args.size(); ++i) {
+            if (LeafKind(i) == common::P2MRLeaf::SCHNORR) m_subdescriptor_args[i]->ExpandPrivate(pos, provider, out);
+        }
+    }
+
     std::optional<int64_t> MaxSatisfactionElems() const override
     {
         int64_t max_elems{0};
@@ -4310,7 +4317,7 @@ bool DescriptorCache::GetCachedShrincsPubKey(uint32_t key_exp_pos, uint32_t der_
     return true;
 }
 
-std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>> DescriptorCache::GetCachedShrincsPubKeys() const
+const std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>>& DescriptorCache::GetCachedShrincsPubKeys() const
 {
     return m_shrincs_pubkeys;
 }

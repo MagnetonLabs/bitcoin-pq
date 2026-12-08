@@ -5,6 +5,7 @@
 #ifndef BITCOIN_SCRIPT_DESCRIPTOR_H
 #define BITCOIN_SCRIPT_DESCRIPTOR_H
 
+#include <attributes.h>
 #include <common/types.h>
 #include <outputtype.h>
 #include <pqkey.h>
@@ -111,7 +112,8 @@ public:
      *  only, as SLH-DSA public keys are. */
     void CacheShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, const ShrincsPubKey& pubkey);
     bool GetCachedShrincsPubKey(uint32_t key_exp_pos, uint32_t der_index, ShrincsPubKey& pubkey) const;
-    std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>> GetCachedShrincsPubKeys() const;
+    //! A reference into this cache, not a copy: a wallet asks it for each input it sizes.
+    const std::unordered_map<uint32_t, std::unordered_map<uint32_t, ShrincsPubKey>>& GetCachedShrincsPubKeys() const LIFETIMEBOUND;
 
     /** Combine another DescriptorCache into this one.
      * Returns a cache containing the items from the other cache unknown to current cache
@@ -211,6 +213,12 @@ struct Descriptor {
      *  the key is then in memory. For a descriptor that is not mr() this is ExpandPrivate().
      */
     virtual void ExpandPrivateWithoutSLHDSA(int pos, const SigningProvider& provider, FlatSigningProvider& out) const { ExpandPrivate(pos, provider, out); }
+
+    /** ExpandPrivate() without the private keys of the slh() and the shrincs() leaves of mr(), for
+     *  a signer that signs through the Schnorr leaves. For a descriptor that is not mr() this is
+     *  ExpandPrivate().
+     */
+    virtual void ExpandPrivateWithoutHashBasedKeys(int pos, const SigningProvider& provider, FlatSigningProvider& out) const { ExpandPrivate(pos, provider, out); }
 
     /** @return The OutputType of the scriptPubKey(s) produced by this descriptor. Or nullopt if indeterminate (multiple or none) */
     virtual std::optional<OutputType> GetOutputType() const = 0;
