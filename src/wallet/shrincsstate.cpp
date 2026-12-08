@@ -57,6 +57,12 @@ std::vector<unsigned char> Serialize(const FileContents& contents)
     return {reinterpret_cast<const unsigned char*>(bytes.data()), reinterpret_cast<const unsigned char*>(bytes.data()) + bytes.size()};
 }
 
+//! The size of the file that Serialize() makes of a state with `keys` keys and reason `reason`.
+uint64_t FileSize(size_t keys, const std::string& reason)
+{
+    return 4 + 1 + 32 + 8 + 1 + GetSizeOfCompactSize(reason.size()) + reason.size() + GetSizeOfCompactSize(keys) + uint64_t{keys} * (ShrincsPubKey::SIZE + 8) + 32;
+}
+
 //! The contents of a file, or nothing if it is missing, cannot be read, or is not a whole state.
 std::optional<FileContents> Read(const fs::path& file)
 {
@@ -373,8 +379,9 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
         reason = "the wallet database has no SHRINCS instance id, but a SHRINCS state file is there";
     } else if (contents->instance_id != *instance_id) {
         reason = "the SHRINCS state file is of another wallet instance";
-    } else if (contents->generation >= MAX_GENERATION) {
-        // No stateful write can follow the largest generation.
+    } else if (contents->generation >= MAX_GENERATION - 1) {
+        // No stateful write can follow the largest generation, nor the one before it (that write
+        // would reach the largest).
         reason = "the SHRINCS state file has the largest generation";
     } else if (contents->generation < database_generation) {
         // The database recorded a later state before a signature: this file is an older copy,
@@ -468,7 +475,10 @@ bool ShrincsState::PersistStatelessOnlyLocked()
     // reload stateless-only; both are tried again until both are done.
     // At the largest generation, which is terminal, the switch is written at it again.
     if (m_generation < MAX_GENERATION) ++m_generation;
-    const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
+    FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
+    // A stateless-only state signs with no next index; where they and the reason would pass the
+    // size that is read back, they are left out of the file.
+    if (FileSize(contents.next.size(), contents.reason) > MAX_FILE_SIZE) contents.next.clear();
     // Without a generation record (one that cannot be read), only the file can say it.
     const bool has_record{bool(m_record_generation)};
     const bool recorded{has_record && RecordGenerationLocked()};
@@ -535,6 +545,19 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     const auto it{m_next.find(pubkey)};
     const uint64_t next{it == m_next.end() ? 0 : it->second};
     if (next >= SHRINCS_ONE_TIME_KEYS) return !limit;
+    // No stateful write can follow: the generation would reach the largest, or a key new to the
+    // file would take it past the size that is read back. The wallet turns stateless-only, for
+    // good, and signs statelessly; it never refuses for good.
+    const char* terminal{m_generation >= MAX_GENERATION - 1 ? "the SHRINCS state generation cannot rise further" :
+                         it == m_next.end() && FileSize(m_next.size() + 1, m_reason) > MAX_FILE_SIZE ? "the SHRINCS state file has room for no further key" : nullptr};
+    if (terminal) {
+        LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", terminal);
+        m_mode = Mode::STATELESS_ONLY;
+        m_reason = terminal;
+        m_stateless_pending = true;
+        PersistStatelessOnlyLocked();
+        return !limit;
+    }
     if (limit && next > *limit) return false;
 
     MaybeCrash(ShrincsCrashPoint::BEFORE_WRITE);

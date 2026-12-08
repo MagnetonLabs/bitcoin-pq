@@ -1930,9 +1930,13 @@ fails and removes the state file it wrote (or, if that cannot be removed, makes 
 so that nothing loads stateful from it (`shrincsstate_tests/failed_creation_record_leaves_no_file`).
 A state file older than the recorded generation, or one it cannot trust, makes the wallet sign
 statelessly for good. Crashes were tested as a killed process only. No write makes the state file
-larger than the 64 MiB that the wallet reads back (such a write fails like any other, and no
-one-time key signs), and generation 2^64 - 1 is terminal: a stateful write never reaches it, a
-state file at it loads stateless-only, and a stateless-only state stays at it
+larger than the 64 MiB that the wallet reads back, and generation 2^64 - 1 is terminal: a stateful
+write never reaches it, and a stateless-only state stays at it. A signature whose write would pass
+either bound (a key new to a full file, or a state at generation 2^64 - 2) turns the wallet
+stateless-only for good and is made statelessly; it is never refused for good ("the SHRINCS state
+file has room for no further key", "the SHRINCS state generation cannot rise further"). A state
+file at generation 2^64 - 2 or above loads stateless-only. A stateless-only file that would pass
+the size bound leaves out the next indexes, which it does not use
 (`shrincsstate_tests/file_size_bound`, `largest_generation_is_terminal`).
 
 "Guaranteed" holds inside one copy of the wallet. "Detected" means that the wallet sees the case

@@ -517,7 +517,8 @@ BOOST_AUTO_TEST_CASE(file_size_bound)
     // at most MAX_FILE_SIZE. No write makes a file larger, so the file stays readable.
     constexpr uint64_t KEY{ShrincsPubKey::SIZE + 8};
     constexpr uint32_t MOST_KEYS{(ShrincsState::MAX_FILE_SIZE - 84) / KEY};
-    // One key more would not fit: no one-time key is given, and the file is the one of before.
+    // One key more would not fit: no one-time key is given; the wallet turns stateless-only, for
+    // good, and signs statelessly (a limit, which the stateless path cannot meet, refuses).
     WriteStateFile(file, id, 5, ShrincsState::Mode::STATEFUL, "", MOST_KEYS);
     const uintmax_t full{fs::file_size(file)};
     BOOST_REQUIRE_GT(full + KEY, ShrincsState::MAX_FILE_SIZE);
@@ -525,10 +526,13 @@ BOOST_AUTO_TEST_CASE(file_size_bound)
         auto state{Reload(id)};
         BOOST_REQUIRE(state->GetMode() == ShrincsState::Mode::STATEFUL);
         std::optional<uint64_t> index;
-        BOOST_CHECK(!state->Reserve(Key(1), Message(1), std::nullopt, index));
+        BOOST_CHECK(!state->Reserve(Key(1), Message(1), uint64_t{10}, index));
+        BOOST_CHECK(state->Reserve(Key(1), Message(1), std::nullopt, index));
         BOOST_CHECK(!index);
+        BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     }
-    BOOST_CHECK_EQUAL(fs::file_size(file), full);
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_LE(fs::file_size(file), ShrincsState::MAX_FILE_SIZE);
     // One key fewer: the write that adds a key is done, and the file is read again.
     WriteStateFile(file, id, 5, ShrincsState::Mode::STATEFUL, "", MOST_KEYS - 1);
     {
@@ -549,17 +553,23 @@ BOOST_AUTO_TEST_CASE(largest_generation_is_terminal)
         BOOST_REQUIRE(state->GetMode() == ShrincsState::Mode::STATEFUL);
         BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
         BOOST_CHECK_EQUAL(state->Generation(), MAX - 1);
+        // The next signature: no stateful write can follow, so the wallet turns stateless-only,
+        // written at MAX, and signs statelessly.
         std::optional<uint64_t> index;
-        BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+        BOOST_CHECK(state->Reserve(Key(1), Message(2), std::nullopt, index));
         BOOST_CHECK(!index);
-        BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX - 1);
-        // A switch to stateless-only is written at MAX, and stays there.
+        BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        BOOST_CHECK_EQUAL(state->Generation(), MAX);
         BOOST_CHECK(state->SetStatelessOnly("imported"));
         BOOST_CHECK_EQUAL(state->Generation(), MAX);
     }
     BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
-    // A stateful file at MAX, or a database at MAX: stateless-only, written at MAX, never wrapped.
+    // A stateful file at MAX - 1 or MAX, or a database at MAX: stateless-only, written at MAX,
+    // never wrapped.
+    WriteStateFile(file, id, MAX - 1, ShrincsState::Mode::STATEFUL, "");
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
     WriteStateFile(file, id, MAX, ShrincsState::Mode::STATEFUL, "");
     BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
