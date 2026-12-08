@@ -18,7 +18,7 @@ from test_framework.messages import COIN, tx_from_hex
 from test_framework.script import OP_CHECKSHRINCS
 from test_framework.shrincs import wallet_one_time_index, wallet_signature_size
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, assert_greater_than_or_equal
+from test_framework.util import assert_equal, assert_greater_than_or_equal, assert_raises_rpc_error
 
 FEE_RATE = 10  # sat/vB
 
@@ -76,6 +76,27 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         assert res["complete"]
         self.check_signed(*self.wallet_tx(w, res["txid"]), FEE_RATE)
 
+    def test_send_with_too_small_weight(self, input_weight):
+        self.log.info("send: a given weight below the size of the wallet's own SHRINCS signature is refused before signing")
+        w, coins = self.wallet_with_two_coins("small_weight")
+        coin = coins[0]
+        small = input_weight - 8
+        for _ in range(3):
+            assert_raises_rpc_error(-4, f"Input {coin['txid']}:{coin['vout']} was given the weight {small}, less than {input_weight}, the weight that this wallet signs it with through its SHRINCS leaf",
+                                    w.send, {self.dest: Decimal("0.005")}, fee_rate=FEE_RATE, inputs=[dict(coin, weight=small)], add_inputs=False)
+        # No refusal used a one-time key: the next payment signs with the first one.
+        res = w.send({self.dest: Decimal("0.005")}, fee_rate=FEE_RATE, inputs=[dict(coin, weight=input_weight + 40)], add_inputs=False)
+        assert res["complete"]
+        tx = tx_from_hex(w.gettransaction(res["txid"])["hex"])
+        assert_equal([wallet_one_time_index(wit.scriptWitness.stack[0]) for wit in tx.wit.vtxinwit], [0])
+
+        self.log.info("send: the weight given for an external input keeps its meaning")
+        txid = self.miner.sendtoaddress(self.miner.getnewaddress("", "bech32"), Decimal("0.01"))
+        self.generate(self.nodes[0], 1)
+        vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["value"] == Decimal("0.01"))
+        res = w.send({self.dest: Decimal("0.015")}, fee_rate=FEE_RATE, inputs=[coins[1], {"txid": txid, "vout": vout, "weight": 272}], add_inputs=False)
+        assert not res["complete"]
+
     def test_walletcreatefundedpsbt(self):
         self.log.info("walletcreatefundedpsbt: the same")
         w, coins = self.wallet_with_two_coins("psbt")
@@ -104,6 +125,7 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         first = next(n for n, wit in enumerate(tx.wit.vtxinwit) if wallet_one_time_index(wit.scriptWitness.stack[0]) == 0)
         input_weight = 4 * (32 + 4 + 4 + 1) + len(tx.wit.vtxinwit[first].serialize())
         self.test_send_with_input_weight(input_weight)
+        self.test_send_with_too_small_weight(input_weight)
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
 

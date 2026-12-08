@@ -1825,7 +1825,10 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    the other, counted once for the whole transaction: its preset inputs first, then the coins that
    coin selection may add (`wallet_shrincs_samekey.py`). An input whose weight the caller gives
    (`inputs` with `weight`, `input_weights`) is sized at that weight and still counts: the next
-   input of its key is sized at the one-time key after it. The wallet keeps the size that the fee was set for, computed
+   input of its key is sized at the one-time key after it. `send` refuses, before anything is
+   signed and with no one-time key used, a given weight below the weight with which the wallet
+   itself signs that input through its SHRINCS leaf ("Input TXID:N was given the weight W, less
+   than X, ..."); a weight given for any other input keeps its meaning. The wallet keeps the size that the fee was set for, computed
    when the fee was set, and refuses a signed transaction that is larger, by any amount (an input
    sized for a one-time key and signed statelessly, because the state changed in between), with
    "The signed transaction is larger than its fee was set for (for example, ...). Nothing was
