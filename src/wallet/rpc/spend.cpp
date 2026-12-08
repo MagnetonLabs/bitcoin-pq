@@ -2025,12 +2025,13 @@ RPCMethod walletprocesspsbt()
     UniValue result(UniValue::VOBJ);
     DataStream ssTx{};
     ssTx << psbtx;
+    // The finalizer judges the inputs with the same rules as FillPSBT. Should the two ever differ,
+    // the PSBT is still returned, with the signatures the wallet has made, as not complete.
+    CMutableTransaction mtx;
+    if (complete) complete = FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active, rules.shrincs_active);
     result.pushKV("psbt", EncodeBase64(ssTx.str()));
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active, rules.shrincs_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

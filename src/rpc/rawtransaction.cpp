@@ -2207,12 +2207,14 @@ RPCMethod descriptorprocesspsbt()
 
     UniValue result(UniValue::VOBJ);
 
+    // The finalizer judges the inputs with the same rules as the check above. Should the two ever
+    // differ, the PSBT is still returned, with the signatures made here, as not complete.
+    CMutableTransaction mtx;
+    PartiallySignedTransaction psbtx_copy = psbtx;
+    if (complete) complete = FinalizeAndExtractPSBT(psbtx_copy, mtx, p2mr_active, shrincs_active);
     result.pushKV("psbt", EncodeBase64(ssTx));
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx, p2mr_active, shrincs_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

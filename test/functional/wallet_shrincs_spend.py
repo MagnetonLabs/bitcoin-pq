@@ -27,8 +27,9 @@ import random
 
 from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
-from test_framework.messages import COIN, tx_from_hex
-from test_framework.script import OP_CHECKSHRINCS, OP_CHECKSIG, OP_CHECKSLHDSA
+from test_framework.messages import COIN, CTxOut, ser_compact_size, ser_string, tx_from_hex
+from test_framework.psbt import PSBT, PSBT_IN_FINAL_SCRIPTWITNESS, PSBT_IN_WITNESS_UTXO
+from test_framework.script import CScript, OP_0, OP_1, OP_CHECKSHRINCS, OP_CHECKSIG, OP_CHECKSLHDSA, OP_DROP, p2mr_construct, p2mr_control_block
 from test_framework.shrincs import wallet_one_time_index, wallet_signature_size
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -634,6 +635,32 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.log.info(f"  {stateful} stateful and {stateless} stateless signatures, {len(seen)} one-time keys")
         assert stateful > 0 and stateless > 0
 
+    def test_other_party_leaf_with_checkshrincs(self):
+        self.log.info("walletprocesspsbt with another party's input already final through a leaf of its own with OP_CHECKSHRINCS: complete, one one-time key, none on a retry")
+        node = self.nodes[0]
+        w, _ = self.wallet(node, "other_party_leaf", stateful=True)
+        self.fund(w.getnewaddress("", "p2mr"), 1)
+        self.mine()
+        coin = self.coin(w)
+        # The other party's coin is a two-leaf tree; its leaf is valid under the rule (an empty
+        # signature pushes false) but is not the wallet's template. Only its witness_utxo is read.
+        leaf = CScript([OP_0, random.randbytes(48), OP_CHECKSHRINCS, OP_DROP, OP_1])
+        tree = p2mr_construct([("custom", leaf), ("other", CScript([random.randbytes(32), OP_CHECKSIG]))])
+        psbt = PSBT.from_base64(node.createpsbt([coin, {"txid": random.randbytes(32).hex(), "vout": 0}], [{self.receiver.getnewaddress("", "p2mr"): 1.999}]))
+        psbt.i[1].map[PSBT_IN_WITNESS_UTXO] = CTxOut(1 * COIN, tree.scriptPubKey).serialize()
+        psbt.i[1].map[PSBT_IN_FINAL_SCRIPTWITNESS] = ser_compact_size(2) + ser_string(bytes(leaf)) + ser_string(p2mr_control_block(tree.leaves["custom"]))
+        state_file = self.state_file(node, "other_party_leaf")
+        state_before = state_file.read_bytes() if state_file.exists() else None
+        first = w.walletprocesspsbt(psbt.to_base64())
+        assert_equal(first["complete"], True)
+        own = tx_from_hex(first["hex"]).wit.vtxinwit[0].scriptWitness.stack
+        assert_equal((LEAF_KIND[own[1][-1]], wallet_one_time_index(own[0])), ("shrincs", 0))
+        state_after = state_file.read_bytes()
+        assert state_after != state_before
+        # The same PSBT again: the same signature, no second one-time key.
+        assert_equal(w.walletprocesspsbt(psbt.to_base64()), first)
+        assert_equal(state_file.read_bytes(), state_after)
+
     def run_test(self):
         self.vsizes = {}
         self.weights = {}
@@ -656,6 +683,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.test_crash_in_stateless_switch()
         self.test_wallet_made_keys()
         self.check_no_reuse()
+        self.test_other_party_leaf_with_checkshrincs()
 
 
 if __name__ == '__main__':
