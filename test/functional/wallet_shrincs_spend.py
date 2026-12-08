@@ -661,18 +661,34 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         assert_equal(w.walletprocesspsbt(psbt.to_base64()), first)
         assert_equal(state_file.read_bytes(), state_after)
 
-    def test_psbtbumpfee_external_shrincs_input(self):
-        self.log.info("psbtbumpfee sizes another party's SHRINCS input for a stateless signature: the bump signed again statelessly pays its fee rate")
+    def test_psbtbumpfee_external_shrincs_input(self, phase_b=False):
+        """In Phase B of pqsunset (node 0 restarted with it, alone: the other nodes do not have it),
+        the payer's own coin is P2MR too, as every coin that moves then."""
+        self.log.info(f"psbtbumpfee sizes another party's SHRINCS input for a stateless signature{' (Phase B of pqsunset)' if phase_b else ''}: the bump signed again statelessly pays its fee rate")
         node = self.nodes[0]
         bump_rate = 6 * FEE_RATE
-        node.createwallet("bump_payer")
-        payer = node.get_wallet_rpc("bump_payer")
-        owner, master = self.wallet(node, "bump_owner", stateful=True)
-        self.fund(payer.getnewaddress("", "bech32m"), 0.01)
+        suffix = "_phase_b" if phase_b else ""
+        if phase_b:
+            payer, _ = self.wallet(node, "bump_payer" + suffix)
+        else:
+            node.createwallet("bump_payer")
+            payer = node.get_wallet_rpc("bump_payer")
+        owner, master = self.wallet(node, "bump_owner" + suffix, stateful=True)
+        self.fund(payer.getnewaddress("", "p2mr" if phase_b else "bech32m"), 0.01)
         owner_address = owner.getnewaddress("", "p2mr")
         self.fund(owner_address, 0.02)
         self.mine()
         coin = self.coin(owner, owner_address)
+        if phase_b:
+            # Phase B from block 1: only P2MR coins move, and a coinbase pays a P2MR address.
+            self.restart_node(0, self.extra_args[0] + ["-vbparams=pqsunset:-1:9223372036854775807", "-pqsunsetphasea=0", "-pqsunsetphaseb=0",
+                                                      "-wallet=receiver", "-wallet=bump_payer" + suffix, "-wallet=bump_owner" + suffix])
+            assert_equal(node.getdeploymentinfo()["deployments"]["pqsunset"]["active"], True)
+            self.receiver = node.get_wallet_rpc("receiver")
+            payer = node.get_wallet_rpc("bump_payer" + suffix)
+            owner = node.get_wallet_rpc("bump_owner" + suffix)
+            mine_to = self.receiver.getnewaddress("", "p2mr")
+            self.mine = lambda: self.generatetoaddress(node, 1, mine_to, sync_fun=self.no_op)[0]
         outpoint = (int(coin["txid"], 16), coin["vout"])
 
         def external_signature(hex_tx):
@@ -688,8 +704,8 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         original = node.sendrawtransaction(final["hex"])
 
         # The bump, signed by a copy of the owner's keys that signs statelessly.
-        node.unloadwallet("bump_owner")
-        copy, _ = self.wallet(node, "bump_owner_copy", master=master)
+        node.unloadwallet("bump_owner" + suffix)
+        copy, _ = self.wallet(node, "bump_owner_copy" + suffix, master=master)
         bump = payer.psbtbumpfee(original, {"fee_rate": bump_rate})
         final = node.finalizepsbt(payer.walletprocesspsbt(copy.walletprocesspsbt(bump["psbt"])["psbt"])["psbt"])
         assert final["complete"]
@@ -724,6 +740,8 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.check_no_reuse()
         self.test_other_party_leaf_with_checkshrincs()
         self.test_psbtbumpfee_external_shrincs_input()
+        # Last: node 0 stays in Phase B of pqsunset and apart from the other nodes.
+        self.test_psbtbumpfee_external_shrincs_input(phase_b=True)
 
 
 if __name__ == '__main__':
