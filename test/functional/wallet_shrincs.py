@@ -87,6 +87,15 @@ def shrincs_signatures(tx):
     return found
 
 
+def read_compact_size(data, pos):
+    """A CompactSize at pos: (value, position after it)."""
+    first = data[pos]
+    if first < 253:
+        return first, pos + 1
+    size = {253: 2, 254: 4, 255: 8}[first]
+    return int.from_bytes(data[pos + 1:pos + 1 + size], "little"), pos + 1 + size
+
+
 def read_state(path):
     """The wallet's SHRINCS state file, read as src/wallet/shrincsstate.cpp writes it."""
     with open(path, "rb") as f:
@@ -105,14 +114,10 @@ def read_state(path):
         pos += 8
     mode = body[pos]
     pos += 1
-    reason_len = body[pos]
-    assert reason_len < 253
-    pos += 1
+    reason_len, pos = read_compact_size(body, pos)
     reason = body[pos:pos + reason_len].decode()
     pos += reason_len
-    count = body[pos]
-    assert count < 253
-    pos += 1
+    count, pos = read_compact_size(body, pos)
     nexts = {}
     for _ in range(count):
         pubkey = body[pos:pos + 48]
@@ -1312,7 +1317,24 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             f.write("\n")
         self.log.info(f"Wrote {len(self.rows)} rows to {path}")
 
+    def test_read_state_compact_sizes(self):
+        self.log.info("The test's reader of the state file takes lengths of 253 and more")
+        reason = "r" * 300
+        keys = {bytes([n % 256, n // 256]) * 24: n % 7 for n in range(253)}
+        body = struct.pack("<IB", 0x53524853, 2) + bytes(32) + struct.pack("<QB", 9, 1)
+        body += bytes([253]) + struct.pack("<H", len(reason)) + reason.encode()
+        body += bytes([253]) + struct.pack("<H", len(keys))
+        for pubkey, nxt in sorted(keys.items()):
+            body += pubkey + struct.pack("<Q", nxt)
+        path = os.path.join(self.options.tmpdir, "compact_sizes.shrincs")
+        with open(path, "wb") as f:
+            f.write(body + sha256(body))
+        state = read_state(path)
+        assert_equal((state["generation"], state["mode"], state["reason"]), (9, "stateless-only", reason))
+        assert_equal(state["next"], {k.hex(): v for k, v in keys.items()})
+
     def run_test(self):
+        self.test_read_state_compact_sizes()
         self.oracle = ReuseOracle(self.log)
         self.expected_reuses = []
         self.crashes = {}

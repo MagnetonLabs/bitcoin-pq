@@ -14,6 +14,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -89,6 +90,9 @@ BOOST_AUTO_TEST_CASE(sign_with_index)
         {std::nullopt, 5777, "3192056321e71cdd479953b1d1e056b4962daa60743b275aa7e8350e9579566c"},
         // Past the last one-time key: the stateless path.
         {256, 5777, "3192056321e71cdd479953b1d1e056b4962daa60743b275aa7e8350e9579566c"},
+        // Values other than 256, the old sentinel of the check of the index read back.
+        {257, 5777, "3192056321e71cdd479953b1d1e056b4962daa60743b275aa7e8350e9579566c"},
+        {std::numeric_limits<uint64_t>::max(), 5777, "3192056321e71cdd479953b1d1e056b4962daa60743b275aa7e8350e9579566c"},
     };
     for (const auto& [index, size, digest] : vectors) {
         std::vector<unsigned char> sig;

@@ -1095,6 +1095,7 @@ BOOST_AUTO_TEST_CASE(restore_writes_nothing_where_shrincs_cannot_be_active)
         WalletBatch batch{restored->GetDatabase()};
         BOOST_CHECK(!batch.ReadShrincsStatelessOnly().value());
         BOOST_CHECK(!batch.ReadShrincsInstance().value());
+        BOOST_CHECK(!batch.ReadShrincsGeneration().value());
     }
     BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetShrincsState()) == nullptr);
     BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
