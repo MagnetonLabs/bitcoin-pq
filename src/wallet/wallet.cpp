@@ -2385,7 +2385,14 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     // One-time keys only for the wallet's own coins, each key once for this transaction.
     std::optional<ShrincsTxKeeper> tx_keeper;
     if (options.shrincs_keeper) {
-        const CTransaction unsigned_tx{tx};
+        // The transaction as a PSBT has it: the wallet's message commits to no scriptSig of
+        // another input, so a scriptSig changed by another party makes no other transaction.
+        CMutableTransaction stripped{tx};
+        for (CTxIn& txin : stripped.vin) {
+            txin.scriptSig.clear();
+            txin.scriptWitness.SetNull();
+        }
+        const CTransaction unsigned_tx{stripped};
         tx_keeper.emplace(*m_shrincs_state, unsigned_tx.GetHash(), ShrincsKeysOfOwnInputs(unsigned_tx));
         options.shrincs_keeper = &*tx_keeper;
     }
@@ -2597,14 +2604,13 @@ bool CWallet::ShrincsOptInTooLate() const
     return !m_shrincs_state && HasShrincsDescriptors() && !ShrincsStatelessOnlyReason();
 }
 
-std::map<ShrincsPubKey, uint32_t> CWallet::ShrincsKeysOfOwnInputs(const CTransaction& tx) const
+std::map<COutPoint, std::set<ShrincsPubKey>> CWallet::ShrincsKeysOfOwnInputs(const CTransaction& tx) const
 {
     LOCK(cs_wallet);
-    std::map<ShrincsPubKey, uint32_t> keys;
-    std::set<COutPoint> seen;
+    std::map<COutPoint, std::set<ShrincsPubKey>> keys;
     for (const CTxIn& txin : tx.vin) {
         // An outpoint named twice is one coin.
-        if (!seen.insert(txin.prevout).second) continue;
+        if (keys.contains(txin.prevout)) continue;
         const CWalletTx* prev{GetWalletTx(txin.prevout.hash)};
         if (!prev || txin.prevout.n >= prev->GetTx()->vout.size()) continue;
         const CScript& script{prev->GetTx()->vout[txin.prevout.n].scriptPubKey};
@@ -2619,7 +2625,7 @@ std::map<ShrincsPubKey, uint32_t> CWallet::ShrincsKeysOfOwnInputs(const CTransac
             for (const auto& [leaf, _] : data.scripts) {
                 const auto& [bytes, leaf_version] = leaf;
                 if (leaf_version != TAPROOT_LEAF_TAPSCRIPT || bytes.size() != 2 + ShrincsPubKey::SIZE || bytes[0] != ShrincsPubKey::SIZE || bytes.back() != OP_CHECKSHRINCS) continue;
-                ++keys[ShrincsPubKey{std::span<const uint8_t, ShrincsPubKey::SIZE>{bytes.data() + 1, ShrincsPubKey::SIZE}}];
+                keys[txin.prevout].insert(ShrincsPubKey{std::span<const uint8_t, ShrincsPubKey::SIZE>{bytes.data() + 1, ShrincsPubKey::SIZE}});
             }
             // The coin's tree is the same whichever ScriptPubKeyMan gives it.
             break;

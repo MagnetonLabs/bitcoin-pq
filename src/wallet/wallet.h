@@ -762,7 +762,7 @@ public:
     /** The SHRINCS keys of the P2MR outputs of the wallet's own transactions that `tx` spends, each
      *  with the number of such outputs: the keys that may sign `tx` with a one-time key, and how
      *  often (ShrincsTxKeeper). */
-    std::map<ShrincsPubKey, uint32_t> ShrincsKeysOfOwnInputs(const CTransaction& tx) const;
+    std::map<COutPoint, std::set<ShrincsPubKey>> ShrincsKeysOfOwnInputs(const CTransaction& tx) const;
     /** The chain rule: a stateful signature of a key of this wallet, with a one-time key that the
      *  state would still give out, makes the wallet stateless-only. */
     void CheckShrincsSignatures(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

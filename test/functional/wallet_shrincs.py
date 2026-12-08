@@ -1366,6 +1366,44 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal(self.sig_indexes(s.w, res["psbt"]), [None] * INVENTED_INPUTS)
         assert_equal(s.state()["next"], {})
 
+    def test_raw_of_another_party(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "raw_other_party")
+        address = s.w.getnewaddress("", "p2mr")
+        theirs = self.miner.getnewaddress("", "bech32m")
+        mine = {"txid": self.fund(address, 1), "vout": None}
+        mine["vout"] = next(o["n"] for o in self.miner.gettransaction(mine["txid"], True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
+        their_txid = self.miner.sendtoaddress(theirs, 1)
+        their_vout = next(o["n"] for o in self.miner.gettransaction(their_txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == theirs)
+        self.mine()
+        self.log.info("signrawtransactionwithwallet, 12 times, with the other party's scriptSig and amount varied: one one-time key")
+        spk = address_to_scriptpubkey(theirs).hex()
+        base = tx_from_hex(node.createrawtransaction([mine, {"txid": their_txid, "vout": their_vout}], [{dest: 1.999}]))
+        found = []
+        for i in range(12):
+            t = tx_from_hex(base.serialize().hex())
+            t.vin[1].scriptSig = bytes([1, i + 1])
+            prev = [{"txid": their_txid, "vout": their_vout, "scriptPubKey": spk, "amount": 1 + i / COIN}]
+            stack = tx_from_hex(s.w.signrawtransactionwithwallet(t.serialize().hex(), prev)["hex"]).wit.vtxinwit[0].scriptWitness.stack
+            found.append(None if len(stack[0]) == STATELESS else wallet_one_time_index(stack[0]))
+        assert_equal(found, [0] + [None] * 11)
+
+        self.log.info("A PSBT with an invented input of the wallet's key before its real coin: the real coin takes the one-time key")
+        s2 = Signer(self, node, "invented_first")
+        address2 = s2.w.getnewaddress("", "p2mr")
+        real = {"txid": self.fund(address2, 1), "vout": None}
+        real["vout"] = next(o["n"] for o in self.miner.gettransaction(real["txid"], True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address2)
+        self.mine()
+        q = PSBT.from_base64(node.createpsbt([{"txid": random.randbytes(32).hex(), "vout": 0}, real], [{dest: 0.5}]))
+        q.i[0].map[PSBT_IN_WITNESS_UTXO] = CTxOut(100_000, address_to_scriptpubkey(address2)).serialize()
+        res = s2.w.walletprocesspsbt(q.to_base64(), finalize=False)
+        per_input = []
+        for inp in s2.w.decodepsbt(res["psbt"])["inputs"]:
+            sigs = [bytes.fromhex(p["value"]) for p in inp.get("proprietary", []) if p["identifier"] == b"bitcoin-pq".hex() and len(p["value"]) > 1000]
+            per_input.append([None if len(sig) == STATELESS else wallet_one_time_index(sig) for sig in sigs])
+        assert_equal(per_input, [[None], [0]])
+
     def test_w9_psbt(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         s = Signer(self, self.nodes[0], "w9")
@@ -1519,6 +1557,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w9_psbt()
         self.test_psbt_of_another_party()
         self.test_psbt_invented_inputs()
+        self.test_raw_of_another_party()
         if self.options.keypool1000:
             self.test_keypool_1000()
         self.test_w5_crash_points()

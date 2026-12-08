@@ -186,32 +186,38 @@ BOOST_AUTO_TEST_CASE(same_message_same_signature)
 
 BOOST_AUTO_TEST_CASE(one_key_per_unsigned_transaction)
 {
-    // 260 messages of one unsigned transaction (each another amount or scriptPubKey of an input
-    // that the message commits to): one one-time key, then the stateless path. The first message
-    // again gets its key again; another transaction gets the next key; a keeper of the
-    // transaction gives no key to a key of no output of the wallet that it spends.
+    // 260 messages of one input of one unsigned transaction (each another amount or scriptPubKey
+    // of an input that the message commits to): one one-time key, then the stateless path. The
+    // first message again gets its key again; another transaction gets the next key; a keeper of
+    // the transaction gives a key only to an input that spends a coin of the wallet, by its key.
     auto state{Fresh()};
     const Txid tx{Txid::FromUint256(Message(1000))};
+    const COutPoint coin{Txid::FromUint256(Message(2000)), 0};
     std::optional<uint64_t> index;
-    BOOST_REQUIRE(state->Reserve(Key(1), Message(0), tx, 1, std::nullopt, index));
+    BOOST_REQUIRE(state->Reserve(Key(1), Message(0), std::make_pair(tx, coin), std::nullopt, index));
     BOOST_CHECK(index == 0U);
     int stateless{0};
     for (uint32_t n{1}; n < 260; ++n) {
-        BOOST_REQUIRE(state->Reserve(Key(1), Message(n), tx, 1, std::nullopt, index));
+        BOOST_REQUIRE(state->Reserve(Key(1), Message(n), std::make_pair(tx, coin), std::nullopt, index));
         stateless += !index;
     }
     BOOST_CHECK_EQUAL(stateless, 259);
     // A limit cannot be met by the stateless path.
-    BOOST_CHECK(!state->Reserve(Key(1), Message(260), tx, 1, uint64_t{10}, index));
-    BOOST_CHECK(state->Reserve(Key(1), Message(0), tx, 1, std::nullopt, index) && index == 0U);
-    BOOST_CHECK(state->Reserve(Key(1), Message(261), Txid::FromUint256(Message(1001)), 1, std::nullopt, index) && index == 1U);
+    BOOST_CHECK(!state->Reserve(Key(1), Message(260), std::make_pair(tx, coin), uint64_t{10}, index));
+    BOOST_CHECK(state->Reserve(Key(1), Message(0), std::make_pair(tx, coin), std::nullopt, index) && index == 0U);
+    BOOST_CHECK(state->Reserve(Key(1), Message(261), std::make_pair(Txid::FromUint256(Message(1001)), coin), std::nullopt, index) && index == 1U);
     BOOST_CHECK(state->NextIndex(Key(1)) == 2U);
-    ShrincsTxKeeper keeper{*state, Txid::FromUint256(Message(1002)), {{Key(2), 2}}};
-    BOOST_CHECK(keeper.Reserve(Key(1), Message(262), std::nullopt, index) && !index);
-    // Two coins of a key in the transaction: two one-time keys, then the stateless path.
-    BOOST_CHECK(keeper.Reserve(Key(2), Message(263), std::nullopt, index) && index == 0U);
-    BOOST_CHECK(keeper.Reserve(Key(2), Message(264), std::nullopt, index) && index == 1U);
-    BOOST_CHECK(keeper.Reserve(Key(2), Message(265), std::nullopt, index) && !index);
+    const COutPoint first{Txid::FromUint256(Message(2001)), 0}, second{Txid::FromUint256(Message(2001)), 1}, unknown{Txid::FromUint256(Message(2002)), 0};
+    ShrincsTxKeeper keeper{*state, Txid::FromUint256(Message(1002)), {{first, {Key(2)}}, {second, {Key(2)}}}};
+    // Another key than the coin's, an input the wallet does not know, or no input: stateless.
+    BOOST_CHECK(keeper.ReserveForInput(first, Key(1), Message(262), std::nullopt, index) && !index);
+    BOOST_CHECK(keeper.ReserveForInput(unknown, Key(2), Message(263), std::nullopt, index) && !index);
+    BOOST_CHECK(keeper.Reserve(Key(2), Message(264), std::nullopt, index) && !index);
+    // Two coins of a key in the transaction: one one-time key each, then the stateless path.
+    BOOST_CHECK(keeper.ReserveForInput(first, Key(2), Message(265), std::nullopt, index) && index == 0U);
+    BOOST_CHECK(keeper.ReserveForInput(first, Key(2), Message(266), std::nullopt, index) && !index);
+    BOOST_CHECK(keeper.ReserveForInput(second, Key(2), Message(267), std::nullopt, index) && index == 1U);
+    BOOST_CHECK(keeper.ReserveForInput(second, Key(2), Message(268), std::nullopt, index) && !index);
     BOOST_CHECK(state->NextIndex(Key(1)) == 2U);
 }
 

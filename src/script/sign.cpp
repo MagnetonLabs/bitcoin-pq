@@ -139,7 +139,7 @@ bool MutableTransactionSignatureCreator::CreateShrincsSig(const SigningProvider&
     std::optional<uint64_t> index;
     if (m_options.shrincs_keeper) {
         const auto limit{m_options.shrincs_limits.find(pubkey)};
-        if (!m_options.shrincs_keeper->Reserve(pubkey, *hash, limit == m_options.shrincs_limits.end() ? std::nullopt : std::optional{limit->second}, index)) return false;
+        if (!m_options.shrincs_keeper->ReserveForInput(m_txto.vin[nIn].prevout, pubkey, *hash, limit == m_options.shrincs_limits.end() ? std::nullopt : std::optional{limit->second}, index)) return false;
     }
     std::vector<unsigned char> signature;
     if (!key.SignWithIndex(*hash, index, signature)) return false;

@@ -50,6 +50,11 @@ public:
      * key past it, and the stateless path, are refused. Returns false if no signature may be made.
      */
     virtual bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) = 0;
+    //! Reserve() for the input that spends `prevout`.
+    virtual bool ReserveForInput(const COutPoint& prevout, const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+    {
+        return Reserve(pubkey, sighash, limit, index);
+    }
     //! Called once a signature exists, before it leaves the signer.
     virtual void SignatureMade() {}
 };

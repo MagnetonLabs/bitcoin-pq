@@ -20,8 +20,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -135,10 +137,10 @@ public:
      */
     void Claim(const std::vector<ShrincsPubKey>& pubkeys) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    /** Reserve() for a signature of the unsigned transaction `txid`, which spends `per_tx` coins of
-     *  `pubkey`: a key that has signed `per_tx` other messages of that transaction statefully in
-     *  this process signs statelessly. */
-    bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, const std::optional<Txid>& txid, uint32_t per_tx, std::optional<uint64_t> limit, std::optional<uint64_t>& index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** Reserve() for a signature of the input of the unsigned transaction `coin.first` that spends
+     *  the wallet's coin `coin.second`: a key that has signed another message of that input
+     *  statefully in this process signs statelessly. */
+    bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, const std::optional<std::pair<Txid, COutPoint>>& coin, std::optional<uint64_t> limit, std::optional<uint64_t>& index) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void SignatureMade() override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     //! Stop the process at a point of a later signature (-testshrincscrash).
@@ -191,33 +193,35 @@ private:
     //! The one-time key each (key, message) was signed with in this process: signing the same
     //! message again with the same one-time key gives the same signature, and uses no other key.
     std::map<std::pair<ShrincsPubKey, uint256>, uint64_t> m_signed GUARDED_BY(m_mutex);
-    //! How many messages of each unsigned transaction each key has signed statefully in this
-    //! process (as m_signed, not kept across a restart).
-    std::map<std::pair<ShrincsPubKey, Txid>, uint32_t> m_signed_tx GUARDED_BY(m_mutex);
+    //! The inputs (unsigned transaction and the coin it spends) that each key has signed
+    //! statefully in this process (as m_signed, not kept across a restart).
+    std::set<std::tuple<ShrincsPubKey, Txid, COutPoint>> m_signed_coin GUARDED_BY(m_mutex);
     std::optional<ShrincsCrashPoint> m_crash_point GUARDED_BY(m_mutex);
     int m_crash_countdown GUARDED_BY(m_mutex){0};
 };
 
 /**
- * The keeper of the SHRINCS signatures of one unsigned transaction `txid`: a one-time key only for
- * the keys in `stateful` (the SHRINCS keys of the outputs of the wallet's own transactions that
- * the transaction spends, each with the number of such outputs), each at most that many times for
- * the transaction (ShrincsState::Reserve()). Any
- * other signature is stateless: an input that spends an output the wallet does not know, as a
- * PSBT of another party may hold, uses no one-time key.
+ * The keeper of the SHRINCS signatures of one unsigned transaction `txid` (its scriptSigs and
+ * witnesses left out): a one-time key only for an input that spends a coin in `own` (the outputs
+ * of the wallet's own transactions that the transaction spends, each with its SHRINCS keys), and
+ * by one of that coin's keys, at most once per key and input (ShrincsState::Reserve()). Any other
+ * signature is stateless: an input that spends an output the wallet does not know, as a PSBT of
+ * another party may hold, uses no one-time key, also with a key of the wallet.
  */
 class ShrincsTxKeeper final : public ShrincsStateKeeper
 {
 public:
-    ShrincsTxKeeper(ShrincsState& state, const Txid& txid, std::map<ShrincsPubKey, uint32_t> stateful)
-        : m_state{state}, m_txid{txid}, m_stateful{std::move(stateful)} {}
+    ShrincsTxKeeper(ShrincsState& state, const Txid& txid, std::map<COutPoint, std::set<ShrincsPubKey>> own)
+        : m_state{state}, m_txid{txid}, m_own{std::move(own)} {}
+    //! Without the input: stateless.
     bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override;
+    bool ReserveForInput(const COutPoint& prevout, const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override;
     void SignatureMade() override { m_state.SignatureMade(); }
 
 private:
     ShrincsState& m_state;
     const Txid m_txid;
-    const std::map<ShrincsPubKey, uint32_t> m_stateful;
+    const std::map<COutPoint, std::set<ShrincsPubKey>> m_own;
 };
 
 } // namespace wallet

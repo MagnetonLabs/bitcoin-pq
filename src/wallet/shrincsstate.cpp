@@ -512,10 +512,10 @@ bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
 
 bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
-    return Reserve(pubkey, sighash, std::nullopt, 0, limit, index);
+    return Reserve(pubkey, sighash, std::nullopt, limit, index);
 }
 
-bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, const std::optional<Txid>& txid, uint32_t per_tx, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, const std::optional<std::pair<Txid, COutPoint>>& coin, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
     // A key that the wallet derived after it was loaded is checked here, before its first use.
     Claim({pubkey});
@@ -534,14 +534,11 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
         index = it->second;
         return true;
     }
-    // A key signs statefully at most `per_tx` times per unsigned transaction (once per coin of the
-    // key that it spends): a further message of the same transaction (another amount or
-    // scriptPubKey of an input that the message commits to) is signed statelessly, so that one
-    // transaction sent again and again uses no more keys.
-    if (txid) {
-        const auto signed_tx{m_signed_tx.find({pubkey, *txid})};
-        if (signed_tx != m_signed_tx.end() && signed_tx->second >= per_tx) return !limit;
-    }
+    // A key signs statefully at most once per input of an unsigned transaction (the coin it
+    // spends): a further message of the same input (another amount or scriptPubKey of an input
+    // that the message commits to) is signed statelessly, so that one transaction sent again and
+    // again uses no more keys.
+    if (coin && m_signed_coin.contains({pubkey, coin->first, coin->second})) return !limit;
     const auto it{m_next.find(pubkey)};
     const uint64_t next{it == m_next.end() ? 0 : it->second};
     if (next >= SHRINCS_ONE_TIME_KEYS) return !limit;
@@ -569,19 +566,27 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     if (!WriteLocked()) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
-    if (txid) ++m_signed_tx[{pubkey, *txid}];
+    if (coin) m_signed_coin.emplace(pubkey, coin->first, coin->second);
     index = next;
     return true;
 }
 
 bool ShrincsTxKeeper::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
+    // The input is not known: the stateless path, which is larger than any one-time key that a
+    // limit can name.
     index.reset();
-    // A key of no output of the wallet's own transactions that this transaction spends: the
-    // stateless path, which is larger than any one-time key that a limit can name.
-    const auto coins{m_stateful.find(pubkey)};
-    if (coins == m_stateful.end()) return !limit;
-    return m_state.Reserve(pubkey, sighash, m_txid, coins->second, limit, index);
+    return !limit;
+}
+
+bool ShrincsTxKeeper::ReserveForInput(const COutPoint& prevout, const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+{
+    index.reset();
+    // An input that spends no output of the wallet's own transactions, or not by one of that
+    // output's keys: the stateless path.
+    const auto coin{m_own.find(prevout)};
+    if (coin == m_own.end() || !coin->second.contains(pubkey)) return !limit;
+    return m_state.Reserve(pubkey, sighash, std::make_pair(m_txid, prevout), limit, index);
 }
 
 void ShrincsState::SignatureMade()
