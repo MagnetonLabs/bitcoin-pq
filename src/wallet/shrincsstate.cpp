@@ -303,6 +303,10 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path&
     // Like every later write, the creation is recorded after the file is on the disk. A file that
     // is left without its record is ahead of the database, and has given out no one-time key.
     if (record && !record(contents.generation)) {
+        // The file this call wrote goes, so that nothing loads stateful from it; if it cannot be
+        // removed, it is made stateless-only.
+        std::error_code ec;
+        if (!fs::remove(file, ec) || ec) WriteStatelessOnly(file, "the generation of the new SHRINCS state file could not be recorded");
         return util::Error{Untranslated("Cannot record the generation of the new SHRINCS state file in the wallet database")};
     }
     return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, contents.generation, Mode::STATEFUL, "", {}, std::move(record))};

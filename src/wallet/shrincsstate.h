@@ -78,7 +78,8 @@ public:
     /** A new state for a new wallet instance, written to `file`, at generation 1. With `record`,
      *  the generation record of the wallet database (SetGenerationRecord()), generation 1 is
      *  recorded once the file is on the disk. Fails if a file is there already, or the file cannot
-     *  be written, or the generation cannot be recorded. */
+     *  be written, or the generation cannot be recorded (the file is then removed, or, if it cannot
+     *  be, made stateless-only). */
     static util::Result<std::unique_ptr<ShrincsState>> Create(const fs::path& file, const uint256& instance_id, std::function<bool(uint64_t)> record = {});
 
     /**

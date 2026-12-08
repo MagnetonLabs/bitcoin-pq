@@ -647,6 +647,15 @@ BOOST_AUTO_TEST_CASE(stateless_switch_recorded_before_the_file)
     BOOST_CHECK(!index);
 }
 
+BOOST_AUTO_TEST_CASE(failed_creation_record_leaves_no_file)
+{
+    // Generation 1 cannot be recorded: the creation fails, and the file it wrote is gone, so that
+    // nothing loads stateful from it later.
+    BOOST_CHECK(!ShrincsState::Create(file, id, [](uint64_t) { return false; }));
+    BOOST_CHECK(!fs::exists(file));
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
 BOOST_AUTO_TEST_CASE(failed_stateless_switch_without_record)
 {
     // A state without a generation record (as one whose record cannot be read): a switch whose

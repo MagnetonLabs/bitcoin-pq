@@ -1906,7 +1906,9 @@ flushes it, renames it over the state file and flushes the directory, then recor
 in `wallet.dat`, and only then signs; every other write of the state file is recorded in
 `wallet.dat` the same way, a switch to stateless-only before the file is written (item 7 above).
 The first write, at the opt-in, is recorded too (generation 1) before the opt-in succeeds
-(`shrincsstate_tests_wallet/opt_in_records_generation_one`).
+(`shrincsstate_tests_wallet/opt_in_records_generation_one`); if it cannot be recorded, the opt-in
+fails and removes the state file it wrote (or, if that cannot be removed, makes it stateless-only),
+so that nothing loads stateful from it (`shrincsstate_tests/failed_creation_record_leaves_no_file`).
 A state file older than the recorded generation, or one it cannot trust, makes the wallet sign
 statelessly for good. Crashes were tested as a killed process only. No write makes the state file
 larger than the 64 MiB that the wallet reads back (such a write fails like any other, and no
