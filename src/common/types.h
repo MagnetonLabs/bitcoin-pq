@@ -81,6 +81,13 @@ struct PSBTFillOptions {
      * stateless. Not owned.
      */
     ShrincsStateKeeper* shrincs_keeper{nullptr};
+
+    /**
+     * Whether the rule of OP_CHECKSHRINCS applies to the next block (pqshrincs, while the P2MR
+     * rules do), as the chain says. Without it a SHRINCS signature field is not used, and a final
+     * witness through a leaf with that opcode is not valid (the opcode is OP_SUCCESS129).
+     */
+    bool shrincs_active{false};
 };
 
 } // namespace common

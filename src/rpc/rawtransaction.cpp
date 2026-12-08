@@ -83,6 +83,17 @@ using node::PSBTAnalysis;
 
 static constexpr decltype(CTransaction::version) DEFAULT_RAWTX_VERSION{CTransaction::CURRENT_VERSION};
 
+/** Whether the rule of OP_CHECKSHRINCS applies to the next block: pqshrincs is active for it, and pq
+ *  too (doc/pq/spec.md, Part 6). Read from the chain, never from a witness or a leaf. */
+static bool SHRINCSActive(const std::any& context)
+{
+    const ChainstateManager& chainman{EnsureChainman(EnsureAnyNodeContext(context))};
+    if (!DeploymentEnabled(chainman, Consensus::DEPLOYMENT_PQ_SHRINCS)) return false;
+    LOCK(::cs_main);
+    const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+    return DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ) && DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_PQ_SHRINCS);
+}
+
 static void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry,
                      Chainstate& active_chainstate, const CTxUndo* txundo = nullptr,
                      TxVerbosity verbosity = TxVerbosity::SHOW_DETAILS)
@@ -165,6 +176,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
     if (g_txindex) g_txindex->BlockUntilSyncedToCurrentChain();
     const NodeContext& node = EnsureAnyNodeContext(context);
     const bool p2mr_active{P2MRActive(context)};
+    const bool shrincs_active{SHRINCSActive(context)};
 
     // If we can't find the corresponding full transaction for all of our inputs,
     // this will be used to find just the utxos for the segwit inputs for which
@@ -228,7 +240,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
         // We only actually care about those if our signing provider doesn't hide private
         // information, as is the case with `descriptorprocesspsbt`
         // Only error for mismatching sighash types as it is critical that the sighash to sign with matches the PSBT's
-        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize, .p2mr_active = p2mr_active}, /*out_sigdata=*/nullptr);
+        const auto sign_result = SignPSBTInput(provider, psbtx, /*index=*/i, &txdata, {.sighash_type = sighash_type, .finalize = finalize, .p2mr_active = p2mr_active, .shrincs_active = shrincs_active}, /*out_sigdata=*/nullptr);
         if (!sign_result.has_value() && sign_result.error() == common::PSBTError::SIGHASH_MISMATCH) {
             throw JSONRPCPSBTError(common::PSBTError::SIGHASH_MISMATCH);
         }
@@ -695,6 +707,7 @@ static RPCMethod combinerawtransaction()
     }
 
     const bool p2mr_active{P2MRActive(request.context)};
+    const bool shrincs_active{SHRINCSActive(request.context)};
 
     // Use CTransaction for the constant parts of the
     // transaction to avoid rehashing.
@@ -723,7 +736,7 @@ static RPCMethod combinerawtransaction()
                 }
                 if (spent_outputs.size() != txv.vin.size()) break;
                 txdata.Init(txv, std::move(spent_outputs), /*force=*/true);
-                if (VerifyScript(txv.vin[i].scriptSig, coin.out.scriptPubKey, &txv.vin[i].scriptWitness, StandardScriptVerifyFlags(p2mr_active), MutableTransactionSignatureChecker(&txv, i, coin.out.nValue, txdata, MissingDataBehavior::FAIL))) {
+                if (VerifyScript(txv.vin[i].scriptSig, coin.out.scriptPubKey, &txv.vin[i].scriptWitness, ExistingWitnessScriptVerifyFlags(p2mr_active, shrincs_active), MutableTransactionSignatureChecker(&txv, i, coin.out.nValue, txdata, MissingDataBehavior::FAIL))) {
                     txin.scriptWitness = txv.vin[i].scriptWitness;
                     break;
                 }
@@ -849,7 +862,7 @@ static RPCMethod signrawtransactionwithkey()
     ParsePrevouts(request.params[2], &keystore, coins);
 
     UniValue result(UniValue::VOBJ);
-    SignTransaction(mtx, &keystore, coins, request.params[3], result, P2MRActive(request.context));
+    SignTransaction(mtx, &keystore, coins, request.params[3], result, P2MRActive(request.context), SHRINCSActive(request.context));
     return result;
 },
     };
@@ -1738,7 +1751,7 @@ static RPCMethod finalizepsbt()
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, P2MRActive(request.context));
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, P2MRActive(request.context), SHRINCSActive(request.context));
 
     UniValue result(UniValue::VOBJ);
     DataStream ssTx{};
@@ -2058,7 +2071,7 @@ static RPCMethod analyzepsbt()
     }
     const PartiallySignedTransaction& psbtx = *psbt_res;
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx, P2MRActive(request.context));
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, P2MRActive(request.context), SHRINCSActive(request.context));
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);
@@ -2178,10 +2191,11 @@ RPCMethod descriptorprocesspsbt()
     // Check whether or not all of the inputs are now correctly signed
     bool complete = true;
     const bool p2mr_active{P2MRActive(request.context)};
+    const bool shrincs_active{SHRINCSActive(request.context)};
     const std::optional<PrecomputedTransactionData> txdata_opt{PrecomputePSBTData(psbtx)};
     const PrecomputedTransactionData txdata{*CHECK_NONFATAL(txdata_opt)};
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
-        complete = complete && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active);
+        complete = complete && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active, /*pq_sunset=*/false, shrincs_active);
     }
 
     DataStream ssTx{};
@@ -2194,7 +2208,7 @@ RPCMethod descriptorprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx, p2mr_active));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx, p2mr_active, shrincs_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

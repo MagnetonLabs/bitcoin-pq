@@ -769,7 +769,7 @@ bool PSBTInputSigned(const PSBTInput& input)
     return !input.final_script_sig.empty() || !input.final_script_witness.IsNull();
 }
 
-bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset, bool shrincs)
+bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned int input_index, const PrecomputedTransactionData* txdata, bool p2mr_active, bool pq_sunset, bool shrincs_active)
 {
     CTxOut utxo;
     assert(input_index < psbt.inputs.size());
@@ -796,13 +796,8 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
         return false;
     }
     const CMutableTransaction& tx = *unsigned_tx;
-    // p2mr_active only changes the result for an input that spends a P2MR output.
-    // With shrincs, also the rule of OP_CHECKSHRINCS, for a signer that signs through its leaf, and
-    // for a final witness through a SHRINCS leaf: without the rule its opcode is OP_SUCCESS129.
-    script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
-    const auto& stack{input.final_script_witness.stack};
-    const bool shrincs_witness{stack.size() == 3 && stack[1].size() == 2 + ShrincsPubKey::SIZE && stack[1][0] == ShrincsPubKey::SIZE && stack[1].back() == OP_CHECKSHRINCS};
-    if (p2mr_active && (shrincs || shrincs_witness)) flags |= SCRIPT_VERIFY_SHRINCS;
+    // p2mr_active and shrincs_active only change the result for an input that spends a P2MR output.
+    const script_verify_flags flags{ExistingWitnessScriptVerifyFlags(p2mr_active, shrincs_active, pq_sunset)};
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&tx, input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {
@@ -886,7 +881,7 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     }
     const CMutableTransaction& tx = *unsigned_tx;
 
-    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active, /*pq_sunset=*/false, /*shrincs=*/options.p2mr_leaf == P2MRLeaf::SHRINCS)) {
+    if (PSBTInputSignedAndVerified(psbt, index, txdata, options.p2mr_active, /*pq_sunset=*/false, options.shrincs_active)) {
         return {};
     }
 
@@ -977,7 +972,9 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == SLHDSA_SIGNATURE_SIZE : (sig.size() == SLHDSA_SIGNATURE_SIZE + 1 && sig.back() == sighash)};
             if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
+        // A SHRINCS signature field means nothing while the rule of OP_CHECKSHRINCS does not apply.
         for (const auto& [_, sig] : sigdata.shrincs_sigs) {
+            if (!options.shrincs_active) break;
             const size_t size{shrincs::SignatureSizeFor(sig[0])};
             const bool matches{sighash == SIGHASH_DEFAULT ? sig.size() == size : (sig.size() == size + 1 && sig.back() == sighash)};
             if (!matches) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
@@ -1006,9 +1003,9 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             MutableTransactionSignatureCreator other_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = other_leaf});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, other_creator, utxo.scriptPubKey, sigdata);
         }
-        // So does a SHRINCS signature in the PSBT. Only a signer that keeps the state of its key
-        // makes one, and none is made here.
-        if (!sig_complete && p2mr && options.p2mr_leaf != P2MRLeaf::SHRINCS && !sigdata.shrincs_sigs.empty()) {
+        // So does a SHRINCS signature in the PSBT, while the rule of OP_CHECKSHRINCS applies. Only a
+        // signer that keeps the state of its key makes one, and none is made here.
+        if (!sig_complete && p2mr && options.shrincs_active && options.p2mr_leaf != P2MRLeaf::SHRINCS && !sigdata.shrincs_sigs.empty()) {
             MutableTransactionSignatureCreator shrincs_creator(tx, index, utxo.nValue, txdata, {.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS});
             sig_complete = ProduceSignature(DUMMY_SIGNING_PROVIDER, shrincs_creator, utxo.scriptPubKey, sigdata);
         }
@@ -1078,7 +1075,7 @@ void RemoveUnnecessaryTransactions(PartiallySignedTransaction& psbtx)
     }
 }
 
-bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active)
+bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active, bool shrincs_active)
 {
     // Finalize input signatures -- in case we have partial signatures that add up to a complete
     //   signature, but have not combined them yet (e.g. because the combiner that created this
@@ -1092,18 +1089,18 @@ bool FinalizePSBT(PartiallySignedTransaction& psbtx, bool p2mr_active)
     const PrecomputedTransactionData& txdata = *txdata_res;
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
         PSBTInput& input = psbtx.inputs.at(i);
-        const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.sighash_type = input.sighash_type, .finalize = true, .p2mr_active = p2mr_active}, /*out_sigdata=*/nullptr);
+        const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.sighash_type = input.sighash_type, .finalize = true, .p2mr_active = p2mr_active, .shrincs_active = shrincs_active}, /*out_sigdata=*/nullptr);
         complete &= sign_result.has_value();
     }
 
     return complete;
 }
 
-bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active)
+bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransaction& result, bool p2mr_active, bool shrincs_active)
 {
     // It's not safe to extract a PSBT that isn't finalized, and there's no easy way to check
     //   whether a PSBT is finalized without finalizing it, so we just do this.
-    if (!FinalizePSBT(psbtx, p2mr_active)) {
+    if (!FinalizePSBT(psbtx, p2mr_active, shrincs_active)) {
         return false;
     }
 

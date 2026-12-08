@@ -698,6 +698,13 @@ script_verify_flags SignerScriptVerifyFlags(std::optional<P2MRLeaf> leaf)
     return flags;
 }
 
+script_verify_flags ExistingWitnessScriptVerifyFlags(bool p2mr_active, bool shrincs_active, bool pq_sunset)
+{
+    script_verify_flags flags{StandardScriptVerifyFlags(p2mr_active, pq_sunset)};
+    if (p2mr_active && shrincs_active) flags |= SCRIPT_VERIFY_SHRINCS;
+    return flags;
+}
+
 /** Whether a script is <32 bytes> followed by the opcode, the two kinds of leaves that are signed for in a P2MR script tree. */
 static bool IsP2MRKeyLeaf(std::span<const unsigned char> script, opcodetype opcode)
 {
@@ -1347,9 +1354,10 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
                 // An input that is valid stays as it is, through whichever leaf it was signed:
                 // the size of the transaction must not change after its fee was set. The code
                 // below would also replace a witness that cannot be signed again with an empty one.
+                // Valid is under the rules of the next block, whatever leaf this signer prefers.
                 const bool missing_amount{amount == MAX_MONEY && !txin.scriptWitness.IsNull()};
                 ScriptError serror{SCRIPT_ERR_OK};
-                bool valid{!missing_amount && VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, SignerScriptVerifyFlags(options.p2mr_leaf), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)};
+                bool valid{!missing_amount && VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, ExistingWitnessScriptVerifyFlags(/*p2mr_active=*/true, options.shrincs_active), TransactionSignatureChecker(&txConst, i, amount, txdata, MissingDataBehavior::FAIL), &serror)};
                 // Otherwise sign it through the leaf of the options, if there is an amount to
                 // sign. (No signature is made for SIGHASH_SINGLE without a corresponding output:
                 // there is no message to sign.) Only a valid result replaces what the input has.
@@ -1364,7 +1372,7 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
                     input_errors.erase(i);
                 } else if (missing_amount) {
                     input_errors[i] = _("Missing amount");
-                } else if (!txdata.m_spent_outputs_ready && (serror == SCRIPT_ERR_SCHNORR_SIG_HASHTYPE || serror == SCRIPT_ERR_SLHDSA_SIG_HASHTYPE)) {
+                } else if (!txdata.m_spent_outputs_ready && (serror == SCRIPT_ERR_SCHNORR_SIG_HASHTYPE || serror == SCRIPT_ERR_SLHDSA_SIG_HASHTYPE || serror == SCRIPT_ERR_SHRINCS_SIG_HASHTYPE)) {
                     // Without every spent output the signature message cannot be built, which the
                     // interpreter reports as an invalid hash type.
                     input_errors[i] = Untranslated("Unable to check the signature: an output spent by another input is not known");

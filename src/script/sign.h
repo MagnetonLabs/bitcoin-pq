@@ -68,7 +68,15 @@ struct SignOptions {
     ShrincsStateKeeper* shrincs_keeper{nullptr};
     //! The last one-time key a signature of a SHRINCS key may use (its fee was set for it).
     std::map<ShrincsPubKey, uint64_t> shrincs_limits{};
+    //! Whether the rule of OP_CHECKSHRINCS applies to the next block (pqshrincs, while the P2MR
+    //! rules do), as the chain says. A witness that an input already has is checked with it.
+    bool shrincs_active{false};
 };
+
+/** The flags that a witness an input already has is checked against: the standard ones, with the
+ *  P2MR rules if they apply to the next block, and with the rule of OP_CHECKSHRINCS if that
+ *  applies too. Both come from the chain, never from the witness or the leaf that it spends. */
+script_verify_flags ExistingWitnessScriptVerifyFlags(bool p2mr_active, bool shrincs_active, bool pq_sunset = false);
 
 /** The flags a signer checks an input against: the standard ones, with the P2MR rules if it signs
  *  inputs that spend P2MR outputs (through a leaf of the given kind), and with the rule of

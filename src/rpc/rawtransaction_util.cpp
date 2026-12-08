@@ -322,7 +322,7 @@ void ParsePrevouts(const UniValue& prevTxsUnival, FlatSigningProvider* keystore,
     }
 }
 
-void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, const std::map<COutPoint, Coin>& coins, const UniValue& hashType, UniValue& result, bool p2mr_active)
+void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, const std::map<COutPoint, Coin>& coins, const UniValue& hashType, UniValue& result, bool p2mr_active, bool shrincs_active)
 {
     std::optional<int> nHashType = ParseSighashString(hashType);
     if (!nHashType) {
@@ -332,7 +332,7 @@ void SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
     // Script verification errors
     std::map<int, bilingual_str> input_errors;
 
-    bool complete = SignTransaction(mtx, keystore, coins, {.sighash_type = *nHashType, .p2mr_active = p2mr_active}, input_errors);
+    bool complete = SignTransaction(mtx, keystore, coins, {.sighash_type = *nHashType, .p2mr_active = p2mr_active, .shrincs_active = shrincs_active}, input_errors);
     SignTransactionResultToJSON(mtx, complete, coins, input_errors, result);
 }
 

@@ -46,11 +46,22 @@ from test_framework.messages import (
     CTxIn,
     CTxInWitness,
     CTxOut,
+    ser_string_vector,
 )
+from test_framework.psbt import (
+    PSBT,
+    PSBT_IN_FINAL_SCRIPTWITNESS,
+    PSBT_IN_PQ_P2MR_LEAF_SCRIPT,
+    PSBT_IN_WITNESS_UTXO,
+    pq_field_key,
+)
+from test_framework.descriptors import descsum_create
 from test_framework.script import (
     CScript,
+    OP_1,
     OP_CHECKSHRINCS,
     OP_CHECKSIG,
+    OP_VERIFY,
     SHRINCS_KEY_VERSION,
     SIGHASH_ALL,
     SIGHASH_DEFAULT,
@@ -64,8 +75,11 @@ from test_framework.util import (
     assert_raises_rpc_error,
 )
 from test_framework.wallet import MiniWallet
+from test_framework.wallet_util import bytes_to_wif
 
 SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
+PSBT_IN_PQ_SHRINCS_SIG = 0x04
+ERR_SIGHASH_MISMATCH = "Specified sighash value does not match value stored in PSBT"
 AMOUNT = 1_000_000
 FEE_RATE = 10  # satoshis per virtual byte
 SEQUENCE = 0xfffffffd
@@ -91,6 +105,8 @@ def compact_size_len(n):
 class PQCompareSHRINCSTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
+        # Wallets where they are compiled, for the RPCs of the wallet; none is created at startup.
+        self.uses_wallet = None
         self.extra_args = [
             ["-acceptnonstdtxn=0"],
             ["-acceptnonstdtxn=0", SHRINCS_OFF],
@@ -422,6 +438,100 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         recovery = self.scenarios[-1]
         assert_equal((again["size"], again["weight"], again["vsize"]), (recovery["size"], recovery["weight"], recovery["vsize"]))
 
+    def finished_psbt(self, tx, utxo):
+        """A PSBT for tx. Its only input has the witness of tx as its final witness."""
+        psbt = PSBT.from_base64(self.nodes[0].converttopsbt(tx.serialize_without_witness().hex()))
+        psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
+        psbt.i[0].map[PSBT_IN_FINAL_SCRIPTWITNESS] = ser_string_vector(tx.wit.vtxinwit[0].scriptWitness.stack)
+        return psbt.to_base64()
+
+    def partial_psbt(self, tx, utxo, tree, public_key, sig=None):
+        """A PSBT for tx, not finalized: the script of its SHRINCS leaf and the signature of tx (or
+        sig) in "bitcoin-pq" fields."""
+        leaf = tree.leaves["shrincs"]
+        psbt = PSBT.from_base64(self.nodes[0].converttopsbt(tx.serialize_without_witness().hex()))
+        psbt.i[0].map[PSBT_IN_WITNESS_UTXO] = utxo[1].serialize()
+        psbt.i[0].map[pq_field_key(PSBT_IN_PQ_P2MR_LEAF_SCRIPT, p2mr_control_block(leaf))] = bytes(leaf.script) + bytes([leaf.version])
+        psbt.i[0].map[pq_field_key(PSBT_IN_PQ_SHRINCS_SIG, public_key + leaf.leaf_hash)] = sig or tx.wit.vtxinwit[0].scriptWitness.stack[0]
+        return psbt.to_base64()
+
+    def check_rpcs(self, node, tx, utxo, tree, public_key, complete, partial):
+        """Every RPC that signs, finalizes or judges the input of tx keeps its witness and calls it
+        complete if and only if the rules of node's next block accept it. With partial, also a PSBT
+        with the signature of tx in its field, which a finalizer completes only where the rule
+        applies (it completes the leaf that the wallet makes, `<key> OP_CHECKSHRINCS`)."""
+        signed = tx.serialize().hex()
+        assert_equal(node.testmempoolaccept([signed])[0]["allowed"], complete)
+        prevtxs = [{"txid": f"{utxo[0].hash:064x}", "vout": utxo[0].n, "scriptPubKey": utxo[1].scriptPubKey.hex(), "amount": utxo[1].nValue / COIN}]
+        res = node.signrawtransactionwithkey(signed, [], prevtxs)
+        assert_equal((res["hex"], res["complete"]), (signed, complete))
+        assert_equal(node.combinerawtransaction([signed, signed]), signed if complete else tx.serialize_without_witness().hex())
+
+        finished = self.finished_psbt(tx, utxo)
+        res = node.finalizepsbt(finished)
+        assert_equal((res["complete"], res.get("hex")), (complete, signed if complete else None))
+        analysis = node.analyzepsbt(finished)
+        assert_equal((analysis["inputs"][0]["is_final"], analysis["next"]), (complete, "extractor" if complete else "updater"))
+        assert_equal(node.descriptorprocesspsbt(finished, [])["complete"], complete)
+
+        if partial:
+            partial = self.partial_psbt(tx, utxo, tree, public_key)
+            res = node.finalizepsbt(partial)
+            assert_equal((res["complete"], res.get("hex")), (complete, signed if complete else None))
+            assert_equal(node.analyzepsbt(partial)["next"], "finalizer" if complete else "updater")
+            assert_equal(node.descriptorprocesspsbt(partial, [])["complete"], complete)
+            # A signature with a hash type byte that is not the input's is refused while the rule
+            # applies, and is not read at all where it does not.
+            wrong = self.partial_psbt(tx, utxo, tree, public_key, sig=tx.wit.vtxinwit[0].scriptWitness.stack[0] + bytes([SIGHASH_ALL]))
+            if complete:
+                assert_raises_rpc_error(-22, ERR_SIGHASH_MISMATCH, node.descriptorprocesspsbt, wrong, [])
+            else:
+                assert_equal(node.descriptorprocesspsbt(wrong, [])["complete"], False)
+
+        if self.is_wallet_compiled():
+            w = node.get_wallet_rpc("rpcs")
+            assert_equal(w.walletprocesspsbt(finished)["complete"], complete)
+            if partial:
+                assert_equal(w.walletprocesspsbt(partial)["complete"], complete)
+            res = w.signrawtransactionwithwallet(signed)
+            assert_equal((res["hex"], res["complete"]), (signed, complete))
+
+    def test_rpcs_follow_the_chain(self):
+        self.log.info("RPCs take the rule of OP_CHECKSHRINCS from the chain, not from the witness")
+        node, old_node = self.nodes
+        if self.is_wallet_compiled():
+            for n in self.nodes:
+                n.createwallet("rpcs")
+        signer = shrincs.Signer.generate(bytes(range(201, 249)))
+        template = self.tree_for(signer.pubkey)
+        # A leaf that uses the opcode and is not the leaf the wallet makes.
+        custom = p2mr_construct([
+            ("schnorr", CScript([self.schnorr_pubkey, OP_CHECKSIG])),
+            ("shrincs", CScript([signer.pubkey, OP_CHECKSHRINCS, OP_VERIFY, OP_1])),
+        ])
+        utxos = [self.fund(tree) for tree in (template, custom)]
+        self.mine()
+        txs = [self.signed(utxo, tree, signer, shrincs.stateful_signature_size(n + 1)) for n, (utxo, tree) in enumerate(zip(utxos, (template, custom)))]
+
+        for name, tx, utxo, tree in zip(("the wallet's leaf", "another leaf"), txs, utxos, (template, custom)):
+            self.log.info(f"- {name}: complete where the rule applies, and not on the node without it")
+            self.check_rpcs(node, tx, utxo, tree, signer.pubkey, complete=True, partial=tree is template)
+            self.check_rpcs(old_node, tx, utxo, tree, signer.pubkey, complete=False, partial=tree is template)
+
+        if not self.is_wallet_compiled():
+            return
+        self.log.info("- a wallet that signs through the Schnorr leaf keeps a valid SHRINCS witness")
+        node.createwallet("schnorr_key", blank=True)
+        w = node.get_wallet_rpc("schnorr_key")
+        desc = descsum_create(f"mr({{pk({bytes_to_wif((1).to_bytes(32, 'big'))}),shrincs({signer.pubkey.hex()})}})")
+        assert_equal(w.importdescriptors([{"desc": desc, "timestamp": "now"}])[0]["success"], True)
+        signed = txs[0].serialize().hex()
+        assert_equal(w.signrawtransactionwithwallet(signed), {"hex": signed, "complete": True})
+        # It signs an input that has no witness yet through its own leaf.
+        res = w.signrawtransactionwithwallet(txs[0].serialize_without_witness().hex())
+        assert_equal(res["complete"], True)
+        assert_equal(len(node.decoderawtransaction(res["hex"])["vin"][0]["txinwitness"][0]) // 2, 64)
+
     def test_pq_off(self):
         self.log.info("With pq off, pqshrincs is off too, and the RPCs answer as Bitcoin Core v32.1")
         self.restart_node(1, extra_args=["-acceptnonstdtxn=0", "-vbparams=pq:-2:9223372036854775807"])
@@ -470,6 +580,7 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
 
         assert_equal([row["name"] for row in self.scenarios], ["payment", "payment_later_2", "payment_later_5", "payment_later_10", "payment_later_255", "recovery"])
         assert_equal(self.nodes[0].getbestblockhash(), self.nodes[1].getbestblockhash())
+        self.test_rpcs_follow_the_chain()
         self.test_pq_off()
         self.write_results()
 

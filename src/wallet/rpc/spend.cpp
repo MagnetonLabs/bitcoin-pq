@@ -146,7 +146,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     // In Phase B of pqsunset, FillPSBT reports a transaction that the mempool refuses as
     // incomplete, and finalizing does not make it complete.
     const bool filled{complete};
-    complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active, rules.shrincs_active);
     if (rules.sunset_phase == PQSunsetPhase::B) complete = complete && filled;
     if (max_vsize && complete && GetVirtualTransactionSize(CTransaction(mtx)) > *max_vsize) {
         throw refuse_too_large();
@@ -2030,7 +2030,7 @@ RPCMethod walletprocesspsbt()
     if (complete) {
         CMutableTransaction mtx;
         // Returns true if complete, which we already think it is.
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active));
+        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx, mtx, p2mr_active, rules.shrincs_active));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

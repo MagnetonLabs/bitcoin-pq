@@ -10,6 +10,7 @@
 #include <psbt.h>
 #include <streams.h>
 #include <policy/policy.h>
+#include <pqkey.h>
 #include <primitives/transaction.h>
 #include <script/descriptor.h>
 #include <script/interpreter.h>
@@ -242,7 +243,7 @@ BOOST_AUTO_TEST_CASE(signs_through_the_leaf_that_is_asked_for)
         tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
         const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{utxo, 1, false}}};
         std::map<int, bilingual_str> errors;
-        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf}, errors));
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf, .shrincs_active = true}, errors));
         const auto& witness{tx.vin[0].scriptWitness.stack};
         BOOST_REQUIRE_EQUAL(witness.size(), 3U);
         if (leaf == P2MRLeaf::SHRINCS) {
@@ -262,7 +263,7 @@ BOOST_AUTO_TEST_CASE(signs_through_the_leaf_that_is_asked_for)
         BOOST_CHECK_EQUAL(VerifyScript(tx.vin[0].scriptSig, utxo.scriptPubKey, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), checker), leaf == P2MRLeaf::SCHNORR);
         // An input that is valid is not signed again.
         const auto before{tx.vin[0].scriptWitness.stack};
-        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf}, errors));
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf, .shrincs_active = true}, errors));
         BOOST_CHECK(tx.vin[0].scriptWitness.stack == before);
     }
 }
@@ -302,7 +303,7 @@ BOOST_AUTO_TEST_CASE(signs_with_the_one_time_key_the_keeper_gives)
     tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
     const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{utxo, 1, false}}, {tx.vin[1].prevout, Coin{utxo, 1, false}}};
     std::map<int, bilingual_str> errors;
-    const SignOptions options{.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_limits = {{pubkey, 7}}};
+    const SignOptions options{.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_limits = {{pubkey, 7}}, .shrincs_active = true};
     BOOST_REQUIRE(SignTransaction(tx, &provider, coins, options, errors));
     BOOST_CHECK_EQUAL(keeper.next, 2U);
     BOOST_CHECK_EQUAL(keeper.made, 2);
@@ -331,6 +332,56 @@ BOOST_AUTO_TEST_CASE(signs_with_the_one_time_key_the_keeper_gives)
     BOOST_CHECK(refused.vin[0].scriptWitness.IsNull());
     BOOST_CHECK(refused.vin[1].scriptWitness.IsNull());
     BOOST_CHECK_EQUAL(keeper.made, 2);
+}
+
+BOOST_AUTO_TEST_CASE(a_valid_witness_is_kept_whatever_leaf_the_signer_prefers)
+{
+    // The tree {Schnorr, {SHRINCS, SLH-DSA}}, with the private keys of all three leaves.
+    FlatSigningProvider keys;
+    const auto desc{ParseOne("mr({" + PK() + ",{shrincs(" + XPRV + NODE_PATH + "/*h),slh(" + XPRV + "/360h/1h/1h/0h/*h)}})", keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+    const CTxOut utxo{COIN, scripts[0]};
+
+    CMutableTransaction unsigned_tx;
+    unsigned_tx.version = 2;
+    unsigned_tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    unsigned_tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{unsigned_tx.vin[0].prevout, Coin{utxo, 1, false}}};
+    const SignOptions schnorr{.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SCHNORR, .shrincs_active = true};
+
+    for (const auto leaf : {P2MRLeaf::SHRINCS, P2MRLeaf::SLHDSA}) {
+        CMutableTransaction tx{unsigned_tx};
+        std::map<int, bilingual_str> errors;
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = leaf, .shrincs_active = true}, errors));
+        const auto witness{tx.vin[0].scriptWitness.stack};
+        BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+        BOOST_CHECK_EQUAL(witness[0].size(), leaf == P2MRLeaf::SHRINCS ? shrincs::STATELESS_SIGNATURE_SIZE : SLHDSA_SIGNATURE_SIZE);
+        // A signer that prefers the Schnorr leaf and has its key keeps the valid witness.
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, schnorr, errors));
+        BOOST_CHECK(tx.vin[0].scriptWitness.stack == witness);
+        if (leaf != P2MRLeaf::SHRINCS) continue;
+        // Where the rule of OP_CHECKSHRINCS does not apply, the SHRINCS witness is not valid (the
+        // opcode is OP_SUCCESS129, which the standard flags refuse), and the signer signs the input
+        // again through its own leaf.
+        SignOptions off{schnorr};
+        off.shrincs_active = false;
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, off, errors));
+        BOOST_CHECK_EQUAL(tx.vin[0].scriptWitness.stack.at(0).size(), 64U);
+    }
+
+    // An input whose signature cannot be checked because the output that another input spends is
+    // not known says so, for a SHRINCS signature as for the other two kinds.
+    CMutableTransaction two{unsigned_tx};
+    two.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 1});
+    const std::map<COutPoint, Coin> both{{two.vin[0].prevout, Coin{utxo, 1, false}}, {two.vin[1].prevout, Coin{utxo, 1, false}}};
+    std::map<int, bilingual_str> errors;
+    BOOST_REQUIRE(SignTransaction(two, &provider, both, SignOptions{.p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_active = true}, errors));
+    BOOST_REQUIRE(!SignTransaction(two, &provider, {*coins.begin()}, schnorr, errors));
+    BOOST_CHECK_EQUAL(errors.at(0).original, "Unable to check the signature: an output spent by another input is not known");
+    BOOST_CHECK_EQUAL(errors.at(1).original, "Input not found or already spent");
 }
 
 BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
@@ -362,7 +413,7 @@ BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
     const auto sign{[&](const SigningProvider& signer, PartiallySignedTransaction& p, bool finalize) {
         const auto txdata{PrecomputePSBTData(p)};
         BOOST_REQUIRE(txdata);
-        return SignPSBTInput(signer, p, 0, &*txdata, {.finalize = finalize, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper});
+        return SignPSBTInput(signer, p, 0, &*txdata, {.finalize = finalize, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_active = true});
     }};
 
     // Signed without finalizing: the signature and the key's origin are in "bitcoin-pq" fields.
@@ -391,18 +442,24 @@ BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
     BOOST_CHECK_EQUAL(keeper.next, 1U);
     BOOST_CHECK(read.inputs[0].GetP2MRFields().shrincs_sigs == fields.shrincs_sigs);
 
-    // A finalizer without any key completes the input through the SHRINCS leaf.
+    // A finalizer without any key completes the input through the SHRINCS leaf, where the chain
+    // says that the rule of OP_CHECKSHRINCS applies to the next block, and only there.
     PartiallySignedTransaction finalized{read};
     BOOST_CHECK(!FinalizePSBT(finalized));
-    BOOST_REQUIRE(FinalizePSBT(finalized, /*p2mr_active=*/true));
+    BOOST_CHECK(!FinalizePSBT(finalized, /*p2mr_active=*/true, /*shrincs_active=*/false));
+    BOOST_CHECK(finalized.inputs[0].final_script_witness.IsNull());
+    BOOST_REQUIRE(FinalizePSBT(finalized, /*p2mr_active=*/true, /*shrincs_active=*/true));
     const auto& witness{finalized.inputs[0].final_script_witness.stack};
     BOOST_REQUIRE_EQUAL(witness.size(), 3U);
     BOOST_CHECK(witness[0] == sig);
     BOOST_CHECK(CScript(witness[1].begin(), witness[1].end()) == LeafOf(pubkey));
     const auto txdata{PrecomputePSBTData(finalized)};
     BOOST_REQUIRE(txdata);
-    BOOST_CHECK(PSBTInputSignedAndVerified(finalized, 0, &*txdata, /*p2mr_active=*/true));
+    BOOST_CHECK(PSBTInputSignedAndVerified(finalized, 0, &*txdata, /*p2mr_active=*/true, /*pq_sunset=*/false, /*shrincs_active=*/true));
     BOOST_CHECK_EQUAL(keeper.next, 1U);
+    // The final witness is not valid where the rule does not apply: the opcode is OP_SUCCESS129.
+    BOOST_CHECK(!PSBTInputSignedAndVerified(finalized, 0, &*txdata, /*p2mr_active=*/true, /*pq_sunset=*/false, /*shrincs_active=*/false));
+    BOOST_CHECK(!FinalizePSBT(finalized, /*p2mr_active=*/true, /*shrincs_active=*/false));
 
     //! The PSBT with the value of the signature field changed.
     const auto with_sig{[&](const auto& change) {
@@ -421,8 +478,11 @@ BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
     BOOST_CHECK(wrong_type.inputs[0].GetP2MRFields().shrincs_sigs.begin()->second.size() == sig.size() + 1);
     const auto wrong_txdata{PrecomputePSBTData(wrong_type)};
     BOOST_REQUIRE(wrong_txdata);
-    const auto wrong{SignPSBTInput(DUMMY_SIGNING_PROVIDER, wrong_type, 0, &*wrong_txdata, {.finalize = true, .p2mr_active = true})};
+    const auto wrong{SignPSBTInput(DUMMY_SIGNING_PROVIDER, wrong_type, 0, &*wrong_txdata, {.finalize = true, .p2mr_active = true, .shrincs_active = true})};
     BOOST_CHECK(!wrong.has_value() && wrong.error() == PSBTError::SIGHASH_MISMATCH);
+    // Where the rule does not apply the field is not read: the input is just not complete.
+    const auto not_read{SignPSBTInput(DUMMY_SIGNING_PROVIDER, wrong_type, 0, &*wrong_txdata, {.finalize = true, .p2mr_active = true})};
+    BOOST_CHECK(!not_read.has_value() && not_read.error() == PSBTError::INCOMPLETE);
 
     // A field whose signature does not have a size of a SHRINCS signature is not read.
     const PartiallySignedTransaction torn{with_sig([](std::vector<unsigned char>& value) { value.pop_back(); })};

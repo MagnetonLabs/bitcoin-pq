@@ -2267,6 +2267,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     const PQRules rules{rules_in ? *rules_in : GetPQRules()};
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};
     SignOptions options{.sighash_type = sighash, .p2mr_active = leaf.has_value(), .p2mr_leaf = leaf.value_or(m_p2mr_leaf)};
+    options.shrincs_active = rules.shrincs_active;
     // Stateful SHRINCS signatures only through the state, which records each one-time key as used
     // before it signs; none for a caller that asks for stateless ones.
     if (leaf == common::P2MRLeaf::SHRINCS && !shrincs_stateless) options.shrincs_keeper = m_shrincs_state.get();
@@ -2572,6 +2573,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     options.p2mr_active = leaf.has_value();
     options.p2mr_leaf = leaf.value_or(m_p2mr_leaf);
     options.shrincs_keeper = leaf == common::P2MRLeaf::SHRINCS && !shrincs_stateless ? m_shrincs_state.get() : nullptr;
+    options.shrincs_active = rules.shrincs_active;
     // While the next block is in Phase B, an input with an ECDSA or Schnorr signature is not
     // complete: the mempool and the next block refuse it.
     const bool pq_sunset{rules.sunset_phase == PQSunsetPhase::B};
@@ -2619,7 +2621,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     // Complete if every input is now signed
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, /*shrincs=*/options.p2mr_leaf == common::P2MRLeaf::SHRINCS);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, options.shrincs_active);
     }
 
     return {};

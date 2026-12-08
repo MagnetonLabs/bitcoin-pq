@@ -13,7 +13,7 @@
 #include <numeric>
 
 namespace node {
-PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, bool p2mr_active)
+PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, bool p2mr_active, bool shrincs_active)
 {
     // Go through each input and build status
     PSBTAnalysis result;
@@ -67,12 +67,12 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, bool p2mr_active)
         }
 
         // Check if it is final
-        if (!PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active)) {
+        if (!PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active, /*pq_sunset=*/false, shrincs_active)) {
             input_analysis.is_final = false;
 
             // Figure out what is missing
             SignatureData outdata;
-            const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.p2mr_active = p2mr_active}, &outdata);
+            const auto sign_result = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, &txdata, {.p2mr_active = p2mr_active, .shrincs_active = shrincs_active}, &outdata);
             bool complete = sign_result.has_value();
 
             // Things are missing
@@ -133,7 +133,7 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, bool p2mr_active)
 
             // The dummy signer has no transaction data, so it cannot check the signatures of a
             // finished P2MR input. That input was checked above and is taken as it is.
-            const bool finished_p2mr{p2mr_active && input.GetUTXO(newcoin.out) && newcoin.out.scriptPubKey.IsPayToMerkleRoot() && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active)};
+            const bool finished_p2mr{p2mr_active && input.GetUTXO(newcoin.out) && newcoin.out.scriptPubKey.IsPayToMerkleRoot() && PSBTInputSignedAndVerified(psbtx, i, &txdata, p2mr_active, /*pq_sunset=*/false, shrincs_active)};
             if (!finished_p2mr && !SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, nullptr, /*options=*/{}).has_value()) {
                 success = false;
                 break;
