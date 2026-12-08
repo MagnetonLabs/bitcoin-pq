@@ -186,8 +186,8 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
 namespace {
 /**
  * The stateful states of this process, with their instance ids and the SHRINCS keys each one signs
- * for. Lock order: the registry's mutex, then a state's m_mutex; a state never takes the
- * registry's mutex while it holds its own.
+ * for. Lock order: the registry's mutex, then a state's m_mutex; the registry's mutex is never
+ * taken while a state's m_mutex is held (see ShrincsState::m_mutex).
  */
 struct Registry {
     Mutex mutex;
@@ -207,6 +207,9 @@ constexpr std::string_view SAME_PROCESS_REASON{"another wallet loaded in this pr
 
 ShrincsState::~ShrincsState()
 {
+    // A state that never entered the registry is in none of its maps. Such a state (one loaded only
+    // to be read) may be destroyed while another state's m_mutex is held.
+    if (!m_registered) return;
     Registry& registry{GetRegistry()};
     LOCK(registry.mutex);
     registry.instances.erase(this);
@@ -220,6 +223,7 @@ ShrincsState::~ShrincsState()
 // registry's mutex only while it holds none of the states' mutexes.
 void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SAFETY_ANALYSIS
 {
+    AssertLockNotHeld(m_mutex);
     Registry& registry{GetRegistry()};
     LOCK(registry.mutex);
     if (GetMode() != Mode::STATEFUL) return;
@@ -228,6 +232,7 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
         if (state != this && id == m_instance_id) others.insert(state);
     }
     registry.instances.emplace(this, m_instance_id);
+    m_registered = true;
     for (const ShrincsPubKey& pubkey : pubkeys) {
         auto& signers{registry.signers[pubkey]};
         for (ShrincsState* state : signers) {

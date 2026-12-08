@@ -12,6 +12,7 @@
 #include <util/fs.h>
 #include <util/result.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -136,7 +137,15 @@ private:
     bool WriteLocked(bool signing) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void MaybeCrash(ShrincsCrashPoint point) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 
+    /**
+     * Lock order: the registry's mutex of shrincsstate.cpp (process-wide), then one state's
+     * m_mutex. Claim() and the destructor of a state that has claimed take the registry's mutex,
+     * so neither is called while any state's m_mutex is held; the generation record runs under
+     * m_mutex and must not call them either.
+     */
     mutable Mutex m_mutex;
+    //! Whether Claim() entered this state in the registry; set under the registry's mutex.
+    std::atomic<bool> m_registered{false};
     const fs::path m_file;
     const uint256 m_instance_id;
     uint64_t m_generation GUARDED_BY(m_mutex);
