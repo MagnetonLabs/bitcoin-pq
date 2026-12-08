@@ -166,6 +166,23 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
             assert_equal([wallet_one_time_index(wit.scriptWitness.stack[0]) for wit in tx.wit.vtxinwit], list(range(count)))
             self.check_keys(tx_hex, fee, FEE_RATE, [list(range(count))])
 
+    def test_preset_errors_in_outpoint_order(self):
+        self.log.info("A wallet without SHRINCS reports the first bad preset input in outpoint order, as v32.1 does")
+        self.nodes[0].createwallet("no_shrincs")
+        w = self.nodes[0].get_wallet_rpc("no_shrincs")
+        # Two coins of another wallet, given as external inputs without solving data.
+        coins = []
+        for _ in range(2):
+            txid = self.miner.sendtoaddress(self.miner.getnewaddress(), Decimal("0.01"))
+            vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["value"] == Decimal("0.01"))
+            coins.append({"txid": txid, "vout": vout})
+        self.generate(self.nodes[0], 1)
+        # The node compares txids in their internal byte order: the reverse of the hex.
+        coins.sort(key=lambda c: (bytes.fromhex(c["txid"])[::-1], c["vout"]))
+        low, high = coins
+        assert_raises_rpc_error(-4, f"Not solvable pre-selected input COutPoint({low['txid'][:10]}, {low['vout']})",
+                                w.send, {self.dest: Decimal("0.001")}, inputs=[high, low], add_inputs=False)
+
     def test_walletcreatefundedpsbt(self):
         # This case guards the sizing; it never failed, because walletcreatefundedpsbt sizes every
         # SHRINCS input for the stateless signature, not from the state.
@@ -198,6 +215,7 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         self.test_send_with_input_weight(input_weight)
         self.test_send_with_too_small_weight(input_weight)
         self.test_preset_order(input_weight)
+        self.test_preset_errors_in_outpoint_order()
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
         self.test_three_coins_and_two_keys()

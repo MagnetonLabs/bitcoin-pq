@@ -346,17 +346,37 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
     // transaction takes, no input is then larger than its size.
     const ShrincsSigSizer own_sizer{shrincs_sizer_of_tx ? ShrincsSigSizer{} : MakeShrincsSigSizer(wallet, &coin_control)};
     const ShrincsSigSizer& shrincs_sizer{shrincs_sizer_of_tx ? *shrincs_sizer_of_tx : own_sizer};
-    // The coins are sized in the order in which the transaction will have and sign them (the order
-    // in which they were selected; see CreateTransactionInternal), not in the order of their
-    // outpoints: the sizer gives each further coin of a SHRINCS key the next one-time key.
-    std::vector<COutPoint> selected{coin_control.ListSelected()};
-    std::stable_sort(selected.begin(), selected.end(), [&coin_control](const COutPoint& a, const COutPoint& b) {
-        const std::optional<unsigned int> a_pos{coin_control.GetSelectionPos(a)};
-        const std::optional<unsigned int> b_pos{coin_control.GetSelectionPos(b)};
-        if (a_pos && b_pos) return *a_pos < *b_pos;
-        return a_pos.has_value() && !b_pos.has_value();
-    });
-    for (const COutPoint& outpoint : selected) {
+    // The wallet's own coins are sized first, in the order in which the transaction will have and
+    // sign them (the order in which they were selected; see CreateTransactionInternal), not in the
+    // order of their outpoints: the sizer gives each further coin of a SHRINCS key the next
+    // one-time key. The loop below checks the coins in the order of their outpoints, as before.
+    struct OwnCoinSize {
+        std::unique_ptr<Descriptor> desc;
+        std::optional<common::P2MRLeaf> leaf;
+        std::optional<int64_t> weight;
+    };
+    std::map<COutPoint, OwnCoinSize> own_sizes;
+    {
+        std::vector<COutPoint> in_selection_order{coin_control.ListSelected()};
+        std::stable_sort(in_selection_order.begin(), in_selection_order.end(), [&coin_control](const COutPoint& a, const COutPoint& b) {
+            const std::optional<unsigned int> a_pos{coin_control.GetSelectionPos(a)};
+            const std::optional<unsigned int> b_pos{coin_control.GetSelectionPos(b)};
+            if (a_pos && b_pos) return *a_pos < *b_pos;
+            return a_pos.has_value() && !b_pos.has_value();
+        });
+        for (const COutPoint& outpoint : in_selection_order) {
+            const auto txo{wallet.GetTXO(outpoint)};
+            if (!txo) continue;
+            const CScript& script{txo->GetTxOut().scriptPubKey};
+            const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(script)};
+            OwnCoinSize& size{own_sizes[outpoint]};
+            size.leaf = wallet.P2MRSpendLeafFor(script, p2mr_leaf);
+            size.desc = provider ? InferDescriptor(script, *provider) : nullptr;
+            // A coin whose weight the caller gave still takes the next one-time key of its SHRINCS key.
+            if (size.desc) size.weight = MaxInputWeight(*size.desc, CTxIn{COutPoint()}, &coin_control, true, can_grind_r, size.leaf, &shrincs_sizer);
+        }
+    }
+    for (const COutPoint& outpoint : coin_control.ListSelected()) {
         int64_t input_bytes = coin_control.GetInputWeight(outpoint).value_or(-1);
         if (input_bytes != -1) {
             input_bytes = GetVirtualTransactionSize(input_bytes, 0, 0);
@@ -364,18 +384,15 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
         CTxOut txout;
         if (auto txo = wallet.GetTXO(outpoint)) {
             txout = txo->GetTxOut();
-            const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(txout.scriptPubKey)};
-            const std::optional<common::P2MRLeaf> coin_leaf{wallet.P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf)};
-            // A coin whose weight the caller gave still takes the next one-time key of its SHRINCS key.
-            const std::unique_ptr<Descriptor> desc{provider ? InferDescriptor(txout.scriptPubKey, *provider) : nullptr};
-            const std::optional<int64_t> signed_weight{desc ? MaxInputWeight(*desc, CTxIn{COutPoint()}, &coin_control, true, can_grind_r, coin_leaf, &shrincs_sizer) : std::nullopt};
+            const OwnCoinSize& own{own_sizes.at(outpoint)};
+            const std::optional<int64_t>& signed_weight{own.weight};
             if (input_bytes == -1 && signed_weight) input_bytes = GetVirtualTransactionSize(*signed_weight, 0, 0);
             // A given weight below the one that this wallet signs the coin with through its SHRINCS
             // leaf would make the signed transaction larger than its fee, and a refusal after
             // signing would cost the one-time keys it used: it is refused now, before signing.
             const std::optional<int64_t> given_weight{coin_control.GetInputWeight(outpoint)};
             if (given_weight && signed_weight && *given_weight < *signed_weight && coin_control.m_shrincs_size_from_state &&
-                SignsThroughOwnShrincsKey(wallet, *desc, coin_leaf)) {
+                SignsThroughOwnShrincsKey(wallet, *own.desc, own.leaf)) {
                 return util::Error{Untranslated(strprintf("Input %s:%u was given the weight %d, less than %d, the weight that this wallet signs it with through its SHRINCS leaf. "
                                                           "Nothing was signed and no one-time key was used; give at least %d",
                                                           outpoint.hash.ToString(), outpoint.n, *given_weight, *signed_weight, *signed_weight))};
