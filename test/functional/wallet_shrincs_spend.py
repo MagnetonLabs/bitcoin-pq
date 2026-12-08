@@ -264,6 +264,14 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.mine()
         external_vout = [o["n"] for o in self.miner.gettransaction(external_txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == external_address][0]
         bump_txid = node.get_wallet_rpc("switch_bump").sendtoaddress(dest, 0.005, fee_rate=FEE_RATE)
+        # Without the switch, the same incomplete send is returned, its own input signed with a
+        # one-time key: the check of each signed input against its sized weight refuses nothing here.
+        res = node.get_wallet_rpc(names[-1]).send({dest: 0.025}, fee_rate=FEE_RATE, inputs=[{"txid": external_txid, "vout": external_vout}],
+                                                  add_inputs=True, solving_data={"descriptors": [external_desc]})
+        assert not res["complete"]
+        signed = [i["final_scriptwitness"] for i in node.decodepsbt(res["psbt"])["inputs"] if "final_scriptwitness" in i]
+        assert_equal(len(signed), 1)
+        assert max(len(e) // 2 for e in signed[0]) < STATELESS, [len(e) // 2 for e in signed[0]]
         self.stop_node(0)
         node.assert_start_raises_init_error(["-nowallet", "-testshrincsswitch=0"], "Error: Unknown -testshrincsswitch value '0'")
         self.start_node(0, self.extra_args[0] + ["-wallet=miner", "-wallet=receiver", *[f"-wallet={name}" for name in names], "-testshrincsswitch=1"])
