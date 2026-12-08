@@ -582,6 +582,29 @@ BOOST_AUTO_TEST_CASE(largest_generation_is_terminal)
     }
 }
 
+BOOST_AUTO_TEST_CASE(failed_switch_at_largest_generation_does_not_wrap)
+{
+    // A switch to stateless-only at the last stateful generation whose file write fails, then its
+    // retry: the generation reaches the largest and stays there; it never wraps to 0.
+    constexpr uint64_t MAX{std::numeric_limits<uint64_t>::max()};
+    fs::path tmp{file};
+    tmp += ".new";
+    WriteStateFile(file, id, MAX - 2, ShrincsState::Mode::STATEFUL, "");
+    auto state{Reload(id)};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    BOOST_REQUIRE_EQUAL(state->Generation(), MAX - 1);
+    fs::create_directories(tmp);
+    state->SetStatelessOnly("imported");
+    BOOST_CHECK_EQUAL(state->Generation(), MAX);
+    fs::remove(tmp);
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    BOOST_CHECK_EQUAL(state->Generation(), MAX);
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    BOOST_CHECK_EQUAL(state->Generation(), MAX);
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
+}
+
 BOOST_AUTO_TEST_CASE(flush_that_does_not_happen_fails)
 {
 #ifndef WIN32
