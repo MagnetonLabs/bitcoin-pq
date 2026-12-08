@@ -1508,6 +1508,83 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             per_input.append([None if len(sig) == STATELESS else wallet_one_time_index(sig) for sig in sigs])
         assert_equal(per_input, [[None], [0]])
 
+    def paid(self, address, amount):
+        """A new coin of the miner's paying amount to address (not confirmed yet)."""
+        txid = self.miner.sendtoaddress(address, amount)
+        vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
+        return {"txid": txid, "vout": vout}
+
+    def test_hash_types(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "hash_types")
+        address = s.w.getnewaddress("", "p2mr")
+        spk = address_to_scriptpubkey(address).hex()
+        theirs = self.miner.getnewaddress("", "bech32m")
+
+        for sighash in ("ALL|ANYONECANPAY", "NONE|ANYONECANPAY"):
+            self.log.info(f"signrawtransactionwithwallet with {sighash}, 12 calls, the other party's sequence and the wallet's own amount (prevtxs) changed each time: no one-time key")
+            mine = self.paid(address, 1)
+            their = self.paid(theirs, 1)
+            self.mine()
+            base = tx_from_hex(node.createrawtransaction([mine, their], [{dest: 1.999}]))
+            found = []
+            for i in range(12):
+                t = tx_from_hex(base.serialize().hex())
+                t.vin[1].nSequence = 0xfffffffd - i
+                prev = [{"txid": mine["txid"], "vout": mine["vout"], "scriptPubKey": spk, "amount": 1 + i / COIN}]
+                signed = tx_from_hex(s.w.signrawtransactionwithwallet(t.serialize().hex(), prev, sighash)["hex"])
+                found.append([index for *_, index in shrincs_signatures(signed)])
+            assert_equal(found, [[None]] * 12)
+
+        self.log.info("walletprocesspsbt with each ANYONECANPAY hash type, twice, the other party's sequence changed each time: no one-time key")
+        mine = self.paid(address, 1)
+        their = self.paid(theirs, 1)
+        self.mine()
+
+        def psbt_with_sequence(seq):
+            raw = node.createrawtransaction([mine, dict(their, sequence=seq)], [{dest: 1.5}])
+            return self.miner.walletprocesspsbt(node.converttopsbt(raw), False)["psbt"]
+        found = []
+        for n, sighash in enumerate(["ALL|ANYONECANPAY", "NONE|ANYONECANPAY", "SINGLE|ANYONECANPAY"] * 2):
+            res = s.w.walletprocesspsbt(psbt_with_sequence(0xfffffff0 - n), True, sighash, True, False)
+            found.append(self.sig_indexes(s.w, res["psbt"]))
+        assert_equal(found, [[None]] * 6)
+        assert_equal(s.state()["next"], {})
+
+        self.log.info("DEFAULT and ALL sign with a one-time key; NONE, SINGLE and each ANYONECANPAY type sign statelessly, valid, at the fee rate asked")
+        coins = [self.paid(address, 0.01) for _ in range(3)]
+        self.mine()
+
+        def signed_with(coin, sighash):
+            raw = node.createrawtransaction([coin], [{dest: 0.005}])
+            funded = s.w.fundrawtransaction(raw, {"add_inputs": False, "fee_rate": FEE_RATE})["hex"]
+            return s.w.signrawtransactionwithwallet(funded, [], sighash)["hex"]
+
+        def accepted(hex_tx):
+            res = node.testmempoolaccept([hex_tx])[0]
+            assert res["allowed"], res
+            assert_greater_than_or_equal(res["fees"]["base"] * COIN, FEE_RATE * res["vsize"])
+            return res
+        for sighash, coin, index in (("DEFAULT", coins[0], 0), ("ALL", coins[1], 1)):
+            hex_tx = signed_with(coin, sighash)
+            assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(hex_tx))], [index])
+            accepted(hex_tx)
+        for sighash in ("NONE", "SINGLE", "ALL|ANYONECANPAY", "NONE|ANYONECANPAY", "SINGLE|ANYONECANPAY"):
+            hex_tx = signed_with(coins[2], sighash)
+            sigs = shrincs_signatures(tx_from_hex(hex_tx))
+            assert_equal([(len(sig), index) for _, _, sig, index in sigs], [(STATELESS + 1, None)])
+            accepted(hex_tx)
+        # Funded by walletcreatefundedpsbt (sized for the stateless signature plus one byte), signed
+        # by walletprocesspsbt with another hash type: the rate asked for is paid.
+        psbt = s.w.walletcreatefundedpsbt([coins[2]], [{dest: 0.005}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})["psbt"]
+        res = s.w.walletprocesspsbt(psbt, True, "ALL|ANYONECANPAY")
+        assert_equal(self.sig_indexes(s.w, res["psbt"]), [None])
+        rate = accepted(res["hex"])
+        self.log.info(f"  ALL|ANYONECANPAY after walletcreatefundedpsbt at {FEE_RATE} sat/vB: {rate['vsize']} vB, {rate['fees']['base'] * COIN / rate['vsize']:.3f} sat/vB paid")
+        self.extra["hash_type_stateless_rate"] = {"vsize": rate["vsize"], "fee_sat": int(rate["fees"]["base"] * COIN)}
+        assert_equal(s.state()["next"], {s.pubkey(0, 0).hex(): 2})
+
     def test_w9_psbt(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         s = Signer(self, self.nodes[0], "w9")
@@ -1663,6 +1740,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_psbt_of_another_party()
         self.test_psbt_invented_inputs()
         self.test_raw_of_another_party()
+        self.test_hash_types()
         if self.options.keypool1000:
             self.test_keypool_1000()
         self.test_w5_crash_points()

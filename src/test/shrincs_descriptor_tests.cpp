@@ -335,6 +335,59 @@ BOOST_AUTO_TEST_CASE(signs_with_the_one_time_key_the_keeper_gives)
     BOOST_CHECK_EQUAL(keeper.made, 2);
 }
 
+BOOST_AUTO_TEST_CASE(one_time_key_only_for_default_and_all)
+{
+    // A message of any other hash type leaves out fields of the unsigned transaction (the other
+    // inputs, or outputs) that the keeper counts its one-time keys by: such a signature is made
+    // statelessly, without asking the keeper, and is valid.
+    FlatSigningProvider keys;
+    const auto desc{ParseOne(PRIVATE(), keys)};
+    FlatSigningProvider provider;
+    std::vector<CScript> scripts;
+    BOOST_REQUIRE(desc->Expand(0, keys, scripts, provider));
+    desc->ExpandPrivate(0, keys, provider);
+    const CTxOut utxo{COIN, scripts[0]};
+    const ShrincsPubKey pubkey{KeyAt(0).GetPubKey()};
+
+    struct Keeper : ShrincsStateKeeper {
+        uint64_t next{0};
+        bool Reserve(const ShrincsPubKey&, const uint256&, std::optional<uint64_t>, std::optional<uint64_t>& index) override
+        {
+            index = next++;
+            return true;
+        }
+    };
+    CMutableTransaction unsigned_tx;
+    unsigned_tx.version = 2;
+    unsigned_tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    unsigned_tx.vout.emplace_back(COIN - 10000, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{unsigned_tx.vin[0].prevout, Coin{utxo, 1, false}}};
+    for (const int sighash : std::vector<int>{SIGHASH_DEFAULT, SIGHASH_ALL, SIGHASH_NONE, SIGHASH_SINGLE, SIGHASH_ALL | SIGHASH_ANYONECANPAY, SIGHASH_NONE | SIGHASH_ANYONECANPAY, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY}) {
+        BOOST_TEST_MESSAGE("hash type " << sighash);
+        const bool stateful{sighash == SIGHASH_DEFAULT || sighash == SIGHASH_ALL};
+        Keeper keeper;
+        CMutableTransaction tx{unsigned_tx};
+        std::map<int, bilingual_str> errors;
+        BOOST_REQUIRE(SignTransaction(tx, &provider, coins, SignOptions{.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_limits = {}, .shrincs_active = true}, errors));
+        BOOST_CHECK_EQUAL(keeper.next, stateful ? 1U : 0U);
+        const auto& witness{tx.vin[0].scriptWitness.stack};
+        BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+        BOOST_CHECK_EQUAL(witness[0].size(), ShrincsSignatureSize(stateful ? std::optional<uint64_t>{0} : std::nullopt) + (sighash != SIGHASH_DEFAULT));
+        BOOST_CHECK(ShrincsOneTimeIndex(witness[0]) == (stateful ? std::optional<uint64_t>{0} : std::nullopt));
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, {utxo}, /*force=*/true);
+        const MutableTransactionSignatureChecker checker{&tx, 0, utxo.nValue, txdata, MissingDataBehavior::FAIL};
+        BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, utxo.scriptPubKey, &tx.vin[0].scriptWitness, SignerScriptVerifyFlags(P2MRLeaf::SHRINCS), checker));
+        // A limit (a fee set for a one-time key) cannot be met by the stateless path.
+        if (!stateful) {
+            CMutableTransaction limited{unsigned_tx};
+            BOOST_CHECK(!SignTransaction(limited, &provider, coins, SignOptions{.sighash_type = sighash, .p2mr_active = true, .p2mr_leaf = P2MRLeaf::SHRINCS, .shrincs_keeper = &keeper, .shrincs_limits = {{pubkey, 7}}, .shrincs_active = true}, errors));
+            BOOST_CHECK(limited.vin[0].scriptWitness.IsNull());
+            BOOST_CHECK_EQUAL(keeper.next, 0U);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(a_valid_witness_is_kept_whatever_leaf_the_signer_prefers)
 {
     // The tree {Schnorr, {SHRINCS, SLH-DSA}}, with the private keys of all three leaves.

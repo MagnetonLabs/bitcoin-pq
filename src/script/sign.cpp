@@ -138,8 +138,19 @@ bool MutableTransactionSignatureCreator::CreateShrincsSig(const SigningProvider&
     // With one, the one-time key is recorded as used before the signature is made.
     std::optional<uint64_t> index;
     if (m_options.shrincs_keeper) {
-        const auto limit{m_options.shrincs_limits.find(pubkey)};
-        if (!m_options.shrincs_keeper->ReserveForInput(m_txto.vin[nIn].prevout, pubkey, *hash, limit == m_options.shrincs_limits.end() ? std::nullopt : std::optional{limit->second}, index)) return false;
+        const auto found{m_options.shrincs_limits.find(pubkey)};
+        const std::optional<uint64_t> limit{found == m_options.shrincs_limits.end() ? std::nullopt : std::optional{found->second}};
+        // A one-time key only for SIGHASH_DEFAULT and SIGHASH_ALL, whose message commits to every
+        // field of the unsigned transaction: the keeper gives a key at most once per unsigned
+        // transaction and input. Every other hash type leaves out other inputs or outputs, which
+        // another party could change to make a new transaction of the same message, and the
+        // wallet's own coin's amount through a new message of the same transaction: one key per
+        // call. Such a signature is stateless, which a limit (a fee set for a one-time key) refuses.
+        if (m_options.sighash_type == SIGHASH_DEFAULT || m_options.sighash_type == SIGHASH_ALL) {
+            if (!m_options.shrincs_keeper->ReserveForInput(m_txto.vin[nIn].prevout, pubkey, *hash, limit, index)) return false;
+        } else if (limit) {
+            return false;
+        }
     }
     std::vector<unsigned char> signature;
     if (!key.SignWithIndex(*hash, index, signature)) return false;

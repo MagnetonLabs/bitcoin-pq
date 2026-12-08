@@ -38,7 +38,8 @@ using common::P2MRLeaf;
 
 /**
  * Keeps the state of a signer's SHRINCS keys: which one-time key each stateful signature uses.
- * Without one, a signer makes stateless SHRINCS signatures only.
+ * Without one, a signer makes stateless SHRINCS signatures only. A signer asks it only for a
+ * signature of hash type SIGHASH_DEFAULT or SIGHASH_ALL; one of any other hash type is stateless.
  */
 class ShrincsStateKeeper
 {
