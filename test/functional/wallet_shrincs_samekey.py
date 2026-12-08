@@ -6,7 +6,8 @@
 
 A stateful wallet signs two inputs of one SHRINCS key with two one-time keys, one after the other,
 and the second signature is larger. The preset coin and the coin that coin selection adds are both
-sized as part of one transaction, the preset coin first. The fee then covers the signed transaction: send, walletcreatefundedpsbt and a
+sized as part of one transaction, the preset coin first, also when the caller gives the weight of
+the preset coin. The fee then covers the signed transaction: send, walletcreatefundedpsbt and a
 bumpfee that has to add a coin succeed, pay at least their fee rate, and use one one-time key per
 input.
 """
@@ -66,6 +67,13 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         w, coins = self.wallet_with_two_coins("send")
         res = w.send({self.dest: Decimal("0.015")}, fee_rate=FEE_RATE, inputs=[coins[0]], add_inputs=True)
         assert res["complete"]
+        return self.check_signed(*self.wallet_tx(w, res["txid"]), FEE_RATE)
+
+    def test_send_with_input_weight(self, input_weight):
+        self.log.info("send: the same, with the weight of the preset coin given by the caller")
+        w, coins = self.wallet_with_two_coins("send_weight")
+        res = w.send({self.dest: Decimal("0.015")}, fee_rate=FEE_RATE, inputs=[dict(coins[0], weight=input_weight)], add_inputs=True)
+        assert res["complete"]
         self.check_signed(*self.wallet_tx(w, res["txid"]), FEE_RATE)
 
     def test_walletcreatefundedpsbt(self):
@@ -91,7 +99,11 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         self.generatetoaddress(node, 110, self.miner.getnewaddress())
         self.dest = self.miner.getnewaddress()
 
-        self.test_send()
+        tx = self.test_send()
+        # The weight of the input signed with the first one-time key, as the caller would give it.
+        first = next(n for n, wit in enumerate(tx.wit.vtxinwit) if wallet_one_time_index(wit.scriptWitness.stack[0]) == 0)
+        input_weight = 4 * (32 + 4 + 4 + 1) + len(tx.wit.vtxinwit[first].serialize())
+        self.test_send_with_input_weight(input_weight)
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
 

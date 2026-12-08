@@ -176,17 +176,17 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
                                                   const bool can_grind_r, const std::optional<common::P2MRLeaf> p2mr_leaf,
                                                   const ShrincsSigSizer& shrincs_sizer)
 {
-    // If weight was provided, use that.
-    std::optional<int64_t> weight;
-    if (coin_control && (weight = coin_control->GetInputWeight(txin.prevout))) {
-        return weight.value();
-    }
-
-    // Otherwise, use the maximum satisfaction size provided by the descriptor.
+    // The maximum satisfaction size provided by the descriptor. It is computed also when the caller
+    // gave the weight: the input still takes the next one-time key of its SHRINCS key, and a later
+    // input of that key is signed with the one-time key after it.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
-    if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, wallet->P2MRSpendLeafFor(txo.scriptPubKey, p2mr_leaf), &shrincs_sizer);
+    const std::optional<int64_t> signed_weight{desc ? MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r, wallet->P2MRSpendLeafFor(txo.scriptPubKey, p2mr_leaf), &shrincs_sizer) : std::nullopt};
 
-    return {};
+    // If weight was provided, use that; otherwise the descriptor's.
+    if (coin_control) {
+        if (const std::optional<int64_t> weight{coin_control->GetInputWeight(txin.prevout)}) return weight.value();
+    }
+    return signed_weight;
 }
 
 // txouts needs to be in the order of tx.vin
@@ -340,10 +340,10 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
         CTxOut txout;
         if (auto txo = wallet.GetTXO(outpoint)) {
             txout = txo->GetTxOut();
-            if (input_bytes == -1) {
-                const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(txout.scriptPubKey)};
-                input_bytes = CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), can_grind_r, &coin_control, wallet.P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf), &shrincs_sizer);
-            }
+            const std::unique_ptr<SigningProvider> provider{wallet.GetSolvingProvider(txout.scriptPubKey)};
+            // A coin whose weight the caller gave still takes the next one-time key of its SHRINCS key.
+            const int signed_bytes{CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), can_grind_r, &coin_control, wallet.P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf), &shrincs_sizer)};
+            if (input_bytes == -1) input_bytes = signed_bytes;
             const CWalletTx& parent_tx = txo->GetWalletTx();
             if (wallet.GetTxDepthInMainChain(parent_tx) == 0) {
                 if (parent_tx.GetTx()->version == TRUC_VERSION && coin_control.m_version != TRUC_VERSION) {
