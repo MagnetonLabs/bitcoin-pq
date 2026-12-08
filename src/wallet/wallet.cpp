@@ -1777,7 +1777,6 @@ void CWallet::BlockUntilSyncedToCurrentChain() const {
     // at least with the time we entered this function).
     uint256 last_block_hash = WITH_LOCK(cs_wallet, return m_last_block_processed);
     chain().waitForNotificationsIfTipChanged(last_block_hash);
-    SyncForShrincsSigning();
 }
 
 // Note that this function doesn't distinguish between a 0-valued input,

@@ -773,8 +773,8 @@ public:
     bool HasShrincsPrivateKey(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** While this wallet signs statefully, wait until it has processed every notification queued
      *  so far: a copy's signature that is already in the mempool then reaches the chain rule
-     *  before this wallet signs. Every route that signs statefully calls this before it takes
-     *  cs_wallet (through BlockUntilSyncedToCurrentChain(), or directly). */
+     *  before this wallet signs. Every RPC that can sign statefully calls this before it takes
+     *  cs_wallet; other RPCs wait only as in v32.1 (BlockUntilSyncedToCurrentChain()). */
     void SyncForShrincsSigning() const EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
 
     /** That kind of leaf while the P2MR rules are active, except in Phase B of pqsunset, which

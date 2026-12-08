@@ -345,6 +345,7 @@ RPCMethod sendtoaddress()
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     pwallet->BlockUntilSyncedToCurrentChain();
+    pwallet->SyncForShrincsSigning();
 
     LOCK(pwallet->cs_wallet);
 
@@ -452,6 +453,7 @@ RPCMethod sendmany()
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     pwallet->BlockUntilSyncedToCurrentChain();
+    pwallet->SyncForShrincsSigning();
 
     LOCK(pwallet->cs_wallet);
 
@@ -1156,6 +1158,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     pwallet->BlockUntilSyncedToCurrentChain();
+    pwallet->SyncForShrincsSigning();
 
     LOCK(pwallet->cs_wallet);
 
@@ -1360,6 +1363,7 @@ RPCMethod send()
             // Make sure the results are valid at least up to the most recent block
             // the user could have gotten from another RPC command prior to now
             pwallet->BlockUntilSyncedToCurrentChain();
+            pwallet->SyncForShrincsSigning();
             LOCK(pwallet->cs_wallet);
 
             // The transaction is funded and signed under one reading of the rules for the next block.
@@ -1478,6 +1482,7 @@ RPCMethod sendall()
             // Make sure the results are valid at least up to the most recent block
             // the user could have gotten from another RPC command prior to now
             pwallet->BlockUntilSyncedToCurrentChain();
+            pwallet->SyncForShrincsSigning();
 
             UniValue options{request.params[4].isNull() ? UniValue::VOBJ : request.params[4]};
             InterpretFeeEstimationInstructions(/*conf_target=*/request.params[1], /*estimate_mode=*/request.params[2], /*fee_rate=*/request.params[3], options);
@@ -1771,6 +1776,7 @@ RPCMethod migratetop2mr()
             // Make sure the results are valid at least up to the most recent block
             // the user could have gotten from another RPC command prior to now
             pwallet->BlockUntilSyncedToCurrentChain();
+            pwallet->SyncForShrincsSigning();
 
             // Before anything is read from the options: without the deployment the answer of
             // this command is this one.
@@ -1995,6 +2001,7 @@ RPCMethod walletprocesspsbt()
     // Make sure the results are valid at least up to the most recent block
     // the user could have gotten from another RPC command prior to now
     wallet.BlockUntilSyncedToCurrentChain();
+    wallet.SyncForShrincsSigning();
 
     // Unserialize the transaction
     util::Result<PartiallySignedTransaction> psbt_res = DecodeBase64PSBT(request.params[0].get_str());
