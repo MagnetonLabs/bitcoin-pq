@@ -661,6 +661,45 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         assert_equal(w.walletprocesspsbt(psbt.to_base64()), first)
         assert_equal(state_file.read_bytes(), state_after)
 
+    def test_psbtbumpfee_external_shrincs_input(self):
+        self.log.info("psbtbumpfee sizes another party's SHRINCS input for a stateless signature: the bump signed again statelessly pays its fee rate")
+        node = self.nodes[0]
+        bump_rate = 6 * FEE_RATE
+        node.createwallet("bump_payer")
+        payer = node.get_wallet_rpc("bump_payer")
+        owner, master = self.wallet(node, "bump_owner", stateful=True)
+        self.fund(payer.getnewaddress("", "bech32m"), 0.01)
+        owner_address = owner.getnewaddress("", "p2mr")
+        self.fund(owner_address, 0.02)
+        self.mine()
+        coin = self.coin(owner, owner_address)
+        outpoint = (int(coin["txid"], 16), coin["vout"])
+
+        def external_signature(hex_tx):
+            tx = tx_from_hex(hex_tx)
+            (n,) = [n for n, txin in enumerate(tx.vin) if (txin.prevout.hash, txin.prevout.n) == outpoint]
+            return tx.wit.vtxinwit[n].scriptWitness.stack[0]
+
+        # The original: the owner's input, given the weight of a stateless spend, signed statefully.
+        funded = payer.walletcreatefundedpsbt([dict(coin, weight=6064)], [{self.receiver.getnewaddress("", "p2mr"): 0.025}], 0, {"add_inputs": True, "fee_rate": FEE_RATE, "replaceable": True})
+        final = node.finalizepsbt(payer.walletprocesspsbt(owner.walletprocesspsbt(funded["psbt"])["psbt"])["psbt"])
+        assert final["complete"]
+        assert_equal(wallet_one_time_index(external_signature(final["hex"])), 0)
+        original = node.sendrawtransaction(final["hex"])
+
+        # The bump, signed by a copy of the owner's keys that signs statelessly.
+        node.unloadwallet("bump_owner")
+        copy, _ = self.wallet(node, "bump_owner_copy", master=master)
+        bump = payer.psbtbumpfee(original, {"fee_rate": bump_rate})
+        final = node.finalizepsbt(payer.walletprocesspsbt(copy.walletprocesspsbt(bump["psbt"])["psbt"])["psbt"])
+        assert final["complete"]
+        assert_equal(len(external_signature(final["hex"])), STATELESS)
+        vsize = node.decoderawtransaction(final["hex"])["vsize"]
+        self.log.info(f"  bump: {vsize} vB signed, fee {round(bump['fee'] * COIN)} sat for {bump_rate} sat/vB")
+        assert_greater_than_or_equal(round(bump["fee"] * COIN), bump_rate * vsize)
+        node.sendrawtransaction(final["hex"])
+        self.mine()
+
     def run_test(self):
         self.vsizes = {}
         self.weights = {}
@@ -684,6 +723,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.test_wallet_made_keys()
         self.check_no_reuse()
         self.test_other_party_leaf_with_checkshrincs()
+        self.test_psbtbumpfee_external_shrincs_input()
 
 
 if __name__ == '__main__':

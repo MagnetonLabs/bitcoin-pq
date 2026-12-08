@@ -9,6 +9,7 @@
 #include <consensus/validation.h>
 #include <interfaces/chain.h>
 #include <policy/policy.h>
+#include <script/sign.h>
 #include <util/moneystr.h>
 #include <util/rbf.h>
 #include <util/translation.h>
@@ -213,6 +214,9 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     // Figure out if we need to compute the input weight, and do so if necessary
     PrecomputedTransactionData txdata;
     txdata.Init(*tx, std::move(spent_outputs), /* force=*/ true);
+    // While OP_CHECKSHRINCS is defined for the next block, P2MR inputs are verified too, so that
+    // the SHRINCS signatures of their witnesses are seen. Otherwise the flags are those of v32.1.
+    const script_verify_flags weight_flags{new_coin_control.m_pq_rules->shrincs_active ? ExistingWitnessScriptVerifyFlags(/*p2mr_active=*/true, /*shrincs_active=*/true) : STANDARD_SCRIPT_VERIFY_FLAGS};
     for (unsigned int i = 0; i < tx->vin.size(); ++i) {
         const CTxIn& txin = tx->vin.at(i);
         const Coin& coin = coins.at(txin.prevout);
@@ -227,7 +231,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
             SignatureWeights weights;
             TransactionSignatureChecker tx_checker(tx.get(), i, coin.out.nValue, txdata, MissingDataBehavior::FAIL);
             SignatureWeightChecker size_checker(weights, tx_checker);
-            VerifyScript(txin.scriptSig, coin.out.scriptPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, size_checker);
+            VerifyScript(txin.scriptSig, coin.out.scriptPubKey, &txin.scriptWitness, weight_flags, size_checker);
             // Add the difference between max and current to input_weight so that it represents the largest the input could be
             input_weight += weights.GetWeightDiffToMax();
             new_coin_control.SetInputWeight(txin.prevout, input_weight);

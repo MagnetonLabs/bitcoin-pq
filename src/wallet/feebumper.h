@@ -6,8 +6,10 @@
 #define BITCOIN_WALLET_FEEBUMPER_H
 
 #include <consensus/consensus.h>
+#include <crypto/shrincs.h>
 #include <script/interpreter.h>
 #include <primitives/transaction.h>
+#include <serialize.h>
 #include <wallet/types.h>
 
 #include <optional>
@@ -87,6 +89,8 @@ struct SignatureWeights
 private:
     int m_sigs_count{0};
     int64_t m_sigs_weight{0};
+    //! The weight that SHRINCS signatures can grow by.
+    int64_t m_shrincs_diff{0};
 
 public:
     void AddSigWeight(const size_t weight, const SigVersion sigversion)
@@ -106,10 +110,18 @@ public:
         }
     }
 
+    //! A SHRINCS signature of a witness. Whoever signs again may sign statelessly, with a byte of
+    //! hash type: the largest signature, as the wallet sizes its own inputs that it signs later.
+    void AddSHRINCSSig(const size_t size)
+    {
+        const size_t max_size{shrincs::STATELESS_SIGNATURE_SIZE + 1};
+        if (size < max_size) m_shrincs_diff += (GetSizeOfCompactSize(max_size) + max_size) - (GetSizeOfCompactSize(size) + size);
+    }
+
     int64_t GetWeightDiffToMax() const
     {
         // Note: the witness scaling factor is already accounted for because the count is multiplied by it.
-        return (/* max signature size=*/ 72 * m_sigs_count) - m_sigs_weight;
+        return (/* max signature size=*/ 72 * m_sigs_count) - m_sigs_weight + m_shrincs_diff;
     }
 };
 
@@ -125,6 +137,15 @@ public:
     {
         if (m_checker.CheckECDSASignature(sig, pubkey, script, sigversion)) {
             m_weights.AddSigWeight(sig.size(), sigversion);
+            return true;
+        }
+        return false;
+    }
+
+    bool CheckSHRINCSSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override
+    {
+        if (m_checker.CheckSHRINCSSignature(sig, pubkey, sigversion, execdata, serror)) {
+            m_weights.AddSHRINCSSig(sig.size());
             return true;
         }
         return false;
