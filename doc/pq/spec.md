@@ -167,7 +167,8 @@ There are eleven differences from Bitcoin Core v32.1 that do not depend on the d
     records (made or marked while it was active) still loads its state file, reconciles it with
     the database, keeps its mode and logs it; no wallet of v32.1 has such records, and a wallet
     without them writes no state file and logs no SHRINCS line (`wallet_shrincs.py`
-    `test_deployment_off_and_on`).
+    `test_deployment_off_and_on`, which also loads a state file put back alone while it is off:
+    that load makes the wallet stateless-only).
 11. Items 9 and 10 reach the RPC metadata on every network: `getopenrpcinfo` describes the field
     `shrincs_stateful` of `importdescriptors` and of the options of `createwalletdescriptor`, the
     result field `warnings` of `createwalletdescriptor` and the result field `shrincs_signing` of
