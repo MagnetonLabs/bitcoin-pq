@@ -56,7 +56,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are ten differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are eleven differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -1833,7 +1833,15 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    input of its key is sized at the one-time key after it. `send` refuses, before anything is
    signed and with no one-time key used, a given weight below the weight with which the wallet
    itself signs that input through its SHRINCS leaf ("Input TXID:N was given the weight W, less
-   than X, ..."); a weight given for any other input keeps its meaning. The wallet keeps the size that the fee was set for, computed
+   than X, ..."), also 1 WU below it, which the check after signing does not catch when both round
+   to the same virtual size. A wallet that signs through the SHRINCS leaf statelessly (one that
+   never opted in, or one that is stateless-only) refuses in the same way a weight below the size
+   of its stateless signature; without this refusal, such a `send` went out at the caller's
+   weight. The limit is the size of the largest SHRINCS leaf of the coin's tree, not necessarily
+   that of the leaf the wallet signs with: a leaf whose key the wallet does not hold is sized for
+   a stateless signature, so a coin of an imported tree with another party's SHRINCS leaf next to
+   the wallet's own is held to the stateless size. A weight given for any other input keeps its
+   meaning. The wallet keeps the size that the fee was set for, computed
    when the fee was set, and refuses a signed transaction that is larger, by any amount (an input
    sized for a one-time key and signed statelessly, because the state changed in between), with
    "The signed transaction is larger than its fee was set for (for example, ...). Nothing was
