@@ -2618,11 +2618,12 @@ std::map<COutPoint, std::set<ShrincsPubKey>> CWallet::ShrincsKeysOfOwnInputs(con
 {
     LOCK(cs_wallet);
     std::map<COutPoint, std::set<ShrincsPubKey>> keys;
+    std::set<Txid> trusted_parents;
     for (const CTxIn& txin : tx.vin) {
         // An outpoint named twice is one coin.
         if (keys.contains(txin.prevout)) continue;
+        if (!ShrincsCoinTakesOneTimeKey(txin.prevout, tx.GetHash(), trusted_parents)) continue;
         const CWalletTx* prev{GetWalletTx(txin.prevout.hash)};
-        if (!prev || txin.prevout.n >= prev->GetTx()->vout.size()) continue;
         const CScript& script{prev->GetTx()->vout[txin.prevout.n].scriptPubKey};
         int version;
         std::vector<unsigned char> program;

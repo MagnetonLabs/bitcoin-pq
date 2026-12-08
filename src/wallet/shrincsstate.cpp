@@ -683,8 +683,7 @@ bool ShrincsTxKeeper::Reserve(const ShrincsPubKey& pubkey, const uint256& sighas
 bool ShrincsTxKeeper::ReserveForInput(const COutPoint& prevout, const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
     index.reset();
-    // An input that spends no output of the wallet's own transactions, or not by one of that
-    // output's keys: the stateless path.
+    // An input that spends no coin in `own`, or not by one of that coin's keys: the stateless path.
     const auto coin{m_own.find(prevout)};
     if (coin == m_own.end() || !coin->second.contains(pubkey)) return !limit;
     return m_state.Reserve(pubkey, sighash, std::make_pair(m_txid, prevout), limit, index);

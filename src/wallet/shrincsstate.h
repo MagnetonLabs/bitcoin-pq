@@ -213,11 +213,12 @@ private:
 
 /**
  * The keeper of the SHRINCS signatures of one unsigned transaction `txid` (its scriptSigs and
- * witnesses left out): a one-time key only for an input that spends a coin in `own` (the outputs
- * of the wallet's own transactions that the transaction spends, each with its SHRINCS keys), and
- * by one of that coin's keys, at most once per key and input (ShrincsState::Reserve()). Any other
- * signature is stateless: an input that spends an output the wallet does not know, as a PSBT of
- * another party may hold, uses no one-time key, also with a key of the wallet.
+ * witnesses left out): a one-time key only for an input that spends a coin in `own` (the coins
+ * that the transaction spends and that the wallet could select as safe, each with its SHRINCS keys:
+ * CWallet::ShrincsKeysOfOwnInputs), and by one of that coin's keys, at most once per key and input
+ * (ShrincsState::Reserve()). Any other signature is stateless: an input that spends an output the
+ * wallet does not know, as a PSBT of another party may hold, or an output of an unconfirmed
+ * payment of another party, uses no one-time key, also with a key of the wallet.
  */
 class ShrincsTxKeeper final : public ShrincsStateKeeper
 {

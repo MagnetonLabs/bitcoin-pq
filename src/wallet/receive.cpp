@@ -242,6 +242,25 @@ bool CachedTxIsTrusted(const CWallet& wallet, const CWalletTx& wtx)
     return CachedTxIsTrusted(wallet, wtx, trusted_parents);
 }
 
+// A member of CWallet defined here, beside CachedTxIsTrusted: wallet/receive includes
+// wallet/wallet, so wallet.cpp does not include wallet/receive.
+bool CWallet::ShrincsCoinTakesOneTimeKey(const COutPoint& outpoint, const std::optional<Txid>& signing, std::set<Txid>& trusted_parents) const
+{
+    AssertLockHeld(cs_wallet);
+    const CWalletTx* prev{GetWalletTx(outpoint.hash)};
+    if (!prev || outpoint.n >= prev->GetTx()->vout.size()) return false;
+    // Another party can pay this wallet's address many outputs in one transaction and replace it,
+    // or leave it unconfirmed: none of them is a coin of the wallet, and each would use a one-time key.
+    if (!CachedTxIsTrusted(*this, *prev, trusted_parents)) return false;
+    const auto [first, last]{mapTxSpends.equal_range(outpoint)};
+    for (auto it{first}; it != last; ++it) {
+        if (signing && it->second == *signing) continue;
+        const CWalletTx* spender{GetWalletTx(it->second)};
+        if (spender && spender->isConfirmed()) return false;
+    }
+    return true;
+}
+
 Balance GetBalance(const CWallet& wallet, const int min_depth, bool avoid_reuse, bool include_nonmempool)
 {
     Balance ret;

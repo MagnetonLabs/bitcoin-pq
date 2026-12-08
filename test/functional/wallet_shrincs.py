@@ -1517,9 +1517,9 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             per_input.append([None if len(sig) == STATELESS else wallet_one_time_index(sig) for sig in sigs])
         assert_equal(per_input, [[None], [0]])
 
-    def paid(self, address, amount):
+    def paid(self, address, amount, **options):
         """A new coin of the miner's paying amount to address (not confirmed yet)."""
-        txid = self.miner.sendtoaddress(address, amount)
+        txid = self.miner.sendtoaddress(address, amount, **options)
         vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
         return {"txid": txid, "vout": vout}
 
@@ -1593,6 +1593,77 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.log.info(f"  ALL|ANYONECANPAY after walletcreatefundedpsbt at {FEE_RATE} sat/vB: {rate['vsize']} vB, {rate['fees']['base'] * COIN / rate['vsize']:.3f} sat/vB paid")
         self.extra["hash_type_stateless_rate"] = {"vsize": rate["vsize"], "fee_sat": int(rate["fees"]["base"] * COIN)}
         assert_equal(s.state()["next"], {s.pubkey(0, 0).hex(): 2})
+
+    def test_coins_that_take_a_key(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "safe_coins")
+        address = s.w.getnewaddress("", "p2mr")
+        spk = address_to_scriptpubkey(address)
+        key = s.pubkey(0, 0).hex()
+
+        def signed(outpoints, amount):
+            res = s.w.walletprocesspsbt(node.createpsbt(outpoints, [{dest: amount}]), True, "DEFAULT", True, False)
+            return self.sig_indexes(s.w, res["psbt"])
+
+        self.log.info("A fan-out of another party to the wallet's address, replaced before it confirmed: its 8 outputs are signed statelessly")
+        fanout_count = 8
+        funding = max(self.miner.listunspent(), key=lambda u: u["amount"])
+        funding_value = int(funding["amount"] * COIN)
+        fanout = CTransaction()
+        fanout.vin = [CTxIn(COutPoint(int(funding["txid"], 16), funding["vout"]), nSequence=0xfffffffd)]
+        fanout.vout = [CTxOut(100_000, spk) for _ in range(fanout_count)]
+        fanout.vout.append(CTxOut(funding_value - fanout_count * 100_000 - 100_000, address_to_scriptpubkey(self.miner.getrawchangeaddress())))
+        fanout_txid = node.sendrawtransaction(self.miner.signrawtransactionwithwallet(fanout.serialize().hex())["hex"])
+        replacement = CTransaction()
+        replacement.vin = [CTxIn(COutPoint(int(funding["txid"], 16), funding["vout"]), nSequence=0xfffffffd)]
+        replacement.vout = [CTxOut(funding_value - 200_000, address_to_scriptpubkey(self.miner.getnewaddress()))]
+        node.sendrawtransaction(self.miner.signrawtransactionwithwallet(replacement.serialize().hex())["hex"])
+        assert fanout_txid not in node.getrawmempool()
+        replaced_outputs = [{"txid": fanout_txid, "vout": n} for n in range(fanout_count)]
+        assert_equal(signed(replaced_outputs, 0.002), [None] * fanout_count)
+        self.mine()
+        assert_equal(s.w.gettransaction(fanout_txid)["confirmations"], -1)
+        assert_equal(signed(replaced_outputs, 0.003), [None] * fanout_count)
+        assert_equal(s.state()["next"], {})
+
+        self.log.info("A payment of another party still in the mempool: signed statelessly, also by send with include_unsafe, at the fee rate asked")
+        # Its fee rate is above the one asked for below: the payment pays for itself only.
+        unconfirmed = self.paid(address, 0.01, fee_rate=2 * FEE_RATE)
+        assert_equal(signed([unconfirmed], 0.005), [None])
+        res = s.w.send(outputs=[{dest: 0.005}], inputs=[unconfirmed], add_inputs=False, include_unsafe=True, fee_rate=FEE_RATE)
+        wtx = s.w.gettransaction(res["txid"])
+        vsize = node.decoderawtransaction(wtx["hex"])["vsize"]
+        assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(wtx["hex"]))], [None])
+        assert_greater_than_or_equal(round(-wtx["fee"] * COIN), FEE_RATE * vsize)
+        assert_greater_than_or_equal(FEE_RATE * (vsize + 1), round(-wtx["fee"] * COIN))
+        assert_equal(s.state()["next"], {})
+
+        self.log.info("A confirmed coin takes a one-time key")
+        confirmed = self.paid(address, 0.01)
+        self.mine()
+        assert_equal(signed([confirmed], 0.004), [0])
+
+        self.log.info("The wallet's own change still in the mempool takes a one-time key")
+        res = s.w.send(outputs=[{dest: 0.002}], inputs=[confirmed], add_inputs=False, change_position=1, fee_rate=FEE_RATE)
+        spend = res["txid"]
+        assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(s.w.gettransaction(spend)["hex"]))], [1])
+        change = {"txid": spend, "vout": 1}
+        assert s.w.getaddressinfo(s.w.gettransaction(spend, True, True)["decoded"]["vout"][1]["scriptPubKey"]["address"])["ischange"]
+        assert_equal(signed([change], 0.001), [0])
+
+        self.log.info("A coin spent by a transaction in the mempool takes a one-time key (it can be replaced); psbtbumpfee and walletprocesspsbt take the next one")
+        assert_equal(signed([confirmed], 0.003), [2])
+        bumped = s.w.psbtbumpfee(spend, {"fee_rate": 2 * FEE_RATE})["psbt"]
+        res = s.w.walletprocesspsbt(bumped)
+        assert res["complete"]
+        assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(res["hex"]))], [3])
+
+        self.log.info("A coin spent by a confirmed transaction is signed statelessly")
+        self.mine()
+        assert_equal(s.w.gettransaction(spend)["confirmations"], 1)
+        assert_equal(signed([confirmed], 0.0025), [None])
+        assert_equal(s.state()["next"][key], 4)
 
     def test_w9_psbt(self):
         dest = self.receiver.getnewaddress("", "p2mr")
@@ -1750,6 +1821,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_psbt_invented_inputs()
         self.test_raw_of_another_party()
         self.test_hash_types()
+        self.test_coins_that_take_a_key()
         if self.options.keypool1000:
             self.test_keypool_1000()
         self.test_w5_crash_points()

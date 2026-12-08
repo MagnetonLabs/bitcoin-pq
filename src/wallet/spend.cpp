@@ -80,8 +80,10 @@ static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::
         // of the SHRINCS leaf, and sized so (P2MRLeafForTree, as the signer decides).
         const std::optional<common::P2MRLeaf> p2mr_leaf{p2mr_leaf_chosen ? std::optional{P2MRLeafForTree(*p2mr_leaf_chosen, desc.MaxP2MRSatisfactionWeight(common::P2MRLeaf::SHRINCS).has_value())} : std::nullopt};
         if (p2mr_leaf == common::P2MRLeaf::SHRINCS && shrincs_sizer) {
-            // The size of a SHRINCS signature depends on the one-time key it uses.
-            sat_weight = desc.P2MRShrincsSatisfactionWeight(*shrincs_sizer);
+            // The size of a SHRINCS signature depends on the one-time key it uses, and on whether
+            // the coin takes one.
+            const COutPoint coin{txin ? txin->prevout : COutPoint{}};
+            sat_weight = desc.P2MRShrincsSatisfactionWeight([&](const ShrincsPubKey& pubkey) { return (*shrincs_sizer)(pubkey, coin); });
         } else if (p2mr_leaf) {
             sat_weight = desc.MaxP2MRSatisfactionWeight(*p2mr_leaf);
         }
@@ -135,12 +137,16 @@ ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* c
     const bool from_state{coin_control && coin_control->m_shrincs_size_from_state};
     // A transaction that is signed statelessly is sized so, also if the wallet has a state.
     ShrincsState* state{from_state && !coin_control->m_shrincs_stateless ? wallet.GetShrincsState() : nullptr};
-    return [&wallet, from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey) mutable -> size_t {
+    return [&wallet, from_state, state, used = std::map<ShrincsPubKey, uint64_t>{}](const ShrincsPubKey& pubkey, const COutPoint& coin) mutable -> size_t {
         // A transaction signed under the same lock is signed by this wallet with SIGHASH_DEFAULT:
         // no hash type byte. One signed later may be signed with another hash type: one byte more.
         if (!from_state) return ShrincsSignatureSize(std::nullopt) + 1;
         // A key whose private key this wallet does not hold is signed elsewhere, later.
         if (!WITH_LOCK(wallet.cs_wallet, return wallet.HasShrincsPrivateKey(pubkey))) return ShrincsSignatureSize(std::nullopt) + 1;
+        // The signer gives a one-time key only to a coin that the wallet could select as safe
+        // (ShrincsKeysOfOwnInputs); it signs any other coin statelessly, with no key used.
+        std::set<Txid> trusted_parents;
+        if (!WITH_LOCK(wallet.cs_wallet, return wallet.ShrincsCoinTakesOneTimeKey(coin, std::nullopt, trusted_parents))) return ShrincsSignatureSize(std::nullopt);
         const uint64_t earlier{used[pubkey]++};
         // The key is checked against the other stateful wallets of this process before its size is
         // read: a match found only when it signs would make the signature stateless, and larger.
@@ -373,7 +379,9 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
             size.leaf = wallet.P2MRSpendLeafFor(script, p2mr_leaf);
             size.desc = provider ? InferDescriptor(script, *provider) : nullptr;
             // A coin whose weight the caller gave still takes the next one-time key of its SHRINCS key.
-            if (size.desc) size.weight = MaxInputWeight(*size.desc, CTxIn{COutPoint()}, &coin_control, true, can_grind_r, size.leaf, &shrincs_sizer);
+            // The input is sized without its outpoint, as before (UseMaxSig); its SHRINCS signature for this coin.
+            const ShrincsSigSizer coin_sizer{[&shrincs_sizer, &outpoint](const ShrincsPubKey& pubkey, const COutPoint&) { return shrincs_sizer(pubkey, outpoint); }};
+            if (size.desc) size.weight = MaxInputWeight(*size.desc, CTxIn{COutPoint()}, &coin_control, true, can_grind_r, size.leaf, &coin_sizer);
         }
     }
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
@@ -581,7 +589,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
         std::unique_ptr<SigningProvider> provider = wallet.GetSolvingProvider(output.scriptPubKey);
 
-        int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl, wallet.P2MRSpendLeafFor(output.scriptPubKey, p2mr_leaf), &shrincs_sizer);
+        int input_bytes = CalculateMaximumSignedInputSize(output, outpoint, provider.get(), can_grind_r, coinControl, wallet.P2MRSpendLeafFor(output.scriptPubKey, p2mr_leaf), &shrincs_sizer);
         // Because CalculateMaximumSignedInputSize infers a solvable descriptor to get the satisfaction size,
         // it is safe to assume that this input is solvable if input_bytes is greater than -1.
         bool solvable = input_bytes > -1;

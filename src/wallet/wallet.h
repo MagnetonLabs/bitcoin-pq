@@ -759,9 +759,17 @@ public:
     bool ShrincsOptInTooLate() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Whether `pubkey` is a SHRINCS key of one of this wallet's descriptors.
     bool IsMineShrincsKey(const ShrincsPubKey& pubkey) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** The SHRINCS keys of the P2MR outputs of the wallet's own transactions that `tx` spends, each
-     *  with the number of such outputs: the keys that may sign `tx` with a one-time key, and how
-     *  often (ShrincsTxKeeper). */
+    /** Whether an input spending `outpoint` may take a one-time key: the output is a coin that the
+     *  wallet could select as safe now. Its transaction is confirmed in the active chain, or is in
+     *  the mempool and trusted (CachedTxIsTrusted), so it is not conflicted, abandoned or
+     *  replaced; and no confirmed transaction other than `signing` spends the output. A spend that
+     *  is only in the mempool can still be replaced (bumpfee) and does not count.
+     *  `trusted_parents` is the cache of CachedTxIsTrusted. */
+    bool ShrincsCoinTakesOneTimeKey(const COutPoint& outpoint, const std::optional<Txid>& signing, std::set<Txid>& trusted_parents) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** The SHRINCS keys of the P2MR outputs of the wallet's own transactions that `tx` spends and
+     *  that may take a one-time key (ShrincsCoinTakesOneTimeKey): the keys that may sign `tx` with
+     *  a one-time key, and for which inputs (ShrincsTxKeeper). Every other input is signed
+     *  statelessly. */
     std::map<COutPoint, std::set<ShrincsPubKey>> ShrincsKeysOfOwnInputs(const CTransaction& tx) const;
     /** The chain rule: a stateful signature of a key of this wallet, with a one-time key that the
      *  state would still give out, makes the wallet stateless-only. */

@@ -27,16 +27,18 @@ namespace wallet {
  *                  (BIP 360) output (CWallet::P2MRSpendLeaf). With none, a P2MR output is one that
  *                  cannot be spent. */
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* pwallet, const CCoinControl* coin_control, std::optional<common::P2MRLeaf> p2mr_leaf = std::nullopt);
-/** The size of a SHRINCS signature of a key, for a fee estimate. Each call counts as one more
- *  signature of the key. */
-using ShrincsSigSizer = std::function<size_t(const ShrincsPubKey&)>;
+/** The size of the SHRINCS signature of a key for the input that spends a coin, for a fee
+ *  estimate. Each call for a coin that takes a one-time key counts as one more signature of the
+ *  key. */
+using ShrincsSigSizer = std::function<size_t(const ShrincsPubKey&, const COutPoint&)>;
 /** @param shrincs_sizer For the SHRINCS leaf: the size of the signature. Without it, that of the
  *                      stateless path, the largest one. */
 int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, const SigningProvider* pwallet, bool can_grind_r, const CCoinControl* coin_control, std::optional<common::P2MRLeaf> p2mr_leaf = std::nullopt, const ShrincsSigSizer* shrincs_sizer = nullptr);
 /** The sizer for the SHRINCS inputs of one transaction, or of the coins of one coin selection:
  *  from the wallet's state if coin_control says the transaction is signed under the same lock
  *  (CCoinControl::m_shrincs_size_from_state) and the wallet has a state, with each further
- *  signature of a key one one-time key later; otherwise the stateless path. */
+ *  signature of a key one one-time key later; otherwise, and for a coin that cannot take a one-time
+ *  key (CWallet::ShrincsCoinTakesOneTimeKey), the stateless path. */
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control);
 //! The refusal when a signed transaction with SHRINCS inputs is larger than its fee was set for.
 extern const char* const SHRINCS_SIGNED_TOO_LARGE;
