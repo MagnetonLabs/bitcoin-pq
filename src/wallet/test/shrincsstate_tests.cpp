@@ -1324,29 +1324,51 @@ BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
 
 BOOST_AUTO_TEST_CASE(unreadable_record_without_shrincs_keys_writes_nothing)
 {
-    // A wallet without SHRINCS keys and without a state file, whose SHRINCS records cannot be
-    // read (as when the database cannot open a cursor): nothing can sign through a SHRINCS leaf,
-    // and nothing is written beside the database or into it.
-    auto wallet{CreateSQLiteWallet("plain")};
-    BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Write(DBKeys::SHRINCS_GENERATION, uint8_t{0xfd}));
-    const fs::path file{ShrincsState::FileFor(fs::PathFromString(wallet->GetDatabase().Filename()))};
-    TestUnloadWallet(std::move(wallet));
-    wallet = LoadSQLiteWallet("plain");
-    BOOST_CHECK(!fs::exists(file));
-    BOOST_CHECK(wallet->GetShrincsState() == nullptr);
-    BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsStatelessOnly().value() == std::nullopt);
-    // An opt-in is refused while the record cannot be read, which it would overwrite.
-    {
-        LOCK(wallet->cs_wallet);
-        const auto res{wallet->MakeShrincsStateful()};
-        BOOST_CHECK(!res);
-        if (!res) BOOST_CHECK_MESSAGE(util::ErrorString(res).original.find("cannot be read") != std::string::npos, util::ErrorString(res).original);
+    // A wallet without SHRINCS keys and without a state file, one of whose SHRINCS records cannot
+    // be read (as when the database cannot open a cursor): nothing can sign through a SHRINCS leaf,
+    // and nothing is written beside the database or into it. Each of the three records in turn.
+    const std::vector<std::pair<std::string, std::string>> records{
+        {DBKeys::SHRINCS_INSTANCE, "A SHRINCS record of this wallet cannot be read"},
+        {DBKeys::SHRINCS_GENERATION, "A SHRINCS record of this wallet cannot be read"},
+        {DBKeys::SHRINCS_STATELESS_ONLY, "shrincs_stateful is refused: the SHRINCS stateless-only record in the wallet database cannot be read"},
+    };
+    for (const auto& [key, refusal] : records) {
+        BOOST_TEST_MESSAGE("damaged record: " << key);
+        auto wallet{CreateSQLiteWallet("plain_" + key)};
+        BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Write(key, uint8_t{0xfd}));
+        const fs::path file{ShrincsState::FileFor(fs::PathFromString(wallet->GetDatabase().Filename()))};
+        TestUnloadWallet(std::move(wallet));
+        wallet = LoadSQLiteWallet("plain_" + key);
+        BOOST_CHECK(!fs::exists(file));
+        BOOST_CHECK(wallet->GetShrincsState() == nullptr);
+        // An opt-in is refused while the record cannot be read, which it would overwrite; the
+        // error says what the user can do.
+        {
+            LOCK(wallet->cs_wallet);
+            const auto res{wallet->MakeShrincsStateful()};
+            BOOST_CHECK(!res);
+            if (!res) BOOST_CHECK_MESSAGE(util::ErrorString(res).original.starts_with(refusal), util::ErrorString(res).original);
+            if (!res && key != DBKeys::SHRINCS_STATELESS_ONLY) {
+                BOOST_CHECK_EQUAL(util::ErrorString(res).original, "A SHRINCS record of this wallet cannot be read; this wallet signs with the stateless path only. Its coins can still be spent; to sign statefully, send them to a new wallet that opts in with shrincs_stateful");
+            }
+        }
+        // Every record as it was: the damaged one byte for byte, the others still absent.
+        {
+            const auto batch{wallet->GetDatabase().MakeBatch()};
+            uint8_t first{0};
+            BOOST_CHECK(batch->Read(key, first));
+            BOOST_CHECK_EQUAL(first, 0xfd);
+        }
+        {
+            WalletBatch batch{wallet->GetDatabase()};
+            if (key != DBKeys::SHRINCS_INSTANCE) BOOST_CHECK(batch.ReadShrincsInstance().value() == std::nullopt);
+            if (key != DBKeys::SHRINCS_GENERATION) BOOST_CHECK(batch.ReadShrincsGeneration().value() == std::nullopt);
+            if (key != DBKeys::SHRINCS_STATELESS_ONLY) BOOST_CHECK(batch.ReadShrincsStatelessOnly().value() == std::nullopt);
+        }
+        BOOST_CHECK(!fs::exists(file));
+        BOOST_CHECK(wallet->GetShrincsState() == nullptr);
+        TestUnloadWallet(std::move(wallet));
     }
-    BOOST_CHECK(!WalletBatch{wallet->GetDatabase()}.ReadShrincsGeneration());
-    BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsInstance().value() == std::nullopt);
-    BOOST_CHECK(!fs::exists(file));
-    BOOST_CHECK(wallet->GetShrincsState() == nullptr);
-    TestUnloadWallet(std::move(wallet));
 }
 
 BOOST_AUTO_TEST_CASE(restore_mark_is_in_the_copied_database)

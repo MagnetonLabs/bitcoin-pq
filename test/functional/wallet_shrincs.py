@@ -944,13 +944,19 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
 
     def test_signature_seen_before_each_signing_call(self):
         dest = self.receiver.getnewaddress("", "p2mr")
-        for call in ("sendtoaddress", "sendmany", "send", "walletprocesspsbt", "signrawtransactionwithwallet"):
+        for call in ("sendtoaddress", "sendmany", "send", "walletprocesspsbt", "signrawtransactionwithwallet", "bumpfee"):
             self.log.info(f"A copy's signature reaches this node just before {call} signs: stateless-only, no reuse")
             name = f"seen_{call}"
             s = Signer(self, self.nodes[0], name)
             self.fund_many(s.w.getnewaddress("", "p2mr"), 3)
             self.mine()
             self.sync_blocks()
+            bumped = None
+            if call == "bumpfee":
+                # The transaction to bump, signed (one-time key 0) before the copy is taken: the
+                # copy has it, and signs its own spend with one-time key 1.
+                bumped = s.w.send(outputs=[{dest: 0.005}], inputs=[self.coin(s.w)], add_inputs=False, fee_rate=FEE_RATE)["txid"]
+                self.sync_mempools()
             self.nodes[0].unloadwallet(name)
             shutil.copytree(s.wallet_dir(), Signer.dir_of(self.nodes[1], name + "_copy"))
             self.nodes[0].loadwallet(name)
@@ -977,12 +983,15 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
                 txid = s.w.send(outputs=[{dest: 0.005}], inputs=[y], add_inputs=False, fee_rate=FEE_RATE)["txid"]
             elif call == "walletprocesspsbt":
                 txid = self.nodes[0].sendrawtransaction(s.w.walletprocesspsbt(unsigned)["hex"])
-            else:
+            elif call == "signrawtransactionwithwallet":
                 txid = self.nodes[0].sendrawtransaction(s.w.signrawtransactionwithwallet(unsigned)["hex"])
+            else:
+                txid = s.w.bumpfee(bumped, {"fee_rate": 2 * FEE_RATE})["txid"]
             assert_equal(len(self.oracle.reuses), reuses_before)
             self.mine()
             self.sync_blocks()
-            assert_equal(set(self.measure("fix", f"seen_before_{call}", s.w, txid)["path"]), {"stateless"})
+            rate = 2 * FEE_RATE if call == "bumpfee" else FEE_RATE
+            assert_equal(set(self.measure("fix", f"seen_before_{call}", s.w, txid, rate=rate)["path"]), {"stateless"})
 
     def test_locked_sendall(self):
         dest = self.receiver.getnewaddress("", "p2mr")

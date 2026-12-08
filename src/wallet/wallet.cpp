@@ -2545,10 +2545,13 @@ util::Result<void> CWallet::MakeShrincsStateful()
         return LoadShrincsState();
     }
     // A SHRINCS record that is there but cannot be read is left as it is: no opt-in overwrites it.
+    // (A stateless-only record that cannot be read is refused above already; its clause here is a
+    // second guard.)
     {
         WalletBatch batch{GetDatabase()};
         if (!batch.ReadShrincsInstance() || !batch.ReadShrincsGeneration() || !batch.ReadShrincsStatelessOnly()) {
-            return util::Error{Untranslated("A SHRINCS record of this wallet cannot be read; this wallet signs with the stateless path only")};
+            return util::Error{Untranslated("A SHRINCS record of this wallet cannot be read; this wallet signs with the stateless path only. "
+                                            "Its coins can still be spent; to sign statefully, send them to a new wallet that opts in with shrincs_stateful")};
         }
     }
     // The id goes to the database first. A process that stops before the state file is written
