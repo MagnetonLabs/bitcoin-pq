@@ -1497,7 +1497,8 @@ regtest while `pq` is scheduled and not active yet: `pqshrincs` is listed with t
 deployment, so `getdeploymentinfo` can call it active and `getblocktemplate` list it in `rules`
 (when it locks in first, or is always active) while its rules are not enforced, because they apply
 only while `pq` is active too. `pqsunset`, whose phases also need `pq` (Part 4), is listed the
-same way. The `script_flags` of `getdeploymentinfo` are what a block is checked with. On regtest
+same way. The `script_flags` of `getdeploymentinfo` are the flags that the given block (the tip by
+default) was checked with, while `active` is the state for the block after it. On regtest
 with `pq` scheduled or scheduled to fail and no `-vbparams=pqshrincs:...`, they do not list
 `pqshrincs`.
 
