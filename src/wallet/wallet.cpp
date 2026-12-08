@@ -2564,7 +2564,8 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
     LOCK(cs_wallet);
     // What is done with inputs that spend P2MR outputs is not for the caller to say: the chain
     // says whether the rules are active, and the wallet which kind of leaf it spends through (in
-    // Phase B of pqsunset the SLH-DSA leaf).
+    // Phase B of pqsunset the SHRINCS leaf while pqshrincs is active, else the SLH-DSA leaf; each
+    // input then through the leaf its own tree and keys allow, P2MRLeafForTree).
     common::PSBTFillOptions options{caller_options};
     const PQRules rules{rules_in ? *rules_in : GetPQRules()};
     const std::optional<common::P2MRLeaf> leaf{P2MRSpendLeaf(rules)};

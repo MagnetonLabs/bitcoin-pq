@@ -169,8 +169,9 @@ WalletDescriptor GenerateWalletDescriptor(const CExtPubKey& master_key, const Ou
 WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool internal, std::vector<CKey>& keys, bool shrincs = false);
 
 /** Whether the pqshrincs deployment can be active on this chain at all: false where it is set to
- *  never activate (main, testnet3, testnet4 and signet, and regtest unless -vbparams says
- *  otherwise). Where it cannot, the wallet writes nothing about SHRINCS keys. */
+ *  never activate (main, testnet3, testnet4 and signet, and regtest where it is never active:
+ *  with -vbparams=pqshrincs:-2:..., or with pq not always active and no -vbparams=pqshrincs:...).
+ *  Where it cannot, the wallet writes nothing about SHRINCS keys. */
 bool ShrincsCanBeActive();
 } // namespace wallet
 
