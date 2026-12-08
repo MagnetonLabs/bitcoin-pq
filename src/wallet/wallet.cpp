@@ -494,6 +494,9 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     std::shared_ptr<CWallet> wallet;
     bool wallet_file_copied = false;
     bool created_parent_dir = false;
+    // Whether this attempt has tried to write the SHRINCS state file, and whether it wrote it.
+    bool shrincs_file_tried = false;
+    bool shrincs_file_written = false;
 
     try {
         if (!fs::exists(backup_file)) {
@@ -534,8 +537,12 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // in its database when it loads). The state file is on the disk before the copy starts,
         // so that a stop at any point leaves no restored wallet without it. Where pqshrincs
         // cannot be active, nothing is written.
-        if (ShrincsCanBeActive() && !ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
-            throw std::runtime_error("cannot write the SHRINCS state file");
+        if (ShrincsCanBeActive()) {
+            shrincs_file_tried = true;
+            if (!ShrincsState::WriteStatelessOnly(ShrincsState::FileFor(wallet_file), "the wallet was restored from a backup")) {
+                throw std::runtime_error("cannot write the SHRINCS state file");
+            }
+            shrincs_file_written = true;
         }
         MaybeCrashInRestore(*context.args);
         fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
@@ -552,14 +559,24 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
 
     // Remove created wallet path only when loading fails
     if (load_after_restore && !wallet) {
-        if (wallet_file_copied) fs::remove(wallet_file);
-        if (ShrincsCanBeActive()) fs::remove(ShrincsState::FileFor(wallet_file));
+        // A cleanup that fails is reported after the first error.
+        const auto remove{[&](const fs::path& path) {
+            std::error_code ec;
+            fs::remove(path, ec);
+            if (ec) error += Untranslated(strprintf("\nCannot remove %s: %s", fs::PathToString(path), ec.message()));
+        }};
+        if (wallet_file_copied) remove(wallet_file);
+        // The SHRINCS files of this attempt: its temporary file (a failed write can leave it) and
+        // the state file it wrote.
+        if (shrincs_file_tried) {
+            fs::path tmp{ShrincsState::FileFor(wallet_file)};
+            tmp += ".new";
+            remove(tmp);
+        }
+        if (shrincs_file_written) remove(ShrincsState::FileFor(wallet_file));
         // Clean up the parent directory if we created it during restoration.
         // As we have created it, it must be empty after deleting the wallet file.
-        if (created_parent_dir) {
-            Assume(fs::is_empty(wallet_path));
-            fs::remove(wallet_path);
-        }
+        if (created_parent_dir) remove(wallet_path);
     }
 
     return wallet;

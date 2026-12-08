@@ -859,6 +859,34 @@ BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
     TestUnloadWallet(std::move(wallet));
 }
 
+BOOST_AUTO_TEST_CASE(failed_restore_cleans_up)
+{
+    auto wallet{CreateSQLiteWallet("source")};
+    const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
+    BOOST_REQUIRE(wallet->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(wallet));
+
+    // The directory of the restored wallet exists, and where its state file goes there is a
+    // directory that is not empty: the temporary state file is written, and cannot be renamed.
+    const fs::path wallet_path{GetWalletDir() / "restored"};
+    const fs::path state_file{ShrincsState::FileFor(wallet_path / "wallet.dat")};
+    fs::path tmp{state_file};
+    tmp += ".new";
+    fs::create_directories(state_file / "inside");
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    std::shared_ptr<CWallet> restored;
+    BOOST_CHECK_NO_THROW(restored = RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings));
+    BOOST_CHECK(!restored);
+    // The first error is the one reported; this attempt's temporary file is gone, and what it did
+    // not make is left.
+    BOOST_CHECK_MESSAGE(error.original.starts_with("Unexpected exception: cannot write the SHRINCS state file"), error.original);
+    BOOST_CHECK(!fs::exists(tmp));
+    BOOST_CHECK(!fs::exists(wallet_path / "wallet.dat"));
+    BOOST_CHECK(fs::is_directory(state_file / "inside"));
+}
+
 BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)
 {
     // Each of the three SHRINCS records of the database, present but damaged, beside a state file

@@ -2060,7 +2060,10 @@ statelessly; the wallet's other keys stay stateful.
   stopped between the two leaves a wallet directory that holds only the state file. A wallet
   created later under that name (`createwallet`) loads that stateless-only state file, records its
   reason ("the wallet was restored from a backup") and can never opt in; delete the state file
-  before creating it. No one-time key is reused (by reading the code, not tested).
+  before creating it. No one-time key is reused (by reading the code, not tested). A
+  `restorewallet` that fails without stopping removes the files it made, the temporary state file
+  of a failed write included; a removal that fails too is added to its error, after the error
+  that made it fail (`shrincsstate_tests_wallet/failed_restore_cleans_up`).
 * The leaf of a coin of the tree of three leaves is chosen per descriptor: an input is sized
   through the SLH-DSA leaf if any descriptor of the wallet with that script gives the SLH-DSA
   private key and not the SHRINCS one, and each descriptor signs through the leaf its own keys
