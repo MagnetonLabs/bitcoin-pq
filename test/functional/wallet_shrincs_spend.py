@@ -246,6 +246,37 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
                 assert len(sig) < STATELESS, len(sig)
                 assert 0 <= fee // FEE_RATE - vsize <= 1, (fee, vsize)
 
+    def test_incomplete_send_with_inputs_of_other_types(self):
+        self.log.info("An incomplete send of a wallet with a SHRINCS state is returned when its own signed inputs are of other types than P2MR, also with only non-witness inputs")
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        # A wallet with a seed of its own (legacy, P2SH-SegWit and SegWit coins) that opts in with
+        # its first SHRINCS keys.
+        node.createwallet("incomplete_types")
+        w = node.get_wallet_rpc("incomplete_types")
+        w.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        own = {t: w.getnewaddress("", t) for t in ("legacy", "p2sh-segwit", "bech32", "p2mr")}
+        external_address = self.miner.getnewaddress("", "legacy")
+        external_desc = self.miner.getaddressinfo(external_address)["desc"]
+        # One transaction pays all of them, so that the wallet knows the external coin, which the
+        # signature of its P2MR input commits to.
+        txid = self.miner.sendmany("", {**{a: 0.01 for a in own.values()}, external_address: 0.01})
+        self.mine()
+        vout = {o["scriptPubKey"]["address"]: o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if "address" in o["scriptPubKey"]}
+        external = {"txid": txid, "vout": vout[external_address]}
+        for types in (("legacy",), ("p2sh-segwit",), ("bech32",), ("legacy", "p2mr")):
+            inputs = [{"txid": txid, "vout": vout[own[t]]} for t in types] + [external]
+            res = w.send({dest: 0.005}, fee_rate=FEE_RATE, inputs=inputs, add_inputs=False, solving_data={"descriptors": [external_desc]})
+            assert not res["complete"]
+            finalized = [i for i in node.decodepsbt(res["psbt"])["inputs"] if "final_scriptSig" in i or "final_scriptwitness" in i]
+            assert_equal(len(finalized), len(types))
+            if "p2mr" in types:
+                witness = [i["final_scriptwitness"] for i in finalized if "final_scriptwitness" in i]
+                assert_equal(len(witness), 1)
+                assert max(len(e) // 2 for e in witness[0]) < STATELESS, [len(e) // 2 for e in witness[0]]
+        assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+
     def test_switch_between_funding_and_signing(self):
         self.log.info("A stateful wallet that turns stateless-only between funding and signing refuses the transaction: sendtoaddress, send, bumpfee, sendall, and send with an input that another wallet signs")
         node = self.nodes[0]
@@ -616,6 +647,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.test_two_and_three_leaf_coins()
         self.test_state_not_trusted()
         self.test_bumpfee_and_resigning()
+        self.test_incomplete_send_with_inputs_of_other_types()
         self.test_switch_between_funding_and_signing()
         self.test_watch_only_psbt()
         self.test_crash_in_stateless_switch()

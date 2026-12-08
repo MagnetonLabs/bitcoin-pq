@@ -152,12 +152,16 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
         throw refuse_too_large();
     }
     if (max_vsize && !complete) {
-        // Not the whole transaction can be measured: each input that is signed and finalized is
-        // measured against the weight it was sized for.
+        // Not the whole transaction can be measured: each P2MR input that is signed and finalized
+        // is measured against the weight it was sized for. Only a P2MR input can carry a SHRINCS
+        // signature. Other inputs are left out: sizing counts the empty witness of a non-witness
+        // input only in a transaction with a witness input, and the measured weight always does.
         CHECK_NONFATAL(input_weights.size() == psbtx.inputs.size());
         for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
             const PSBTInput& input{psbtx.inputs[i]};
             if (input.final_script_sig.empty() && input.final_script_witness.IsNull()) continue;
+            // An input is finalized only with its UTXO known; one without is measured all the same.
+            if (CTxOut utxo; input.GetUTXO(utxo) && !utxo.scriptPubKey.IsPayToMerkleRoot()) continue;
             CTxIn signed_in{rawTx.vin.at(i)};
             signed_in.scriptSig = input.final_script_sig;
             signed_in.scriptWitness = input.final_script_witness;

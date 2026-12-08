@@ -1767,9 +1767,10 @@ through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
    sent; make the transaction again": nothing is sent or added to the wallet, and the coins that
    `lock_unspents` locked for it are unlocked. A signed transaction of that size or smaller is accepted. So its fee is at least the
    fee rate times the size of the signed transaction. A `send` or `sendall` result that is not
-   complete (an input that another wallet signs) cannot be measured whole: each input that it
-   signed is checked against the weight that input was sized for, and the result is refused the
-   same way if one is heavier (`wallet_shrincs_spend.py`
+   complete (an input that another wallet signs) cannot be measured whole: each P2MR input that
+   it signed is checked against the weight that input was sized for, and the result is refused the
+   same way if one is heavier; inputs of other types cannot carry a SHRINCS signature and are not
+   checked (`wallet_shrincs_spend.py`
    `test_switch_between_funding_and_signing`, for `sendtoaddress`, `send`, `bumpfee`, `sendall`
    and `send` with an external input, with `-testshrincsswitch`;
    `spend_tests/shrincs_switch_after_funding_refused` and
