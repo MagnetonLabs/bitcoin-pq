@@ -211,15 +211,18 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     const std::optional<common::P2MRLeaf> p2mr_leaf{wallet->P2MRSpendLeaf(RulesFor(*wallet, coin_control))};
     // Two inputs of one SHRINCS key use two one-time keys, one after the other.
     const ShrincsSigSizer shrincs_sizer{MakeShrincsSigSizer(*wallet, coin_control)};
+    std::vector<int64_t> input_weights;
+    input_weights.reserve(txouts.size());
     for (uint32_t i = 0; i < txouts.size(); i++) {
         const auto txin_weight = GetSignedTxinWeight(wallet, coin_control, tx.vin[i], txouts[i], is_segwit, wallet->CanGrindR(), p2mr_leaf, shrincs_sizer);
-        if (!txin_weight) return TxSize{-1, -1};
+        if (!txin_weight) return TxSize{-1, -1, {}};
         assert(*txin_weight > -1);
         weight += *txin_weight;
+        input_weights.push_back(*txin_weight);
     }
 
     // It's ok to use 0 as the number of sigops since we never create any pathological transaction.
-    return TxSize{GetVirtualTransactionSize(weight, 0, 0), weight};
+    return TxSize{GetVirtualTransactionSize(weight, 0, 0), weight, std::move(input_weights)};
 }
 
 TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *wallet, const CCoinControl* coin_control)
@@ -234,10 +237,10 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
             txouts.emplace_back(mi->second.GetTx()->vout.at(input.prevout.n));
         } else if (coin_control) {
             const auto& txout{coin_control->GetExternalOutput(input.prevout)};
-            if (!txout) return TxSize{-1, -1};
+            if (!txout) return TxSize{-1, -1, {}};
             txouts.emplace_back(*txout);
         } else {
-            return TxSize{-1, -1};
+            return TxSize{-1, -1, {}};
         }
     }
     return CalculateMaximumSignedTxSize(tx, wallet, txouts, coin_control);
@@ -1551,6 +1554,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
                            current_fee, nBytes, StringForFeeReason(min_fee_rate.fee_reason));
     CreatedTransactionResult created(tx, current_fee, change_pos, min_fee_rate.fee_reason);
     created.fee_vsize = nBytes;
+    created.fee_input_weights = tx_sizes.input_weights;
     return created;
 }
 
@@ -1594,6 +1598,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         }
         CreatedTransactionResult signed_res(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
         signed_res.fee_vsize = res->fee_vsize;
+        signed_res.fee_input_weights = res->fee_input_weights;
         return signed_res;
     }};
 

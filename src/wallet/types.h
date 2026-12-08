@@ -23,6 +23,7 @@
 
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace wallet {
 struct MinimumFeeRateResult {
@@ -69,6 +70,8 @@ struct CreatedTransactionResult
     std::optional<unsigned int> change_pos;
     //! The size that the fee was set for: the signed transaction must not be larger.
     int64_t fee_vsize{-1};
+    //! The weight of each input as it was sized for that fee, in the order of the inputs of tx.
+    std::vector<int64_t> fee_input_weights;
 
     CreatedTransactionResult(CTransactionRef _tx, CAmount _fee, std::optional<unsigned int> _change_pos, FeeReason _fee_reason)
         : tx(_tx), fee(_fee), fee_reason(_fee_reason), change_pos(_change_pos) {}

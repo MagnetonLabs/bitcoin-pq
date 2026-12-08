@@ -247,14 +247,22 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
                 assert 0 <= fee // FEE_RATE - vsize <= 1, (fee, vsize)
 
     def test_switch_between_funding_and_signing(self):
-        self.log.info("A stateful wallet that turns stateless-only between funding and signing refuses the transaction: sendtoaddress, send, bumpfee")
+        self.log.info("A stateful wallet that turns stateless-only between funding and signing refuses the transaction: sendtoaddress, send, bumpfee, sendall, and send with an input that another wallet signs")
         node = self.nodes[0]
         dest = self.receiver.getnewaddress("", "p2mr")
-        names = ("switch_sendto", "switch_send", "switch_bump")
-        for name in names:
+        names = ("switch_sendto", "switch_send", "switch_bump", "switch_sendall", "switch_send_external")
+        for name in names[:-1]:
             w, _ = self.wallet(node, name, stateful=True)
             self.fund(w.getnewaddress("", "p2mr"), 0.02)
+        # An input of the miner's wallet, which the stateful wallet cannot sign: its send result
+        # stays incomplete, with its own input signed. One transaction pays both, so that the
+        # stateful wallet knows the external coin, which the signature of its P2MR input commits to.
+        w, _ = self.wallet(node, names[-1], stateful=True)
+        external_address = self.miner.getnewaddress("", "bech32")
+        external_txid = self.miner.sendmany("", {w.getnewaddress("", "p2mr"): 0.02, external_address: 0.01})
+        external_desc = self.miner.getaddressinfo(external_address)["desc"]
         self.mine()
+        external_vout = [o["n"] for o in self.miner.gettransaction(external_txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == external_address][0]
         bump_txid = node.get_wallet_rpc("switch_bump").sendtoaddress(dest, 0.005, fee_rate=FEE_RATE)
         self.stop_node(0)
         node.assert_start_raises_init_error(["-nowallet", "-testshrincsswitch=0"], "Error: Unknown -testshrincsswitch value '0'")
@@ -266,6 +274,9 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
             "switch_sendto": lambda w: w.sendtoaddress(dest, 0.005, fee_rate=FEE_RATE),
             "switch_send": lambda w: w.send({dest: 0.005}, fee_rate=FEE_RATE),
             "switch_bump": lambda w: w.bumpfee(bump_txid, fee_rate=2 * FEE_RATE),
+            "switch_sendall": lambda w: w.sendall([dest], fee_rate=FEE_RATE),
+            "switch_send_external": lambda w: w.send({dest: 0.025}, fee_rate=FEE_RATE, inputs=[{"txid": external_txid, "vout": external_vout}],
+                                                     add_inputs=True, solving_data={"descriptors": [external_desc]}),
         }
         for name in names:
             w = node.get_wallet_rpc(name)

@@ -1763,9 +1763,13 @@ through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
    sized for a one-time key and signed statelessly, because the state changed in between), with
    "The signed transaction is larger than its fee was set for: ...": nothing is sent or added to
    the wallet. A signed transaction of that size or smaller is accepted. So its fee is at least the
-   fee rate times the size of the signed transaction (`wallet_shrincs_spend.py`
-   `test_switch_between_funding_and_signing`, for `sendtoaddress`, `send` and `bumpfee` with
-   `-testshrincsswitch`; `spend_tests/shrincs_switch_after_funding_refused` and
+   fee rate times the size of the signed transaction. A `send` or `sendall` result that is not
+   complete (an input that another wallet signs) cannot be measured whole: each input that it
+   signed is checked against the weight that input was sized for, and the result is refused the
+   same way if one is heavier (`wallet_shrincs_spend.py`
+   `test_switch_between_funding_and_signing`, for `sendtoaddress`, `send`, `bumpfee`, `sendall`
+   and `send` with an external input, with `-testshrincsswitch`;
+   `spend_tests/shrincs_switch_after_funding_refused` and
    `shrincs_bumpfee_signed_size_checked`). A transaction that is signed in another call or by
    another wallet (`fundrawtransaction`, `walletcreatefundedpsbt`, `psbtbumpfee`, a wallet without
    private keys, locked, or with an external signer) is sized for the stateless signature plus one

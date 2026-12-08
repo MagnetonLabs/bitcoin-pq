@@ -43,6 +43,8 @@ extern const char* const SHRINCS_SIGNED_TOO_LARGE;
 struct TxSize {
     int64_t vsize{-1};
     int64_t weight{-1};
+    //! The weight of each input as it was sized, in the order of the transaction's inputs.
+    std::vector<int64_t> input_weights;
 };
 
 /** Calculate the size of the transaction using CoinControl to determine
