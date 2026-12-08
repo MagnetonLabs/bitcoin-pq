@@ -2515,16 +2515,48 @@ void CWallet::CheckShrincsSignatures(const CTransaction& tx)
 {
     AssertLockHeld(cs_wallet);
     if (!m_shrincs_state) return;
+    // The outputs that the transaction spends, where the wallet has them all: then a sighting
+    // counts only with a signature that verifies.
+    std::vector<CTxOut> spent;
+    spent.reserve(tx.vin.size());
     for (const CTxIn& txin : tx.vin) {
+        const CWalletTx* prev{GetWalletTx(txin.prevout.hash)};
+        if (!prev || txin.prevout.n >= prev->GetTx()->vout.size()) break;
+        spent.push_back(prev->GetTx()->vout[txin.prevout.n]);
+    }
+    std::optional<PrecomputedTransactionData> txdata;
+    for (unsigned int i{0}; i < tx.vin.size(); ++i) {
+        const CTxIn& txin{tx.vin[i]};
         // A P2MR script path spend through a SHRINCS leaf: signature, leaf script, control block.
         const auto& stack{txin.scriptWitness.stack};
         if (stack.size() != 3) continue;
         const auto& leaf{stack[1]};
+        const auto& control{stack[2]};
         if (leaf.size() != 2 + ShrincsPubKey::SIZE || leaf[0] != ShrincsPubKey::SIZE || leaf.back() != OP_CHECKSHRINCS) continue;
         const std::optional<uint64_t> index{ShrincsOneTimeIndex(stack[0])};
         if (!index) continue;
         const ShrincsPubKey pubkey{std::span<const uint8_t, ShrincsPubKey::SIZE>{leaf.data() + 1, ShrincsPubKey::SIZE}};
         if (!IsMineShrincsKey(pubkey)) continue;
+        // Only a spend of a coin of this wallet through that leaf of its tree is a sighting: the
+        // witness of another transaction can carry the wallet's public key in any leaf script,
+        // and before pqshrincs applied to it no signature was checked.
+        const CWalletTx* prev{GetWalletTx(txin.prevout.hash)};
+        if (!prev || txin.prevout.n >= prev->GetTx()->vout.size()) continue;
+        const CTxOut& coin{prev->GetTx()->vout[txin.prevout.n]};
+        int version;
+        std::vector<unsigned char> program;
+        if (!coin.scriptPubKey.IsPayToMerkleRoot() || !coin.scriptPubKey.IsWitnessProgram(version, program) || !IsMine(coin.scriptPubKey)) continue;
+        if (control.size() <= P2MR_CONTROL_BASE_SIZE || control.size() > P2MR_CONTROL_MAX_SIZE || (control.size() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0) continue;
+        if (control[0] != (TAPROOT_LEAF_TAPSCRIPT | 1)) continue;
+        if (ComputeP2MRMerkleRoot(control, ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, leaf)) != uint256{std::span<const unsigned char>{program}}) continue;
+        if (spent.size() == tx.vin.size()) {
+            if (!txdata) {
+                txdata.emplace();
+                txdata->Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
+            }
+            const script_verify_flags flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_SHRINCS};
+            if (!VerifyScript(txin.scriptSig, coin.scriptPubKey, &txin.scriptWitness, flags, TransactionSignatureChecker(&tx, i, coin.nValue, *txdata, MissingDataBehavior::FAIL))) continue;
+        }
         if (m_shrincs_state->SignatureSeen(pubkey, *index)) {
             WalletLogPrintf("SHRINCS: transaction %s has a signature with one-time key %u that this wallet did not make; stateless-only from now on\n", tx.GetHash().ToString(), *index);
         }

@@ -12,9 +12,12 @@
 #include <wallet/walletdb.h>
 #include <wallet/walletutil.h>
 
+#include <coins.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
+#include <key_io.h>
 #include <random.h>
+#include <script/descriptor.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
@@ -683,6 +686,105 @@ BOOST_AUTO_TEST_CASE(first_mark_is_kept)
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("first"));
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("second"));
     CheckMarked(wallet, "first");
+}
+
+namespace {
+//! A second copy of the wallet's keys, which signs with one-time key `index` whatever its state.
+struct SecondCopy final : public ShrincsStateKeeper {
+    uint64_t next;
+    explicit SecondCopy(uint64_t index) : next{index} {}
+    bool Reserve(const ShrincsPubKey&, const uint256&, std::optional<uint64_t>, std::optional<uint64_t>& index) override
+    {
+        index = next;
+        return true;
+    }
+};
+} // namespace
+
+BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
+{
+    auto wallet{CreateSQLiteWallet("seen")};
+    {
+        LOCK(wallet->cs_wallet);
+        BOOST_REQUIRE(wallet->MakeShrincsStateful());
+    }
+    // A coin of the wallet at a three-leaf address.
+    CScript script;
+    {
+        CExtKey master;
+        master.SetSeed(std::array<std::byte, 32>{});
+        const std::string xprv{EncodeExtKey(master)};
+        CExtKey account{master};
+        for (const uint32_t step : {360U, 1U, 0U}) BOOST_REQUIRE(account.Derive(account, step | 0x80000000U));
+        const std::string desc_str{"mr({pk(" + EncodeExtKey(account) + "/0/*),{shrincs(" + xprv + "/360h/1h/3h/0h/*h),slh(" + xprv + "/360h/1h/1h/0h/*h)}})"};
+        FlatSigningProvider keys;
+        std::string error;
+        auto parsed{Parse(desc_str, keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+        BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
+        LOCK(wallet->cs_wallet);
+        wallet->m_keypool_size = 1;
+        WalletDescriptor w_desc{std::move(parsed[0]), /*creation_time=*/0, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0};
+        auto spkm{wallet->AddWalletDescriptor(w_desc, keys, "", /*internal=*/false)};
+        BOOST_REQUIRE(spkm);
+        const auto scripts{spkm->get().GetScriptPubKeys()};
+        BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+        script = *scripts.begin();
+        BOOST_REQUIRE(script.IsPayToMerkleRoot());
+    }
+    CMutableTransaction fund;
+    fund.vin.emplace_back(COutPoint{Txid::FromUint256(m_rng.rand256()), 0});
+    fund.vout.emplace_back(COIN, script);
+    const CTransactionRef fund_tx{MakeTransactionRef(fund)};
+    wallet->transactionAddedToMempool(fund_tx);
+    BOOST_REQUIRE(WITH_LOCK(wallet->cs_wallet, return wallet->GetWalletTx(fund_tx->GetHash())) != nullptr);
+
+    // Its spend, signed through the SHRINCS leaf with one-time key 3 by a second copy.
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint{fund_tx->GetHash(), 0});
+    spend.vout.emplace_back(COIN / 2, CScript{} << OP_RETURN);
+    {
+        LOCK(wallet->cs_wallet);
+        SecondCopy copy{3};
+        const std::map<COutPoint, Coin> coins{{spend.vin[0].prevout, Coin{fund.vout[0], /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
+        const SignOptions options{.sighash_type = SIGHASH_DEFAULT, .p2mr_active = true, .p2mr_leaf = common::P2MRLeaf::SHRINCS, .shrincs_keeper = &copy, .shrincs_limits = {}};
+        std::map<int, bilingual_str> input_errors;
+        bool is_signed{false};
+        for (ScriptPubKeyMan* spk_man : wallet->GetAllScriptPubKeyMans()) {
+            if (spk_man->SignTransaction(spend, coins, options, input_errors)) {
+                is_signed = true;
+                break;
+            }
+        }
+        BOOST_REQUIRE(is_signed);
+    }
+    const std::vector<std::vector<unsigned char>> witness{spend.vin[0].scriptWitness.stack};
+    BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+    BOOST_REQUIRE(ShrincsOneTimeIndex(witness[0]) == 3U);
+    const uint64_t generation{wallet->GetShrincsState()->Generation()};
+    const auto unchanged{[&]() { return Stateful(*wallet) && wallet->GetShrincsState()->Generation() == generation; }};
+
+    // The same witness in a transaction that spends a coin of someone else: not a sighting.
+    CMutableTransaction unrelated{spend};
+    unrelated.vin[0].prevout = COutPoint{Txid::FromUint256(m_rng.rand256()), 0};
+    wallet->transactionAddedToMempool(MakeTransactionRef(unrelated));
+    BOOST_CHECK(unchanged());
+    // The wallet's coin, with a leaf script of the same key that is not a leaf of the coin's tree.
+    CMutableTransaction other_leaf{spend};
+    other_leaf.vin[0].scriptWitness.stack[2] = std::vector<unsigned char>{static_cast<unsigned char>(TAPROOT_LEAF_TAPSCRIPT | 1)};
+    other_leaf.vin[0].scriptWitness.stack[2].resize(1 + 32, 0x11);
+    wallet->transactionAddedToMempool(MakeTransactionRef(other_leaf));
+    BOOST_CHECK(unchanged());
+    // The wallet's coin and its leaf, with a signature that does not verify (every prevout is known).
+    CMutableTransaction forged{spend};
+    forged.vout[0].nValue = COIN / 3;
+    wallet->transactionAddedToMempool(MakeTransactionRef(forged));
+    BOOST_CHECK(unchanged());
+
+    // The real spend by the second copy: stateless-only.
+    wallet->transactionAddedToMempool(MakeTransactionRef(spend));
+    BOOST_CHECK(!Stateful(*wallet));
+    BOOST_CHECK(wallet->GetShrincsState()->StatelessReason().find("one-time key 3") != std::string::npos);
+    TestUnloadWallet(std::move(wallet));
 }
 
 BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)

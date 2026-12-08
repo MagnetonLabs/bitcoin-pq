@@ -1973,7 +1973,14 @@ Every event that makes a wallet stateless-only:
 5. A transaction on the chain or in the mempool has a stateful signature of one of the wallet's
    keys at or above that key's next one-time key ("a signature with one-time key <i> of the
    SHRINCS key <key> is on the chain or in the mempool, and this wallet did not make it (its next
-   one-time key is <n>)").
+   one-time key is <n>)"). It counts only in the spend of a coin of the wallet through the SHRINCS
+   leaf of that coin's tree (the leaf script and a control block that leads to the coin's Merkle
+   root), and, where the wallet has every coin that the transaction spends, only if the signature
+   verifies. The same witness in a spend of another coin changes nothing
+   (`shrincsstate_tests_wallet/signature_seen_only_for_own_coin`). Someone else can still turn the
+   wallet stateless-only this way only by spending one of its coins through that leaf: with a
+   signature that verifies, or, where the transaction also spends a coin the wallet does not have,
+   in a block where `pqshrincs` did not apply, in which that coin was theirs to take anyway.
 
 Items 3 to 5 are written to the state file; a wallet that loads with a stateless-only state file
 and no record in the database writes the record. One key whose 256 one-time keys are used signs
