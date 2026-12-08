@@ -162,6 +162,36 @@ BOOST_AUTO_TEST_CASE(psbt2_addinput)
     BOOST_CHECK_EQUAL(psbt.inputs.size(), 5);
 }
 
+BOOST_AUTO_TEST_CASE(psbt2_addinput_counts_p2mr_signatures)
+{
+    // A signature of a P2MR leaf in a "bitcoin-pq" field (an SLH-DSA or a SHRINCS signature) is a
+    // signature too: an input that would change the lock time of a PSBT with one is refused. Leaf
+    // scripts, key origins and fields of other subtypes are not signatures.
+    FastRandomContext rng(/*fDeterministic=*/true);
+    const auto make_input{[&](std::optional<uint32_t> time_locktime) {
+        uint256 txid;
+        rng.fillrand(MakeWritableByteSpan(txid));
+        PSBTInput input(/*psbt_version=*/2, Txid::FromUint256(txid), /*prev_out=*/0);
+        input.time_locktime = time_locktime;
+        return input;
+    }};
+    const std::vector<unsigned char> key_data(80, 1);
+    for (const auto& [subtype, is_signature] : std::vector<std::pair<uint64_t, bool>>{
+             {PSBT_IN_PQ_SLHDSA_SIG, true}, {PSBT_IN_PQ_SHRINCS_SIG, true}, {PSBT_IN_PQ_SHRINCS_DERIVATION, false}, {PSBT_IN_PQ_P2MR_LEAF_SCRIPT, false}, {0x7f, false}}) {
+        CMutableTransaction mtx;
+        PartiallySignedTransaction psbt(mtx, /*version=*/2);
+        psbt.m_tx_modifiable.emplace();
+        psbt.m_tx_modifiable->set(0, true);
+        PSBTInput first{make_input(LOCKTIME_THRESHOLD)};
+        first.m_proprietary.insert(MakePQField(subtype, key_data, std::vector<unsigned char>(548, 2)));
+        BOOST_CHECK_EQUAL(first.HasSignatures(), is_signature);
+        BOOST_REQUIRE(psbt.AddInput(first));
+        // An input that keeps the lock time is always allowed.
+        BOOST_CHECK(psbt.AddInput(make_input(LOCKTIME_THRESHOLD)));
+        BOOST_CHECK_EQUAL(psbt.AddInput(make_input(LOCKTIME_THRESHOLD + 1)), !is_signature);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(psbt2_addoutput)
 {
     CMutableTransaction mtx;

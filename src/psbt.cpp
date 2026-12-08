@@ -687,7 +687,17 @@ bool PSBTInput::HasSignatures() const
            || !partial_sigs.empty()
            || !m_tap_key_sig.empty()
            || !m_tap_script_sigs.empty()
-           || !m_musig2_partial_sigs.empty();
+           || !m_musig2_partial_sigs.empty()
+           || std::ranges::any_of(m_proprietary, [](const PSBTProprietary& field) {
+                  return PQKeyData(field, PSBT_IN_PQ_SLHDSA_SIG) || PQKeyData(field, PSBT_IN_PQ_SHRINCS_SIG);
+              });
+}
+
+void PSBTInput::ClearP2MRSignatures(bool shrincs)
+{
+    std::erase_if(m_proprietary, [&](const PSBTProprietary& field) {
+        return PQKeyData(field, PSBT_IN_PQ_SLHDSA_SIG) || (shrincs && PQKeyData(field, PSBT_IN_PQ_SHRINCS_SIG));
+    });
 }
 
 void PSBTOutput::FillSignatureData(SignatureData& sigdata) const

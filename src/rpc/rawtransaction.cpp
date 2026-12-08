@@ -1993,12 +1993,16 @@ static RPCMethod joinpsbts()
     tx.nLockTime = best_locktime;
     PartiallySignedTransaction merged_psbt(tx, psbtxs.at(0).GetVersion());
 
-    // Merge
+    // Merge. AddInput removes the signatures of each input, which are for the transaction it came
+    // from; so are those of P2MR leaves, where the rules that use their fields apply.
+    const bool p2mr_active{P2MRActive(request.context)};
+    const bool shrincs_active{SHRINCSActive(request.context)};
     for (auto& psbt : psbtxs) {
         for (const PSBTInput& input : psbt.inputs) {
             if (!merged_psbt.AddInput(input)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input %s:%d exists in multiple PSBTs", input.prev_txid.ToString(), input.prev_out));
             }
+            if (p2mr_active) merged_psbt.inputs.back().ClearP2MRSignatures(shrincs_active);
         }
         for (const PSBTOutput& output : psbt.outputs) {
             merged_psbt.AddOutput(output);

@@ -385,7 +385,14 @@ public:
      * @return Whether the UTXO could be retrieved
      */
     bool GetUTXO(CTxOut& utxo) const;
+    //! Whether the input has a signature: also an SLH-DSA or SHRINCS signature in a "bitcoin-pq" field.
     bool HasSignatures() const;
+    /**
+     * Removes the signatures of P2MR leaves in "bitcoin-pq" fields: the SLH-DSA signatures, and
+     * with shrincs the SHRINCS signatures too. Leaf scripts, key origins, the Merkle root and fields
+     * of other subtypes stay.
+     */
+    void ClearP2MRSignatures(bool shrincs);
 
     explicit PSBTInput(uint32_t psbt_version, const Txid& prev_txid, uint32_t prev_out, std::optional<uint32_t> sequence = std::nullopt)
         : m_psbt_version(psbt_version),

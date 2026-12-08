@@ -455,6 +455,29 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         psbt.i[0].map[pq_field_key(PSBT_IN_PQ_SHRINCS_SIG, public_key + leaf.leaf_hash)] = sig or tx.wit.vtxinwit[0].scriptWitness.stack[0]
         return psbt.to_base64()
 
+    def check_join(self, node, kept):
+        """joinpsbts of two PSBTs with "bitcoin-pq" fields of every subtype keeps those of the
+        subtypes in kept: a signature is for the transaction that it came from."""
+        prefix = pq_field_key(0)[:-1]
+        fields = {
+            0x00: (bytes([0xc1]) + bytes(32), bytes(CScript([bytes(48), OP_CHECKSHRINCS])) + bytes([0xc0])),
+            0x01: (bytes([0x11]) * 64, bytes([0x33]) * 7856),
+            0x02: (bytes([0x11]) * 32, bytes(9)),
+            0x04: (bytes([0x44]) * 48 + bytes(32), bytes([254]) + bytes(547)),
+            0x05: (bytes([0x44]) * 48, bytes(9)),
+            0x7f: (b"key", b"value"),
+        }
+        psbts = []
+        for n in range(2):
+            psbt = PSBT.from_base64(node.createpsbt([{"txid": f"{n + 1:064x}", "vout": 0}], [{"data": "00"}], psbt_version=0))
+            for subtype, (key_data, value) in fields.items():
+                psbt.i[0].map[pq_field_key(subtype, key_data)] = value
+            psbts.append(psbt.to_base64())
+        joined = PSBT.from_base64(node.joinpsbts(psbts))
+        assert_equal(len(joined.i), 2)
+        for input_map in joined.i:
+            assert_equal(sorted(key[len(prefix)] for key in input_map.map if isinstance(key, bytes) and key.startswith(prefix)), kept)
+
     def check_rpcs(self, node, tx, utxo, tree, public_key, complete, partial):
         """Every RPC that signs, finalizes or judges the input of tx keeps its witness and calls it
         complete if and only if the rules of node's next block accept it. With partial, also a PSBT
@@ -518,6 +541,10 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
             self.check_rpcs(node, tx, utxo, tree, signer.pubkey, complete=True, partial=tree is template)
             self.check_rpcs(old_node, tx, utxo, tree, signer.pubkey, complete=False, partial=tree is template)
 
+        self.log.info("- joinpsbts removes the signatures of P2MR leaves, of SHRINCS ones only where the rule applies")
+        self.check_join(node, kept=[0x00, 0x02, 0x05, 0x7f])
+        self.check_join(old_node, kept=[0x00, 0x02, 0x04, 0x05, 0x7f])
+
         if not self.is_wallet_compiled():
             return
         self.log.info("- a wallet that signs through the Schnorr leaf keeps a valid SHRINCS witness")
@@ -539,6 +566,8 @@ class PQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal(sorted(info["deployments"]), ["bip34", "bip65", "bip66", "csv", "segwit", "testdummy"])
         assert not {"P2MR", "SLHDSA", "SHRINCS"} & set(info["script_flags"])
         assert_equal(self.nodes[1].getblocktemplate({"rules": ["segwit"]})["rules"], ["csv", "!segwit", "taproot"])
+        # joinpsbts keeps every "bitcoin-pq" field, as v32.1 keeps every proprietary field.
+        self.check_join(self.nodes[1], kept=[0x00, 0x01, 0x02, 0x04, 0x05, 0x7f])
 
         self.log.info("With pq scheduled, or scheduled to fail, pqshrincs is never active unless scheduled too")
         for pq in ["-vbparams=pq:0:9223372036854775807", "-vbparams=pq:0:1"]:
