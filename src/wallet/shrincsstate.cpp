@@ -460,6 +460,11 @@ bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
 
 bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
 {
+    return Reserve(pubkey, sighash, std::nullopt, 0, limit, index);
+}
+
+bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, const std::optional<Txid>& txid, uint32_t per_tx, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+{
     // A key that the wallet derived after it was loaded is checked here, before its first use.
     Claim({pubkey});
     LOCK(m_mutex);
@@ -477,6 +482,14 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
         index = it->second;
         return true;
     }
+    // A key signs statefully at most `per_tx` times per unsigned transaction (once per coin of the
+    // key that it spends): a further message of the same transaction (another amount or
+    // scriptPubKey of an input that the message commits to) is signed statelessly, so that one
+    // transaction sent again and again uses no more keys.
+    if (txid) {
+        const auto signed_tx{m_signed_tx.find({pubkey, *txid})};
+        if (signed_tx != m_signed_tx.end() && signed_tx->second >= per_tx) return !limit;
+    }
     const auto it{m_next.find(pubkey)};
     const uint64_t next{it == m_next.end() ? 0 : it->second};
     if (next >= SHRINCS_ONE_TIME_KEYS) return !limit;
@@ -491,8 +504,19 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     if (!WriteLocked()) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
+    if (txid) ++m_signed_tx[{pubkey, *txid}];
     index = next;
     return true;
+}
+
+bool ShrincsTxKeeper::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index)
+{
+    index.reset();
+    // A key of no output of the wallet's own transactions that this transaction spends: the
+    // stateless path, which is larger than any one-time key that a limit can name.
+    const auto coins{m_stateful.find(pubkey)};
+    if (coins == m_stateful.end()) return !limit;
+    return m_state.Reserve(pubkey, sighash, m_txid, coins->second, limit, index);
 }
 
 void ShrincsState::SignatureMade()

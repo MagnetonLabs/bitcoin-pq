@@ -2376,6 +2376,13 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     // before it signs; none for a caller that asks for stateless ones.
     if (leaf == common::P2MRLeaf::SHRINCS && !shrincs_stateless) options.shrincs_keeper = m_shrincs_state.get();
     bool complete{false};
+    // One-time keys only for the wallet's own coins, each key once for this transaction.
+    std::optional<ShrincsTxKeeper> tx_keeper;
+    if (options.shrincs_keeper) {
+        const CTransaction unsigned_tx{tx};
+        tx_keeper.emplace(*m_shrincs_state, unsigned_tx.GetHash(), ShrincsKeysOfOwnInputs(unsigned_tx));
+        options.shrincs_keeper = &*tx_keeper;
+    }
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
@@ -2575,6 +2582,37 @@ bool CWallet::ShrincsOptInTooLate() const
 {
     AssertLockHeld(cs_wallet);
     return !m_shrincs_state && HasShrincsDescriptors() && !ShrincsStatelessOnlyReason();
+}
+
+std::map<ShrincsPubKey, uint32_t> CWallet::ShrincsKeysOfOwnInputs(const CTransaction& tx) const
+{
+    LOCK(cs_wallet);
+    std::map<ShrincsPubKey, uint32_t> keys;
+    std::set<COutPoint> seen;
+    for (const CTxIn& txin : tx.vin) {
+        // An outpoint named twice is one coin.
+        if (!seen.insert(txin.prevout).second) continue;
+        const CWalletTx* prev{GetWalletTx(txin.prevout.hash)};
+        if (!prev || txin.prevout.n >= prev->GetTx()->vout.size()) continue;
+        const CScript& script{prev->GetTx()->vout[txin.prevout.n].scriptPubKey};
+        int version;
+        std::vector<unsigned char> program;
+        if (!script.IsPayToMerkleRoot() || !script.IsWitnessProgram(version, program)) continue;
+        const uint256 root{std::span<const unsigned char>{program}};
+        for (const ScriptPubKeyMan* spk_man : GetScriptPubKeyMans(script)) {
+            const std::unique_ptr<SigningProvider> provider{spk_man->GetSolvingProvider(script)};
+            P2MRSpendData data;
+            if (!provider || !provider->GetP2MRSpendData(root, data)) continue;
+            for (const auto& [leaf, _] : data.scripts) {
+                const auto& [bytes, leaf_version] = leaf;
+                if (leaf_version != TAPROOT_LEAF_TAPSCRIPT || bytes.size() != 2 + ShrincsPubKey::SIZE || bytes[0] != ShrincsPubKey::SIZE || bytes.back() != OP_CHECKSHRINCS) continue;
+                ++keys[ShrincsPubKey{std::span<const uint8_t, ShrincsPubKey::SIZE>{bytes.data() + 1, ShrincsPubKey::SIZE}}];
+            }
+            // The coin's tree is the same whichever ScriptPubKeyMan gives it.
+            break;
+        }
+    }
+    return keys;
 }
 
 bool CWallet::IsMineShrincsKey(const ShrincsPubKey& pubkey) const
@@ -2778,6 +2816,18 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
         return PSBTError::INVALID_TX;
     }
     const PrecomputedTransactionData& txdata = *txdata_res;
+
+    // One-time keys only for the wallet's own coins, each key once for this unsigned transaction:
+    // an input that spends an output the wallet does not know, or a PSBT sent again with another
+    // amount or scriptPubKey of an input, uses no further key.
+    std::optional<ShrincsTxKeeper> tx_keeper;
+    if (const std::optional<CMutableTransaction> mtx{psbtx.GetUnsignedTx()}; options.shrincs_keeper && mtx) {
+        const CTransaction unsigned_tx{*mtx};
+        tx_keeper.emplace(*m_shrincs_state, unsigned_tx.GetHash(), ShrincsKeysOfOwnInputs(unsigned_tx));
+        options.shrincs_keeper = &*tx_keeper;
+    } else {
+        options.shrincs_keeper = nullptr;
+    }
 
     // Fill in information from ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {

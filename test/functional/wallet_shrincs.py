@@ -46,6 +46,11 @@ from test_framework.messages import (
     sha256,
     tx_from_hex,
 )
+from test_framework.psbt import (
+    PSBT,
+    PSBT_IN_NON_WITNESS_UTXO,
+    PSBT_IN_WITNESS_UTXO,
+)
 from test_framework.script import OP_CHECKSHRINCS
 from test_framework.shrincs import (
     derive_from_bip32_child,
@@ -65,6 +70,8 @@ SHRINCS_OFF = "-vbparams=pqshrincs:-2:9223372036854775807"
 KEYPOOL = 4
 FEE_RATE = 10  # sat/vB
 STATELESS = 5777
+PSBT_VARIANTS = 260
+INVENTED_INPUTS = 40
 RESULTS_SAFE_NAME = "results.json"  # phase 1's file; never written here
 # Calls that can return a signature, and where it is in what they return.
 SIGNING_CALLS = {
@@ -1221,6 +1228,83 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             fields += [p for p in inp.get("proprietary", []) if p["identifier"] == b"bitcoin-pq".hex() and p["subtype"] == SHRINCS_SIG_SUBTYPE]
         return fields
 
+    def sig_indexes(self, wallet, psbt):
+        """The one-time key of each SHRINCS signature field of psbt; None for a stateless one."""
+        sigs = [f["value"] for f in self.shrincs_sig_fields(wallet, psbt)]
+        # A finalized input has its signature in its final witness.
+        for inp in wallet.decodepsbt(psbt)["inputs"]:
+            w = inp.get("final_scriptwitness")
+            if w and len(w) == 3 and len(w[1]) == 100 and w[1].endswith("81"):
+                sigs.append(w[0])
+        out = []
+        for value in sigs:
+            sig = bytes.fromhex(value)
+            out.append(None if len(sig) == STATELESS else wallet_one_time_index(sig))
+        return out
+
+    def test_psbt_of_another_party(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "other_party")
+        address = s.w.getnewaddress("", "p2mr")
+        theirs = self.miner.getnewaddress("", "bech32m")
+        txid = self.fund(address, 1)
+        their_txid = self.miner.sendtoaddress(theirs, 1)
+        self.mine()
+        coin = next(u for u in s.w.listunspent() if u["txid"] == txid)
+        their_coin = next(u for u in self.miner.listunspent() if u["txid"] == their_txid and u["address"] == theirs)
+        key = s.pubkey(0, 0).hex()
+
+        self.log.info(f"A PSBT of another party, sent {PSBT_VARIANTS} times with only its own input's witness_utxo changed, uses one one-time key")
+        base = node.createpsbt([{"txid": coin["txid"], "vout": coin["vout"]}, {"txid": their_coin["txid"], "vout": their_coin["vout"]}], [{dest: 1.999}])
+        their_spk = bytes.fromhex(their_coin["scriptPubKey"])
+        their_amount = int(round(their_coin["amount"] * COIN))
+
+        def variant(amount, spk):
+            q = PSBT.from_base64(base)
+            q.i[1].map.pop(PSBT_IN_NON_WITNESS_UTXO, None)
+            q.i[1].map[PSBT_IN_WITNESS_UTXO] = CTxOut(amount, spk).serialize()
+            return q.to_base64()
+        indexes = []
+        first = None
+        for i in range(PSBT_VARIANTS):
+            # The amount of their input, or only its scriptPubKey (the fee shown stays the same).
+            v = variant(their_amount + i, their_spk) if i % 2 == 0 else variant(their_amount, bytes([0x51, 0x20]) + random.randbytes(32))
+            res = s.w.walletprocesspsbt(v)
+            assert not res["complete"]
+            found = self.sig_indexes(s.w, res["psbt"])
+            assert_equal(len(found), 1)
+            indexes += found
+            if i == 0:
+                first = (v, res["psbt"])
+        assert_equal(indexes[0], 0)
+        assert_equal(indexes[1:], [None] * (PSBT_VARIANTS - 1))
+        assert_equal(s.state()["next"], {key: 1})
+        # The first message again: its signature again.
+        again = s.w.walletprocesspsbt(first[0])
+        assert_equal(again["psbt"], first[1])
+
+        self.log.info("Another unsigned transaction of the same coin takes the next one-time key")
+        res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[{"txid": coin["txid"], "vout": coin["vout"]}])
+        tx = tx_from_hex(s.w.gettransaction(res["txid"])["hex"])
+        assert_equal([sig[3] for sig in shrincs_signatures(tx)], [1])
+        self.mine()
+
+    def test_psbt_invented_inputs(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "invented")
+        self.log.info(f"A PSBT whose {INVENTED_INPUTS} inputs spend outputs that no transaction of the wallet has is signed statelessly")
+        address2 = s.w.getnewaddress("", "p2mr")
+        spk2 = address_to_scriptpubkey(address2)
+        invented = [{"txid": random.randbytes(32).hex(), "vout": 0} for _ in range(INVENTED_INPUTS)]
+        q = PSBT.from_base64(node.createpsbt(invented, [{dest: 0.001}]))
+        for inp in q.i:
+            inp.map[PSBT_IN_WITNESS_UTXO] = CTxOut(100_000, spk2).serialize()
+        res = s.w.walletprocesspsbt(q.to_base64())
+        assert_equal(self.sig_indexes(s.w, res["psbt"]), [None] * INVENTED_INPUTS)
+        assert_equal(s.state()["next"], {})
+
     def test_w9_psbt(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         s = Signer(self, self.nodes[0], "w9")
@@ -1371,6 +1455,8 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w8_cloned_signer()
         self.test_w4_kill_after_signing()
         self.test_w9_psbt()
+        self.test_psbt_of_another_party()
+        self.test_psbt_invented_inputs()
         if self.options.keypool1000:
             self.test_keypool_1000()
         self.test_w5_crash_points()
