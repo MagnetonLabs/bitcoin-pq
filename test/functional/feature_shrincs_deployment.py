@@ -4,7 +4,9 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test the pqshrincs deployment where it is not simply always active.
 
-Node 0 is not used yet.
+Node 0 schedules it by signalling (bit 1, periods of 144 blocks, threshold 108): 107 signalling
+blocks do not lock it in, 108 do, and the rule of OP_CHECKSHRINCS applies to blocks and to the
+mempool from the first block of the period after that, and not one block before.
 
 Node 1 has pq off and pqshrincs always active: getdeploymentinfo and getblocktemplate list
 pqshrincs, and nothing is enforced.
@@ -118,6 +120,64 @@ class SHRINCSDeploymentTest(BitcoinTestFramework):
 
     # Tests
 
+    def test_activation_by_signalling(self):
+        self.log.info("pqshrincs scheduled by signalling: 107 of 144 blocks do not lock it in, 108 do")
+        node = self.nodes[0]
+        wallet = MiniWallet(node)
+        self.generate(wallet, 120, sync_fun=self.no_op)
+        signer = shrincs.Signer.generate(bytes(range(1, 49)))
+        tree = self.tree(signer)
+        valid_utxo, early_utxo, late_utxo = (self.fund(wallet, node, tree) for _ in range(3))
+        self.generate(node, PERIOD - 1 - node.getblockcount(), sync_fun=self.no_op)
+        deployment, _ = self.pqshrincs(node)
+        assert_equal(deployment["bip9"]["status_next"], "started")
+
+        for signalling, status in ((THRESHOLD - 1, "started"), (THRESHOLD, "locked_in")):
+            for n in range(PERIOD):
+                _, res = self.submit(node, SIGNAL if n < signalling else NO_SIGNAL)
+                assert_equal(res, None)
+            deployment, _ = self.pqshrincs(node)
+            assert_equal(node.getblockcount() % PERIOD, PERIOD - 1)
+            assert_equal(deployment["bip9"]["statistics"]["count"], signalling)
+            assert_equal(deployment["bip9"]["status_next"], status)
+            assert_equal(deployment["active"], False)
+
+        self.log.info("The last block before the boundary is checked without the rule, as is the mempool for it")
+        activation_height = node.getblockcount() + 1 + PERIOD
+        self.generate(node, PERIOD - 1, sync_fun=self.no_op)
+        assert_equal(node.getblockcount(), activation_height - 2)
+        deployment, flags = self.pqshrincs(node)
+        assert_equal(deployment["bip9"]["status_next"], "locked_in")
+        assert "SHRINCS" not in flags
+        valid = self.spend(valid_utxo, tree, signer)
+        res = node.testmempoolaccept([valid.serialize().hex()])[0]
+        assert_equal((res["allowed"], res["reject-reason"]), (False, "bad-witness-nonstandard"))
+        # A changed SHRINCS signature is valid in the last block before the boundary.
+        block, res = self.submit(node, txs=[self.spend(early_utxo, tree, signer, valid=False)])
+        assert_equal(res, None)
+        assert_equal(node.getbestblockhash(), block.hash_hex)
+        deployment, flags = self.pqshrincs(node, block.hash_hex)
+        assert "SHRINCS" not in flags
+        assert_equal(deployment["bip9"]["status_next"], "active")
+
+        self.log.info("The mempool for the first block of the period applies the rule, and so does that block")
+        res = node.testmempoolaccept([valid.serialize().hex()])[0]
+        assert_equal(res["allowed"], True)
+        invalid = self.spend(late_utxo, tree, signer, valid=False)
+        res = node.testmempoolaccept([invalid.serialize().hex()])[0]
+        assert_equal((res["allowed"], res["reject-reason"]), (False, f"mempool-script-verify-flag-failed ({ERR_SIG})"))
+        tip = node.getbestblockhash()
+        _, res = self.submit(node, txs=[invalid])
+        assert_equal(res, f"block-script-verify-flag-failed ({ERR_SIG})")
+        assert_equal(node.getbestblockhash(), tip)
+        node.sendrawtransaction(valid.serialize().hex())
+        blockhash = self.generate(node, 1, sync_fun=self.no_op)[0]
+        assert_equal(node.getblockcount(), activation_height)
+        assert valid.txid_hex in node.getblock(blockhash)["tx"]
+        deployment, flags = self.pqshrincs(node, blockhash)
+        assert "SHRINCS" in flags
+        assert_equal((deployment["active"], deployment["height"], deployment["bip9"]["status"]), (True, activation_height, "active"))
+
     def test_always_active_with_pq_off(self):
         self.log.info("pq off and pqshrincs always active: both RPCs list pqshrincs, and nothing is enforced")
         node = self.nodes[1]
@@ -160,6 +220,7 @@ class SHRINCSDeploymentTest(BitcoinTestFramework):
     def run_test(self):
         if self.options.pqshrincsoff:
             raise SkipTest("this test sets the pqshrincs deployment of each node itself")
+        self.test_activation_by_signalling()
         self.test_always_active_with_pq_off()
         if self.is_wallet_compiled():
             self.test_phase_b_with_shrincs_off()
