@@ -6,6 +6,15 @@ it again. It changes no rule of this fork, and [spec.md](spec.md) stays the desc
 rules. Every number below is labelled **measured** (run here), **computed** (arithmetic or an
 estimate) or **published** (taken from someone else's document).
 
+**SHRINCS is now in the main line**, specified in [spec.md](spec.md), Part 6: its deployment
+`pqshrincs` is always active on regtest and `pqsignet`, and the wallet signs statelessly unless a
+wallet opts in. The SHRINCS rows, sections, column and bullets of this document describe the
+comparison branch `feature/pqcompare-shrincs` at `004a6f7785`, and where they differ from Part 6,
+Part 6 describes the main line. There the branch's tests are `feature_shrincs.py` (was
+`feature_pqcompare_shrincs.py`) and `wallet_shrincs.py` (was `wallet_pqcompare_shrincs.py`), with
+`wallet_shrincs_create.py` and `wallet_shrincs_spend.py` added; Part 6, Tests, lists every SHRINCS
+test file.
+
 ## What was compared and why
 
 1. An SLH-DSA payment costs 2,077 vB, against 129 vB through a Schnorr leaf. Fee cost is the
@@ -250,6 +259,9 @@ regtest):
 * It is open on every branch.
 
 ### What the SHRINCS wallet guarantees, detects, and cannot detect
+
+For the main line this section is superseded by [spec.md](spec.md), Part 6, What the wallet
+guarantees, detects and cannot detect.
 
 The wallet keeps a state file beside `wallet.dat` with the next one-time index of each key, and a
 generation number that rises with every write of that file. Before each stateful signature it
@@ -574,7 +586,9 @@ build/bin/bench_bitcoin -filter='FNDSA.*|SLHDSA.*|SchnorrVerify' -min-time=5000
 
 ## What is not integrated
 
-None of the three experimental schemes is on the main line. What each branch lacks:
+Of the three experimental schemes, only SHRINCS is on the main line now ([spec.md](spec.md), Part
+6). The SHRINCS column and bullets below describe its branch at `004a6f7785`; for the main line,
+Part 6 (Not provided, Known limits) supersedes them. What each branch lacks:
 
 | | ML-DSA-44 | SHRINCS | Falcon-512 |
 |---|---|---|---|

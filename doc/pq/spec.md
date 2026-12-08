@@ -16,7 +16,7 @@ the supply schedule, is unchanged.
 | 3 | Keys, descriptors, PSBT fields and the wallet for P2MR outputs. Not consensus, not from a BIP. | Implemented |
 | 4 | Sunset of ECDSA and Schnorr signatures ([BIP 361](https://github.com/bitcoin/bips/blob/master/bip-0361.mediawiki), Draft), on regtest only, off by default | Implemented: Phase A, and Phase B as a freeze only, without the rescue protocol of the BIP |
 | 5 | The `pqsignet` test network: a signet ([BIP 325](https://github.com/bitcoin/bips/blob/master/bip-0325.mediawiki)) on which the rules of Parts 1 to 3 and 6 are active from block 1. Not from a BIP. | Implemented: the chain parameters, a faucet and the files for a server. Not online yet. |
-| 6 | Post-quantum signature opcode `OP_CHECKSHRINCS` (SHRINCS, [draft BIP](https://github.com/SHRINCS/shrincs-bip) of 2026-12-05), on regtest and `pqsignet` | Implemented |
+| 6 | Post-quantum signature opcode `OP_CHECKSHRINCS` (SHRINCS, [draft BIP](https://github.com/SHRINCS/shrincs-bip) of 2026-12-05), on regtest and `pqsignet` | Implemented: the opcode, `shrincs()` keys, PSBT fields and the wallet, which signs statelessly unless a wallet opts in |
 
 ## Deployment
 
@@ -56,7 +56,7 @@ deployment is not active, a node behaves as Bitcoin Core v32.1 does:
 * `validateaddress`, the wallet and transaction signing treat it as any other undefined witness
   program.
 
-There are nine differences from Bitcoin Core v32.1 that do not depend on the deployment:
+There are ten differences from Bitcoin Core v32.1 that do not depend on the deployment:
 
 1. Every RPC and REST call that prints a scriptPubKey (`decodescript`, `decoderawtransaction`,
    `getrawtransaction`, `gettxout`, `getblock` with verbosity 2, `decodepsbt` and the others)
@@ -152,6 +152,12 @@ There are nine differences from Bitcoin Core v32.1 that do not depend on the dep
 9. `importdescriptors` takes the field `shrincs_stateful` in a request, and its help describes it.
    With `"shrincs_stateful": true` a request for a descriptor without `shrincs()` keys fails with
    "shrincs_stateful is only for descriptors with shrincs() keys". v32.1 ignores the field.
+10. `help createwalletdescriptor` and `help getwalletinfo` show the option `shrincs_stateful` and
+    the field `shrincs_signing` (Part 6) on every network. `createwalletdescriptor` accepts
+    `{"shrincs_stateful": false}` there, and refuses `true` while `pqshrincs` is not active
+    ("shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes
+    while pqshrincs is active for the next block"). The help of `migratetop2mr` (item 3) names the
+    SHRINCS leaf on every network.
 
 ## Part 1: P2MR
 
@@ -466,23 +472,27 @@ internal key. A leaf is one of:
 | `slh(HEX)` | `<32-byte key> OP_CHECKSLHDSA` | 64 hex characters: a fixed SLH-DSA public key |
 | `slh(XPRV/path/*h)` | the same | The keys made from the hardened children of the node `XPRV/path`. With a hardened step in place of `*h`: one key. |
 | `slh([origin]KEYID:CHAINCODE/*h)` | the same | The form of the line above without the private key: the HASH160 of the public key of the node and its chain code, in hex, after the key origin of the node. |
+| `shrincs(HEX)` | `<48-byte key> OP_CHECKSHRINCS` | 96 hex characters: a fixed SHRINCS public key (Part 6) |
+| `shrincs(XPRV/path/*h)` | the same | The SHRINCS keys made from the hardened children of the node `XPRV/path` (Part 6, SHRINCS keys from a BIP 32 key). With a hardened step in place of `*h`: one key. |
+| `shrincs([origin]KEYID:CHAINCODE/*h)` | the same | As for `slh()`: the form of the line above without the private key. |
 
 * A tree has at least two leaves ("mr() needs at least two leaves"): BIP 360 lets a tree be one
   leaf, and the mempool does not relay a spend of such an output.
-* `mr()` is a top level function only, `slh()` is a leaf of `mr()` only, and `musig()`, multipath
-  keys, and other scripts are not allowed in a leaf.
-* An extended public key in `slh()` is refused. A key in `pk()` that is the node of an `slh()`
-  key, above it or below it is refused, as far as the descriptor shows it. Three things show it:
+* `mr()` is a top level function only, `slh()` and `shrincs()` are leaves of `mr()` only, and
+  `musig()`, multipath keys, and other scripts are not allowed in a leaf.
+* An extended public key in `slh()` or `shrincs()` is refused. A key in `pk()` that is the node of
+  an `slh()` or a `shrincs()` key, above it or below it is refused, as far as the descriptor shows
+  it. Three things show it:
   1. Key origins with one fingerprint, of which one path is the start of the other. A key that is
      written out counts as the start of a path as well: the extended key or the key in `pk()`,
-     the extended key in `slh()` and each key from it to the node, and the node of the form
-     without private key.
+     the extended key in `slh()` or `shrincs()` and each key from it to the node, and the node of
+     the form without private key.
   2. The same key on both sides. On the side of `pk()` that is the extended key and each key on
      the fixed steps of its path (from an extended public key the steps that are not hardened);
-     on the side of `slh()` the keys of the line above.
+     on the side of `slh()` or `shrincs()` the keys of the line above.
   3. The fingerprint of the key above it, which every extended key carries: the extended key in
-     `pk()` is right below the node, or the extended key in `slh()` is right below a key of
-     `pk()`.
+     `pk()` is right below the node, or the extended key in `slh()` or `shrincs()` is right below
+     a key of `pk()`.
 
   **Limit:** two keys that are more than one step apart and are written as different extended
   keys, without key origins of one master key, are not seen as related. Write both keys with
@@ -490,13 +500,17 @@ internal key. A leaf is one of:
 * A descriptor without the private key of the node gives scripts only for the keys that are in the
   descriptor cache of the caller. `deriveaddresses` has none and fails for such a descriptor.
 * A script is described as `mr(...)` when the signing provider knows its tree and all leaves are
-  of the two kinds, and as `addr(...)` otherwise.
+  of the kinds of the table, and as `addr(...)` otherwise.
+* An `slh()` key and a `shrincs()` key of one descriptor are not checked against each other.
 
 `getdescriptorinfo`, `deriveaddresses`, `scantxoutset`, `scanblocks`, `getdescriptoractivity`,
 `generatetodescriptor`, `generateblock`, `utxoupdatepsbt`, `descriptorprocesspsbt` and
 `importdescriptors` read `mr()` while the deployment is active. Otherwise `mr` is not a
 descriptor function, as in v32.1. A wallet reads the descriptors it
-already has whatever the state of the deployment is.
+already has whatever the state of the deployment is. While `pqshrincs` is not active for the next
+block, `importdescriptors` refuses a descriptor with a `shrincs()` key, and the wallet hands out
+no address with a SHRINCS leaf; the other calls of the list read such a descriptor (Part 6, Known
+limits).
 
 ### PSBT
 
@@ -510,6 +524,8 @@ subtype, and the key data.
 | Input | `0x01` SLH-DSA signature | The public key (32 bytes), then the leaf hash (32 bytes) | The signature: 7,856 bytes, or 7,857 with a hash type |
 | Input | `0x02` SLH-DSA key origin | The public key | The number of leaf hashes, the leaf hashes, the fingerprint and the path (as `PSBT_IN_TAP_BIP32_DERIVATION`) |
 | Input | `0x03` Merkle root | None | 32 bytes |
+| Input | `0x04` SHRINCS signature | The public key (48 bytes), then the leaf hash (32 bytes) | The signature, of one of the 256 sizes of Part 6, or one byte more with a hash type |
+| Input | `0x05` SHRINCS key origin | The public key (48 bytes) | As input `0x02` |
 | Output | `0x00` script tree | None | For each leaf, depth first: one byte of depth, one byte of leaf version, the script with its length (as `PSBT_OUT_TAP_TREE`) |
 | Output | `0x01` SLH-DSA key origin | The public key | As input `0x02` |
 
@@ -532,14 +548,18 @@ The signature and the key origin of a Schnorr leaf are in the fields that Taproo
 * An input that spends a tree of one leaf is not signed and not completed from the fields: the
   consensus rules do not run the script of such a leaf, so nothing in the fields would be a
   signature.
-* A signer signs through one kind of leaf (the Schnorr leaf, unless the wallet is set otherwise).
-  It never signs through the other kind in its place. An input is complete as soon as there is
-  a signature for a leaf of either kind. With both, the finalizer takes the witness of the kind
-  it is set to: `finalizepsbt` the smaller one, the Schnorr leaf, and `walletprocesspsbt` the
-  one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, or the SHRINCS leaf of a tree
-  that has one, and a Schnorr signature alone does not complete the input there, Part 4).
+* A signer signs through one kind of leaf (the Schnorr leaf, unless the wallet is set otherwise;
+  set to the SHRINCS leaf, it signs a tree without one through its SLH-DSA leaf, Part 6). It
+  never signs through another kind in its place. An input is complete as soon as there is a
+  signature for a leaf of any kind. With signatures for more than one kind, the finalizer takes
+  the witness of the kind it is set to: `finalizepsbt` the smallest one, the Schnorr leaf, and
+  `walletprocesspsbt` the one of `-p2mrspend` (in Phase B of `pqsunset` the SLH-DSA leaf, or the
+  SHRINCS leaf of a tree that has one, and a Schnorr signature alone does not complete the input
+  there, Part 4).
 * The default hash type of a P2MR input is `SIGHASH_DEFAULT`.
-* No field has a public key above an SLH-DSA key: a key origin is a fingerprint and a path.
+* No field has a public key above an SLH-DSA or a SHRINCS key: a key origin is a fingerprint
+  and a path.
+* There is no output field for a SHRINCS key (Part 6, Not provided).
 
 ### Wallet addresses
 
@@ -568,7 +588,7 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
 * **Limit:** the SLH-DSA keys are made from the same master key as the keys of the other
   descriptors of the wallet. The wallet file holds the master extended public key without
   encryption, and `gethdkeys` prints it. Who has either and a quantum computer gets every key of
-  the wallet, the SLH-DSA keys included. The output scripts, the transactions, `listdescriptors`
+  the wallet, the SLH-DSA and SHRINCS keys included. The output scripts, the transactions, `listdescriptors`
   and PSBTs do not give it. Two more places give a public key at or above a node. The wallet
   file holds the public key of each node without encryption, because a wallet stores a private
   key under its public key: that is so in an encrypted wallet, and in a wallet that has no
@@ -576,8 +596,8 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
   wallet answers `derivehdkey` with the extended public key at whatever path it is asked for,
   the path of a node included.
 * Each SLH-DSA public key is stored when it is made, since nothing public gives it. Making one
-  takes 9 ms: `createwalletdescriptor "p2mr"` takes 18 s with the default key pool of 1,000
-  (2,000 keys). A locked wallet gives out the addresses whose keys it has made, and then reports that
+  takes 9 ms: `createwalletdescriptor "p2mr"` takes about 19 s with the default key pool of
+  1,000 (2,000 keys), and about 55 s for the tree of three leaves (Part 6, measured). A locked wallet gives out the addresses whose keys it has made, and then reports that
   the key pool ran out. A copy of the wallet without private keys (`exportwatchonlywallet`) knows
   the same addresses and cannot make more. The descriptors without private keys cannot be
   imported into another wallet.
@@ -594,14 +614,16 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),slh([fingerprint/360h/coinh/1h/ch]KE
   coin that a wallet has no solving data for, a payment fails with "Missing solving data for
   estimating transaction size" when coin selection takes such a coin, and `sendall` fails: lock
   the P2MR coins with `lockunspent` to pay from the others. The same holds while the deployment
-  is active for a coin whose tree has no leaf of the kind that `-p2mrspend` names.
+  is active for a coin whose tree has no leaf of the kind that `-p2mrspend` names (with
+  `shrincs`, neither a SHRINCS nor an SLH-DSA leaf).
 
 ### Wallet spending
 
 A wallet spends its P2MR coins through the kind of leaf that `-p2mrspend` names: the Schnorr leaf
 (the default, `schnorr`), or the SLH-DSA leaf when it is started with `-p2mrspend=slhdsa`. With
-`-p2mrspend=shrincs` it spends a coin whose tree has a SHRINCS leaf through that leaf and any other
-coin through its SLH-DSA leaf (Part 6, Wallet: spending through SHRINCS). The option decides the
+`-p2mrspend=shrincs`, while `pqshrincs` is active, it spends a coin whose tree has a SHRINCS leaf
+through that leaf and any other coin through its SLH-DSA leaf; while `pqshrincs` is not active it
+spends no P2MR coin (Part 6, Wallet: spending through SHRINCS). The option decides the
 signature and the size that the fee is set for, except in Phase B of `pqsunset`, where the wallet
 uses the SLH-DSA leaf, or the SHRINCS leaf of a tree that has one (Part 4). The table is for the
 tree of two leaves; in the tree of three leaves the SLH-DSA leaf is at depth 2, so its control
@@ -619,8 +641,8 @@ block is 65 bytes and an input through it weighs 32 more:
   of `pqsunset` whatever they say, Part 4).
   `change_type` takes `p2mr`. `getrawchangeaddress` without a type gives an address of the type
   it gave before the wallet had P2MR descriptors (in Phase A of `pqsunset` a P2MR address).
-* **Limit:** a transaction that is funded under one value of `-p2mrspend` and signed under the
-  other pays the fee of the wrong leaf: for each such input up to 27 times too little for an
+* **Limit:** a transaction that is funded under one value of `-p2mrspend` and signed under
+  another pays the fee of the wrong leaf: for each such input up to 27 times too little for an
   SLH-DSA witness, or that much too much for a Schnorr witness. This can happen with
   `fundrawtransaction` or `walletcreatefundedpsbt` when the transaction is signed after a
   restart with the other value, or by another node.
@@ -649,8 +671,11 @@ wallet to P2MR addresses of the same wallet.
 4. Each transaction spends at most `max_inputs` coins and pays everything, less the fee, to one
    new change address of the P2MR type. There is no other output.
 5. **Before a transaction is made, the wallet signs a spend of a made-up output of that address
-   through the Schnorr leaf and one through the SLH-DSA leaf, and checks both witnesses against
-   the rules.** If either fails, nothing goes to that address.
+   through the Schnorr leaf, one through the SLH-DSA leaf and, if the address's tree has a
+   SHRINCS leaf, one through that leaf, and checks each witness against the rules** (for the
+   SHRINCS leaf, the rules of Part 6; that signature is stateless and uses no one-time key). If
+   any fails, nothing goes to that address: a tree without an SLH-DSA leaf is never a
+   destination.
 6. It stops at the first transaction that cannot be made, and at the first one that the mempool
    of the node does not take. If one was sent before, the answer lists what was sent and has the
    reason in `error`; otherwise the reason is the error of the call. A transaction that the
@@ -669,8 +694,15 @@ transaction, in a dry run too; lock it to leave it out.
 
 ### Not provided
 
-* The graphical interface, external signers and hardware wallets: they do not pass the state of
-  the deployment and treat P2MR inputs as v32.1 does.
+* External signers and hardware wallets: they do not pass the state of the deployment and treat
+  P2MR inputs as v32.1 does.
+* The graphical interface signs and sizes P2MR inputs through the wallet, with the wallet's own
+  state of the deployment and `-p2mrspend`, as the RPCs do (it passes no rules, and the wallet
+  reads its own). It signs a SHRINCS leaf only statelessly (Part 6, Wallet: spending through
+  SHRINCS, item 5; `spend_tests/shrincs_gui_signs_stateless`; the other leaves by reading the
+  code, not tested). Its receive tab offers no P2MR address type (Part 4, Not provided), and its
+  coin control dialog has no size for a P2MR input: for a witness program of version 2 it throws
+  "Trying to spend future segwit version script", as in v32.1 (by reading the code, not tested).
 * Miniscript, multisignature scripts or a leaf that needs both kinds of signature inside `mr()`.
 * A choice of the leaf for one transaction or one coin.
 * `analyzepsbt` gives no size and no fee estimate for a P2MR input that is not signed yet.
@@ -686,9 +718,10 @@ transaction, in a dry run too; lock it to leave it out.
 | PSBT fields: each field read and written, fields that are not well-formed, combining, finalizing | `src/test/p2mr_psbt_tests.cpp` |
 | Descriptors and PSBT through the RPCs, with the deployment on and off | `test/functional/feature_p2mr.py` |
 | The wallet: addresses, the keys of BIP 32, locked and encrypted wallets, copies, restarts, spending through each leaf, fees, change, 49 and 50 inputs, deployment off | `test/functional/wallet_p2mr.py` |
-| The check that a P2MR address can be spent from through both leaves; no SLH-DSA private key to sign through the Schnorr leaf | `src/wallet/test/scriptpubkeyman_tests.cpp` |
+| The check that a P2MR address can be spent from through each of its leaves (three-leaf trees: Part 6, Tests); no SLH-DSA private key to sign through the Schnorr leaf | `src/wallet/test/scriptpubkeyman_tests.cpp` |
 | `migratetop2mr`: refusals, dry run, 30 coins of four address types in three transactions, coins that stay, a failure after the first transaction, a backup from before and one with a row of unused addresses, an address that cannot be spent from, a coin that cannot be signed for, coins that only count, a wallet that does not broadcast, transactions that the mempool refuses | `test/functional/wallet_p2mr_migrate.py` |
 | Fuzz targets `descriptor_parse`, `psbt` and `script_sign` cover `mr()`, the fields and the signer | `src/test/fuzz/` |
+| SHRINCS keys, `shrincs()`, the SHRINCS PSBT fields and the wallet's SHRINCS leaf | Part 6, Tests |
 
 ## Part 4: Sunset of ECDSA and Schnorr signatures
 
@@ -703,7 +736,7 @@ This fork implements Phase A, and Phase B, freeze only; the rescue protocol of B
 specified. Without it, Phase B is a freeze: from its first block, a coin that can only be spent
 with an ECDSA or Schnorr signature cannot move at all. That includes every P2PK, P2PKH and P2WPKH
 coin, and every multisig or Taproot coin whose scripts all need such a signature. A P2MR coin
-moves through its SLH-DSA leaf.
+moves through its SLH-DSA leaf, or through its SHRINCS leaf (Part 6).
 
 Everything else in this part is this fork's decision. The decisions are listed with their reasons
 under Decisions (E1 to E8; the tests cite these numbers). The rules exist on regtest only, and
@@ -864,8 +897,8 @@ no longer accepted", when:
 An empty signature keeps the result it has without the rule: the check fails and the script goes
 on. Hash locks, timelock branches, `<empty> <key> OP_CHECKSIG OP_NOT` and 0-of-n `OP_CHECKMULTISIG`
 therefore stay spendable, by whoever knows the rest of the witness. An opcode that is not executed
-(in a branch of `OP_IF` that is not taken) is not affected. `OP_CHECKSLHDSA` is not affected, and
-neither are scripts that are not executed: Taproot leaves of an unknown version, P2MR leaves at
+(in a branch of `OP_IF` that is not taken) is not affected. `OP_CHECKSLHDSA` and `OP_CHECKSHRINCS`
+(Part 6) are not affected, and neither are scripts that are not executed: Taproot leaves of an unknown version, P2MR leaves at
 depth zero, and tapscripts with an `OP_SUCCESSx` opcode.
 
 The script verification flag `SCRIPT_VERIFY_PQ_SUNSET` (name `PQ_SUNSET`) implements this rule.
@@ -941,8 +974,9 @@ While the next block is in Phase B, the wallet keeps the rules of Phase A above,
   already holds a valid witness of the Schnorr leaf of a P2MR output is not signed again: it keeps
   that witness and is not complete. A Schnorr signature that a PSBT holds for a P2MR input, not yet
   made into a witness, stays in the PSBT and does not complete the input: `walletprocesspsbt` signs
-  the input through the SLH-DSA leaf, if the wallet can, and makes the witness of that leaf; with
-  `finalize` false it adds the SLH-DSA signature to the PSBT and makes no witness (not tested). The commands
+  the input through the SLH-DSA leaf, or the SHRINCS leaf of a tree that has one while `pqshrincs`
+  is active, if the wallet can, and makes the witness of that leaf; with `finalize` false it adds
+  that signature to the PSBT and makes no witness (not tested). The commands
   that sign and send (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`) make no such
   transaction.
 
@@ -961,7 +995,7 @@ refuses it (see Known limits).
 |---|---|---|---|
 | E1 | Phase B without a rescue protocol is a freeze. | The rules are on regtest only and off by default, and Phase B shows what the BIP does to wallets only if it exists. The alternative was Phase A alone, until the BIP specifies the protocol. | A freeze is stricter than the Phase B that the BIP describes; it is not a proposal to confiscate coins. |
 | E2 | Phase A allows witness versions 2 to 16 of any valid length and provably unspendable scripts, and nothing else. | Phase A stops new coins from going to output types that have no post-quantum way to be spent: witness versions 0 and 1 and every script that is not a witness program. A P2SH or P2WSH output does not show its script, so the rule goes by output type, and P2MR is the only defined type with a post-quantum leaf. A P2MR output may still have a Schnorr leaf; Phase B stops that leaf from being used. Versions 3 to 16 stay open because a later soft fork cannot allow again what Phase A refuses. An unspendable output holds no coin that a key could take. | Pay-to-anchor outputs become impossible, and zero-fee package relay that depends on them stops working. |
-| E3 | Phase B fails the five signature opcodes when one is executed with a non-empty signature, and every Taproot key path spend; an empty signature keeps today's result; `OP_CHECKSLHDSA` is not affected. | Every ECDSA or Schnorr signature that these opcodes check is non-empty, and the key path is a Schnorr signature. An empty signature proves nothing and can only make a check fail, so keeping its result keeps every script whose spend needs no signature (hash locks, timelocks, 0-of-n) spendable. | Coins behind "empty signature means false" branches stay spendable by whoever knows the rest of the witness. |
+| E3 | Phase B fails the five signature opcodes when one is executed with a non-empty signature, and every Taproot key path spend; an empty signature keeps today's result; `OP_CHECKSLHDSA` and `OP_CHECKSHRINCS` are not affected. | Every ECDSA or Schnorr signature that these opcodes check is non-empty, and the key path is a Schnorr signature. An empty signature proves nothing and can only make a check fail, so keeping its result keeps every script whose spend needs no signature (hash locks, timelocks, 0-of-n) spendable. | Coins behind "empty signature means false" branches stay spendable by whoever knows the rest of the witness. |
 | E4 | Phases count from the first block for which `pqsunset` is active: Phase A 160,000 blocks after it, Phase B 105,120 blocks after that. Regtest options replace both numbers. | The BIP counts from activation; it gives Phase B in years, and 105,120 blocks are two years of 10-minute blocks. A block height is known in advance. The options make the phases reachable in tests. | None on regtest. |
 | E5 | The sunset rules apply to a block only if `pq` is active for it too. | Without `pq` a P2MR output can be spent by anyone, so forcing every output into one would hand the coins to anyone. | A node with `pq` off and `pqsunset` on enforces nothing. |
 | E6 | At the start of Phase A the mempool drops the transactions with a refused output and their descendants; at the start of Phase B it is emptied. | A miner never builds an invalid block from the mempool, and the generate RPCs do not fail. In Phase A the refused transactions are found from their outputs alone; in Phase B any spend can be refused, and emptying needs no script to be run again. | Valid spends, SLH-DSA ones included, are dropped at Phase B and must be broadcast again. |
@@ -1019,9 +1053,13 @@ refuses it (see Known limits).
   `fundrawtransaction`, `walletcreatefundedpsbt` and `psbtbumpfee` refuse every input outside
   P2MR, also an external one whose script needs no signature, such as a hash lock or a timelock
   branch, which the script rule allows (E3).
-* A P2MR coin cannot move in Phase B unless the wallet can sign through an SLH-DSA leaf of its
-  tree. If the wallet knows no such leaf (the tree has none, or the wallet lacks its data), it
-  treats the coin as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
+* A P2MR coin cannot move in Phase B unless the wallet can sign through the leaf that Phase B
+  chooses for its tree: the SHRINCS leaf of a tree that has one while `pqshrincs` is active, and
+  otherwise an SLH-DSA leaf, also for a coin of the tree of three leaves whose descriptor gives the
+  wallet the SLH-DSA private key and not the SHRINCS one (Part 6, Wallet: spending through
+  SHRINCS, item 1; `wallet_pqsunset.py` `test_shrincs_in_phase_b`). If the
+  wallet knows no such leaf (the tree has none, or the wallet lacks its data), it treats the coin
+  as Part 3 treats a coin without a leaf of the kind that `-p2mrspend` names:
   `listunspent` shows it as not solvable, a payment whose coin selection takes it fails with
   "Missing solving data for estimating transaction size", and one that names it as an input
   fails with "Not solvable pre-selected input" and the outpoint. If the wallet knows the leaf but
@@ -1041,10 +1079,12 @@ refuses it (see Known limits).
   `"complete": true` with `hex`, and the mempool may refuse the transaction ("min relay fee not
   met"). Funded in Phase B and signed after a reorg below it by a wallet started with
   `-p2mrspend=schnorr`, it pays the fee of the SLH-DSA witness for a Schnorr witness, that much
-  too much. Fund the transaction again on the side where it is signed.
+  too much. For a coin of the tree of three leaves the witness signed in Phase B is that of the
+  SHRINCS leaf (Part 6, Wallet: spending through SHRINCS, Limits). Fund the transaction again on the
+  side where it is signed.
 * `psbtbumpfee` of a transaction with an input of another party's P2MR coin that was signed
   through the Schnorr leaf sizes that input by its old witness, so in Phase B, where the other
-  party must sign it again through the SLH-DSA leaf, the replacement can pay less than the fee
+  party must sign it again through a post-quantum leaf, the replacement can pay less than the fee
   rate asked for.
 * The schedule (`-vbparams=pqsunset`, `-pqsunsetphasea`, `-pqsunsetphaseb`) must not change for an
   existing data directory. The output rule of Phase A is checked when a block is first accepted,
@@ -1078,7 +1118,7 @@ refuses it (see Known limits).
 | Where `pqsunset` can never be active, the node gives the wallet the phase while another thread holds `cs_main` | `src/test/pqsunset_tests.cpp` |
 | The wallet in Phase A, below the RPCs: the functions that make new addresses for every caller, the graphical interface included, refuse a P2WPKH address for receiving and for change, and a P2MR address in a wallet without P2MR descriptors, with the errors of the RPCs; with P2MR descriptors they give P2MR addresses | `src/wallet/test/wallet_tests.cpp` |
 | The wallet in Phase A: before it, a payment to P2WPKH and change of the type of `-changetype`; in it, payments to P2WPKH and P2TR refused by `sendtoaddress`, `sendmany`, `sendall`, `send`, `walletcreatefundedpsbt`, `fundrawtransaction` and `psbtbumpfee`, and a P2WPKH change address; P2MR change with `-changetype=bech32` and `change_type` `bech32`, after `bumpfee` too; an `OP_RETURN` output; addresses of each type; a wallet without P2MR descriptors before and after `createwalletdescriptor "p2mr"`; `migratetop2mr`; a node without `pqsunset` pays P2WPKH at the same height | `test/functional/wallet_pqsunset.py` |
-| The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; a payment from P2MR coins when the next block is the last of Phase A signs through the Schnorr leaf and pays for that leaf, is dropped at the boundary, and `bumpfee` replaces it with one through the SLH-DSA leaf that pays at least the fee rate times its size and is mined; `sendtoaddress` signs through the SLH-DSA leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SLH-DSA leaf; `walletprocesspsbt` completes through the SLH-DSA leaf a PSBT that got a Schnorr signature, not finalized, before Phase B, and the mempool accepts it; `migratetop2mr` fails; `sendall` leaves the coin | `test/functional/wallet_pqsunset.py` |
+| The wallet in Phase B, after a restart with Phase B from height 130 and `-p2mrspend=schnorr`: a spend of a P2WPKH coin that the mempool held is dropped at the boundary; a payment from P2MR coins when the next block is the last of Phase A signs through the Schnorr leaf and pays for that leaf, is dropped at the boundary, and `bumpfee` replaces it with one through the SHRINCS leaf that pays at least the fee rate times its size and is mined; `sendtoaddress` signs a coin of the tree of three leaves through the SHRINCS leaf, pays at least the fee rate times the size, and is mined in the first block of Phase B; `bumpfee` and `psbtbumpfee` of the dropped spend, and `fundrawtransaction`, `send`, `walletcreatefundedpsbt` and `sendall` naming the P2WPKH coin, are refused; after `abandontransaction` of the dropped spend the coin is listed again; payments larger than the P2MR coins fail with "Insufficient funds"; `listunspent` shows the coin as not spendable and `getbalances` counts it; `signrawtransactionwithwallet` and `walletprocesspsbt` do not complete its spend, and complete a P2MR spend through the SHRINCS leaf; `walletprocesspsbt` completes through the SHRINCS leaf a PSBT that got a Schnorr signature, not finalized, before Phase B, and the mempool accepts it; `migratetop2mr` fails; `sendall` leaves the coin; a wallet with a coin of each tree spends, with `sendall`, the coin of the tree of three leaves through its SHRINCS leaf (control block of 65 bytes) and the coin of the tree of two leaves through its SLH-DSA leaf, pays at least the fee rate times the size, and is mined; a three-leaf coin whose descriptor gives only the SLH-DSA private key, and the coins of a wallet with two-leaf coins only (PSBT, `sendtoaddress`, `bumpfee`), are spent through the SLH-DSA leaf (`test_shrincs_in_phase_b`) | `test/functional/wallet_pqsunset.py` |
 
 ## Part 5: the pqsignet test network
 
@@ -1175,7 +1215,8 @@ A node on `pqsignet` (in the test, one given a 1-of-2 challenge of its own with
 * lets a wallet move coins from `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses to a
   `tb1z...` P2MR address with `createwalletdescriptor "p2mr"` and `migratetop2mr {"dry_run":
   false}`, and with `-p2mrspend=slhdsa` spend a migrated coin through the SLH-DSA leaf, with a
-  7,856-byte signature in the witness. The wallet needs a fallback fee or a fee rate for this: on
+  7,856-byte signature in the witness. The wallet's addresses there have three leaves (Part 6), so
+  that leaf is at depth 2. The wallet needs a fallback fee or a fee rate for this: on
   a node without `-fallbackfee` the chain has no fee estimate, and `migratetop2mr {"dry_run":
   false}` fails with error -4, "Fee estimation failed. Fallbackfee is disabled. Wait a few blocks or
   enable -fallbackfee." The ranged descriptors of the wallet use coin type 1.
@@ -1354,7 +1395,7 @@ the README have not been run (see Not provided).
 | A block made with a wallet that holds only key 2 accepted by the other node (`test_spare_key`) | `test/functional/feature_pqsignet.py` |
 | An unsigned block and the same block signed by a third key refused with `bad-signet-blksig`, the tip unchanged; signed by key 1 it is accepted (`test_bad_blocks`) | `test/functional/feature_pqsignet.py` |
 | Coins on `legacy`, `p2sh-segwit`, `bech32` and `bech32m` addresses: `migratetop2mr {"dry_run": false}` refused with the error above on a node with `-fallbackfee=0`; coin type 1 in the wallet's ranged descriptors; `-vbparams=pq:0:1` and `-vbparams=pqshrincs:-2:9223372036854775807` refused at startup; after a restart with `-fallbackfee=0.0001` the coins moved with 4 inputs in all, mined, and held on `tb1z...` addresses, less the fees reported (`test_migration`) | `test/functional/feature_pqsignet.py` |
-| With `-p2mrspend=slhdsa` a payment from migrated coins mined with a 7,856-byte signature in every input (`test_slhdsa_spend`) | `test/functional/feature_pqsignet.py` |
+| With `-p2mrspend=slhdsa` a payment from migrated coins mined with a 7,856-byte signature and a 65-byte control block (the tree of three leaves, Part 6) in every input, and a coin of an imported tree of two leaves found and spent with a 33-byte control block (`test_slhdsa_spend`) | `test/functional/feature_pqsignet.py` |
 | A block signed by key 1 with a P2MR spend whose SLH-DSA signature has one bit changed refused with "block-script-verify-flag-failed (Invalid SLH-DSA signature)", the tip unchanged; the same block with the valid spend accepted (`test_pq_rules_in_blocks`) | `test/functional/feature_pqsignet.py` |
 | The message start of the public network in the framework's table equals the one derived from its challenge; a v1 connection to and from a node of the default signet ended at the first message with the log line above; neither network's node accepts the other's block 1 (`bad-signet-blksig`) or its header ("Must submit previous header (<hash>) first"), and neither tip moves (`test_other_network`) | `test/functional/feature_pqsignet.py` |
 | A v2 connection to and from a node of the default signet: listed as `detecting`, version 0 and no user agent, no version handshake, ended by `-peertimeout` (5 seconds in the test) with "V2 handshake timeout", or earlier with "V2 transport error: missing garbage terminator"; one connection of at most six must end by the timeout; neither chain changes (`test_other_network_v2`) | `test/functional/feature_pqsignet.py` |
@@ -1377,14 +1418,16 @@ The scheme is the draft BIP "SHRINCS: A Compact Hash-Based Signature Scheme" as 
 2026-12-05 ([shrincs-bip](https://github.com/SHRINCS/shrincs-bip), commit `0dc3bf3`), which has no
 BIP number. The draft is not final: a later revision can change every byte of a signature (H2).
 Everything else in this part is this fork's decision; the decisions are listed under Decisions (H1
-and H2). The measured numbers below are from [signature-comparison.md](signature-comparison.md),
-which says how each was obtained.
+to H7), and the places where this part differs from the draft under Differences from the draft.
+The measured numbers of the opcode below are from [signature-comparison.md](signature-comparison.md),
+which says how each was obtained; the numbers of the wallet were measured on regtest with this
+code, and each section says how.
 
 | Item | Value |
 |---|---|
 | Opcode | `OP_CHECKSHRINCS`, byte `0x81` |
 | Scheme | `shrincs_verify` of the draft with an empty context string |
-| Public key | 48 bytes: `pk_seed`, the root of the stateless tree and the root of the stateful tree, 16 bytes each |
+| Public key | 48 bytes: `pk_seed`, the root of the stateless tree and the root of the stateful tree, 16 bytes each (the draft's `PK = pk_seed + sl_root + sf_root`) |
 | Signature, stateful | 531 + ⌈min(d, 64) / 8⌉ + 16 d bytes for a one-time key at depth d (1 to 255): 548 to 4,619 bytes |
 | Signature, stateless | 5,777 bytes |
 | Hash type | Optionally one byte after the signature, as in Part 2 |
@@ -1405,8 +1448,10 @@ Taproot leaves, where it stays that. Programs that print scripts, this one inclu
 
 The rules apply to a block only while `pq` is active for it too. While both are, the script
 verification flag `SCRIPT_VERIFY_SHRINCS` (shown as `SHRINCS`) is part of the block's consensus
-flags, and of the flags of the mempool for the next block. `-vbparams=pqshrincs:-1:9223372036854775807`
-with `pq` off is accepted on regtest and enforces nothing.
+flags, and of the flags of the mempool for the next block. At an activation by signalling on
+regtest this was checked by reading the code, not by a test.
+`-vbparams=pqshrincs:-1:9223372036854775807` with `pq` off is accepted on regtest and enforces
+nothing.
 
 `-vbparams` cannot change the `pqshrincs` deployment on any other network: the node refuses to
 start ("The pqshrincs deployment can only be changed on regtest."). The chain parameters of those
@@ -1461,7 +1506,8 @@ shows that one one-time key signed two messages: both signatures verify. Avoidin
 signer's task.
 
 Phase B of Part 4 (`SCRIPT_VERIFY_PQ_SUNSET`) fails ECDSA and Schnorr checks only, and does not
-affect `OP_CHECKSHRINCS` (not tested).
+affect `OP_CHECKSHRINCS`: a wallet's SHRINCS spends are mined in Phase B (`wallet_pqsunset.py`,
+`test_payment_in_phase_b` and `test_shrincs_in_phase_b`).
 
 ### Signature message
 
@@ -1479,8 +1525,8 @@ size above 520 bytes fails, as before. In a P2MR leaf in which the rules apply, 
 
 ### Cost
 
-Measured on an Apple M5 Max with SHA-256 hardware instructions, one thread, by the benchmarks in
-`src/bench/shrincs.cpp` (medians; [signature-comparison.md](signature-comparison.md), Times):
+Measured on an Apple M5 Max with SHA-256 hardware instructions, one thread (medians;
+[signature-comparison.md](signature-comparison.md), Times):
 
 | Signature | Size (bytes) | Verification |
 |---|---:|---:|
@@ -1490,6 +1536,11 @@ Measured on an Apple M5 Max with SHA-256 hardware instructions, one thread, by t
 | Stateless | 5,777 | 43,704 ns |
 | For comparison: Schnorr, BIP 340 | 64 | 13,284 ns |
 | For comparison: SLH-DSA-SHA2-128s (Part 2) | 7,856 | 60,362 ns |
+
+The four SHRINCS rows are from the benchmarks in `src/bench/shrincs.cpp`. The Schnorr and SLH-DSA
+rows are `SchnorrVerify` and `SLHDSAVerify` from the main table of signature-comparison.md, not from
+`src/bench/shrincs.cpp`; Schnorr ranged 13,284 to 13,887 ns across runs, and the worst-case figure
+of 277.73 ns per weight unit below uses 13,887.
 
 A check costs at least the size of its signature in validation weight. The worst case for each
 weight unit, with SHA-256 without hardware instructions, is 55.73 ns, computed from the draft's
@@ -1507,6 +1558,9 @@ at depth 1 (a Schnorr leaf and a SHRINCS leaf; leaf script 50 bytes, control blo
 | Stateless | 6,244 | 1,561 |
 | For comparison: SLH-DSA (Part 2) | 8,307 | 2,077 |
 
+The wallet's tree has three leaves, so its SHRINCS leaf is at depth 2 and every number of this
+table is 8 vB larger there (Wallet: spending through SHRINCS).
+
 Valid signatures are stored in the signature cache under their own domain, separate from ECDSA,
 Schnorr and SLH-DSA entries.
 
@@ -1517,29 +1571,26 @@ Schnorr and SLH-DSA entries.
   keep the limits of Part 2.
 * A public key of an undefined size is non-standard (step 5).
 
-### Decisions
+### SHRINCS keys from a BIP 32 key
 
-| # | Decision | Reason | Cost |
-|---|---|---|---|
-| H1 | `pqshrincs` (bit 1) is a deployment of its own, separate from `pq`. It is always active on regtest and `pqsignet`, never active on main, testnet3, testnet4 and signet, and `-vbparams=pqshrincs` is refused outside regtest. Its rules apply only where `pq` is active too. | Part 1 to 3 stay as they are, and the SHRINCS rules can be switched off on regtest on their own, which shows that they are a soft fork and that the node behaves as before without them. Active on the two networks where `pq` is, so that wallets and tests can use SHRINCS without an option. | The January 2027 drafts may change the scheme, the leaf version or the output type: the rules then change, and `pqsignet` (not online yet) starts a new chain. |
-| H2 | The scheme is the draft of 2026-12-05: `OP_CHECKSHRINCS` is `0x81` and the key version is 4. | SHRINCS is the hash-based scheme being proposed for Bitcoin. A payment through its first one-time key costs 254 vB against 2,077 vB for SLH-DSA, and a signer that has lost its state signs statelessly under the same key. The draft's sizes have been stable since 2026-08-26. | A new draft is a breaking change: signatures made under this one would not verify under it. The draft has no negative test vectors, and its security analysis is not yet peer reviewed. |
+A SHRINCS key is made from the private key of a BIP 32 child key, as an SLH-DSA key is (Part 3):
 
-### Tests
+1. `I = HMAC-SHA512(key = "bitcoin-pq SHRINCS", data = the 32 bytes of the private key)`
+2. The seed of the draft's key generation is `I[0:48]`: `sk_seed`, `sk_prf` and `pk_seed`, 16 bytes
+   each.
+3. The stateful tree has the shape the draft recommends for most uses: unbalanced, of depth 255,
+   with 256 one-time keys. One-time key i (0 to 254) is at depth i + 1, and key 255 at depth 255.
 
-| What | Where |
+| Private key of the child | SHRINCS public key |
 |---|---|
-| The draft's 6 key generations and 4 signatures, and 6 keys, 37 signatures and 210 verdicts made with the draft's reference implementation; no stateful signature that differs in one bit verifies, nor a stateless one changed in any of its first 640 bits or in one bit of every later byte | `src/test/shrincs_tests.cpp` |
-| The opcode: valid stateful and stateless signatures with every hash type, changed bits, other keys and key versions, wrong sizes and hash types, empty signatures; two messages signed with one one-time key both verify; where it is defined; the opcode scan; stack element sizes; validation weight; signature cache; relay policy; each spend the rules reject is valid without the `SHRINCS` flag | `src/test/checkshrincs_tests.cpp` |
-| Deployment: bit 1 on every network, shared with no other deployment; always active on regtest and `pqsignet`, never on the other four (`deployment_defaults`); `-vbparams=pqshrincs:...` and a caller that builds the parameters refused outside regtest (`deployment_only_changeable_on_regtest`); on regtest with `pq` off, scheduled or scheduled to fail, `pqshrincs` is off too unless `-vbparams=pqshrincs:...` is given (`deployment_follows_pq`); the `SHRINCS` flag for block 1 on regtest by default, not with `pqshrincs` off, and not with `pq` off whether `pqshrincs` is switched on or not (`block_flags_*`) | `src/test/checkshrincs_tests.cpp` |
-| Active for block 1 and block 1,000 on `pqsignet` and with another challenge; never active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit; `-vbparams=pqshrincs:0:1` refused on `pqsignet` | `src/test/pqsignet_tests.cpp` |
-| End to end on regtest, signed by the independent Python implementation: stateful and stateless spends mined and measured, invalid signatures refused in the mempool and in blocks by a node with the defaults and accepted in blocks by a node with `pqshrincs` off; `getdeploymentinfo` and `getblocktemplate` with the defaults, with `pqshrincs` off, with `pq` off, scheduled or scheduled to fail, and with both scheduled | `test/functional/feature_shrincs.py` |
-| `getdeploymentinfo` lists `pqshrincs` as active and `SHRINCS` in `script_flags`; `getblocktemplate` lists `pqshrincs` in `rules` | `test/functional/rpc_blockchain.py`, `test/functional/mining_basic.py` |
-| On `pqsignet`: `pqshrincs` active and in `rules`; `-vbparams=pqshrincs:-2:9223372036854775807` refused at startup | `test/functional/feature_pqsignet.py` |
-| Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
-| Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with byte `0x81` that failed as `OP_SUCCESS129` | `src/test/fuzz/script_flags.cpp` |
-| Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
-| Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags | `src/test/fuzz/signature_checker.cpp` |
-| The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
+| `01` 32 times | `f5c149344cdab852a3892586aca834ef18d4656e03aa48cfbb6fb513a731af2e526a0b44716781d7a43ab494d1f26495` |
+| `fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140` | `26a2cc1c7ba816c8c4787841019ef479234ce280e25f3317825283b468bef4180bdd7b2dab298980735d91bd98ed2169` |
+| `2b483c8355cdc225f3672038c93a23f0d4638ef7f1d9175e25f3d335443c132c` | `cbc304bd7993281eed3cf92d900cb9720e8b936aa2c20dc50b1aaf875117810542f30d948aa02e4ba875f4e1aa2f233e` |
+
+The child is a hardened child of the node, and no public key of the node or of a key above it is
+shown, for the reason Part 3 gives. The descriptor forms are in the table of Part 3, Descriptors,
+and the PSBT fields (input subtypes `0x04` and `0x05`) in Part 3, PSBT.
+
 ### Wallet: SHRINCS keys
 
 While `pqshrincs` is active for the next block, `createwalletdescriptor "p2mr"` makes a tree of
@@ -1576,8 +1627,12 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),{shrincs([fingerprint/360h/coinh/3h/
   are refused, and `createwalletdescriptor "p2mr"` makes the two-leaf pair active again instead
   of failing; when `pqshrincs` is active again, the same call makes the three-leaf pair active
   again. No third pair is made, each pair goes on from the index it had reached, and the coins on
-  both pairs stay found and spent. Only P2MR descriptors are made active again this way: for the
-  other address types an existing descriptor still gives "Descriptor already exists".
+  both pairs stay found and spent. `createwalletdescriptor "p2mr"` makes active again any
+  existing P2MR pair that it would make, also one that `encryptwallet` retired when it is called
+  with that pair's `hdkey`; only P2MR descriptors are made active again this way (for the other
+  address types an existing descriptor still gives "Descriptor already exists",
+  `wallet_createwalletdescriptor.py` `test_imported_other_keys`). The call needs
+  an unlocked wallet, as in v32.1.
 * Each SHRINCS public key is stored when it is made, as the SLH-DSA keys are. A locked wallet
   gives out the addresses whose keys it has made, and then reports "Keypool ran out, please call
   keypoolrefill first": it never gives an address it has no keys for.
@@ -1593,18 +1648,21 @@ mr({pk([fingerprint/360h/coinh/0h]XPUB/c/*),{shrincs([fingerprint/360h/coinh/3h/
   sooner on a slower or busier machine.
 
 **Stateless unless told otherwise.** A wallet signs through the SHRINCS leaf with the stateless
-path (about 1,570 vB per input) unless `shrincs_stateful` was set when it made or imported its
-first SHRINCS keys. Then it signs with one-time keys (about 262 vB per input), recorded in the state file
-beside `wallet.dat`.
+path (about 1,516 vB per input; 1,569 vB for a payment from one coin) unless `shrincs_stateful`
+was set when it made or imported its first SHRINCS keys. Then it signs with one-time keys (about
+209 vB per input at the first one-time key; 262 vB for a payment from one coin), recorded in the
+state file beside `wallet.dat`.
 
 * `createwalletdescriptor "p2mr" {"shrincs_stateful": true}` is the opt-in. It is accepted only
-  by the call that makes the wallet's first SHRINCS keys (a later call: "shrincs_stateful is
+  by the call that makes the wallet's first SHRINCS keys, or by a wallet that signs statefully
+  already (otherwise: "shrincs_stateful is
   accepted only by the call that makes the wallet's first SHRINCS keys"), only for the
   three-leaf tree ("shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the
   wallet makes while pqshrincs is active for the next block"), and it cannot be undone. Its help
   says it is safe only if the wallet's directory is never copied, restored from a backup or
   loaded elsewhere, and no other wallet is made from the same seed.
-* It is refused for a wallet that may share its keys with another wallet: "shrincs_stateful is
+* It is refused for a wallet whose database records that it may share its keys with another
+  wallet (the events below): "shrincs_stateful is
   refused: REASON. Another wallet may hold the same SHRINCS keys, and two stateful copies would
   sign two messages with one one-time key". The same refusal answers `importdescriptors` with
   `shrincs_stateful`, whose help carries the same warning. An import with `shrincs_stateful` is
@@ -1612,12 +1670,13 @@ beside `wallet.dat`.
   keys, or by a wallet that signs statefully already (several such imports in one call into a
   blank wallet are accepted): a wallet that made or imported SHRINCS keys without it is refused
   with "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS
-  keys", even for its own descriptors. Each of these events records REASON in the wallet database, for good, and
-  makes a stateful state stateless-only:
+  keys", even for its own descriptors. Each of these events, where `pqshrincs` can be active
+  (below), records REASON in the wallet database, for good, and makes a stateful state
+  stateless-only:
 
   | Event | REASON |
   |---|---|
-  | `restorewallet` (it also writes the state file stateless-only before the wallet loads) | the wallet was restored from a backup |
+  | `restorewallet` (it also writes the state file stateless-only, before it copies the backup) | the wallet was restored from a backup |
   | `migratewallet`: the legacy wallet, or its backup, can be migrated again, and each copy makes the same SHRINCS keys from the same seed | the wallet was migrated from a legacy wallet |
   | `importdescriptors` of a descriptor with SHRINCS private keys, without `shrincs_stateful` | a descriptor with SHRINCS private keys was imported without shrincs_stateful |
   | `importdescriptors` of any other descriptor with private keys: `createwalletdescriptor "p2mr" {"hdkey": ...}` can make SHRINCS keys from it | a descriptor with private keys was imported |
@@ -1626,6 +1685,16 @@ beside `wallet.dat`.
 
   The record stays when the state file is deleted or put back from before. A wallet that loads
   with a stateless-only state file and no record writes the record.
+
+  **The events are recorded only where `pqshrincs` can be active:** where the chain parameters of
+  the node's network do not make `pqshrincs` never active (`ShrincsCanBeActive()` in
+  `src/wallet/walletutil.cpp`). That is regtest by default, regtest with
+  `-vbparams=pqshrincs:<start>:<timeout>` for any start other than -2 (also while the deployment
+  is only scheduled), and `pqsignet`. The same event anywhere else writes nothing (the bullet
+  "Where `pqshrincs` cannot be active" below). So a wallet that once imported private keys
+  without `shrincs_stateful` where `pqshrincs` can be active, its own two-leaf descriptors
+  included, never signs statefully; one that imported them anywhere else can opt in later (Known
+  limits).
 * `getwalletinfo` reports the mode in `shrincs_signing`: `{"mode": "stateful"}`, or
   `{"mode": "stateless-only", "reason": REASON}`, where REASON is that of the state file, of the
   record, or "shrincs_stateful was not set when the wallet made its first SHRINCS keys". The
@@ -1633,34 +1702,50 @@ beside `wallet.dat`.
   block; otherwise `getwalletinfo` answers as before.
 * A backup taken before the wallet had P2MR descriptors and restored elsewhere makes the same
   SHRINCS keys with `createwalletdescriptor "p2mr"` as the original wallet. By default neither
-  signs statefully; the restored one can never opt in.
+  signs statefully; the restored one can never opt in if it was restored where `pqshrincs` can be
+  active.
+* `encryptwallet` of a stateful wallet keeps it stateful: its new descriptors are made from the
+  wallet's own new master key.
 * **Where `pqshrincs` cannot be active** (main, testnet3, testnet4, signet, and regtest where it
   is never active: with `-vbparams=pqshrincs:-2:...`, or with `pq` not always active and no
   `-vbparams=pqshrincs:...`), none of these events writes anything: `restorewallet` writes no
-  state file, as in v32.1.
+  state file, as in v32.1. A wallet that went through one of them there carries no mark (Known
+  limits).
 * **Limit:** a wallet cannot tell that it is a copy when nothing recorded it. A wallet file or
-  directory copied by hand, a wallet restored, migrated or made from a dump by a program that
-  does not record it (Bitcoin Core v32.1, or this program at a time when `pqshrincs` could not be
+  directory copied by hand, a wallet restored, migrated, made from a dump or given private keys
+  (`importdescriptors`, `addhdkey`) by a program that does not record it (Bitcoin Core v32.1, a
+  version of this program from before SHRINCS, or this program where `pqshrincs` cannot be
   active on that chain), or another wallet made from the same seed (by such a copy, or by a
   wallet that imported the same seed before this rule), can opt in as if it were the only one.
-  If two of them sign statefully, a one-time key can sign two messages, and then anyone can forge
-  a spend of that key. The wallet notices only another stateful wallet of the same keys loaded
-  in the same process (both turn stateless-only; an opt-in that ends so returns a warning,
-  "shrincs_stateful was accepted, but the wallet signs with the stateless path only from now on:
-  REASON") and the other wallet's signatures that reach it.
-  Only opt in on a wallet that has never left the one device that signs with it.
+  This includes every wallet restored, migrated or made from a dump, and every wallet that
+  imported a private key, on main, testnet3, testnet4 or signet, or on regtest where `pqshrincs`
+  is never active: it carries no mark, and if `pqshrincs` later becomes active on that chain it
+  can opt in as if it were the only copy. The same holds for the
+  wallet directory loaded in this node after the original was unloaded; for `wallet.dat` and its
+  state file put back to older copies (together, by a file-system or VM snapshot, or one after the
+  other with no load in between); and for the same keys imported with `shrincs_stateful` into a
+  wallet that is not loaded beside this one. An import with `shrincs_stateful` marks nothing for
+  the other private keys of the same descriptor: if one of them is the master key of another
+  wallet, `createwalletdescriptor "p2mr" {"hdkey": ...}` on this wallet makes that wallet's SHRINCS
+  keys and signs them statefully. If two of them sign statefully, a one-time key can sign two
+  messages, and then anyone who sees both signatures can forge a spend of that key. The wallet
+  notices only another stateful wallet of the same keys loaded in the same process (both turn
+  stateless-only; an opt-in by `createwalletdescriptor` or `importdescriptors` that ends so
+  returns a warning, "shrincs_stateful was accepted, but the wallet signs with the stateless path
+  only from now on: REASON", `wallet_shrincs_create.py` `test_opt_in_that_ends_stateless`) and the
+  other wallet's
+  signatures that reach it (What the wallet guarantees,
+  detects and cannot detect, below). Only opt in on a wallet that has never left the one device
+  that signs with it.
 
-| Test | File |
-|---|---|
-| The three-leaf descriptor: its text, the three private keys kept, no key at or above the SHRINCS node, the addresses need both nodes, the SHRINCS key from the hardened child; without the leaf the two-leaf descriptor (`p2mr_wallet_descriptor_with_shrincs_leaf`) | `src/wallet/test/scriptpubkeyman_tests.cpp` |
-| A migrated wallet is marked and refuses the opt-in (`shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully`); the first reason is kept (`shrincsstate_tests_wallet/first_mark_is_kept`); on main nothing is recorded (`shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`) | `src/wallet/test/shrincsstate_tests.cpp` |
-| The three-leaf descriptors and addresses equal those made in Python from the master key; no extended public key inside `shrincs(`; stateless by default and so reported; the opt-in, kept after a restart, and refused when made a second time; two leaves with `pqshrincs` off and `getwalletinfo` unchanged; a two-leaf wallet gets the three-leaf pair, keeps finding and spends its old coin; with `pqshrincs` off, on, off and on across restarts, `createwalletdescriptor "p2mr"` makes the pair that fits active again, makes no third pair, and every coin on both pairs is spent; a wallet that made its SHRINCS keys statelessly cannot opt in by importing its own descriptors with `shrincs_stateful`, while a blank wallet can, in one call; `encryptwallet` chooses the tree by `pqshrincs`; a backup restored on a second node makes the same keys, refuses the opt-in through both RPCs, also after its state file is deleted; an import of `listdescriptors true`, of another seed, `addhdkey` with a key, and `createfromdump` refuse the opt-in; a stateful wallet that imports a private key turns stateless-only; a locked wallet runs out of addresses and gives none it cannot sign for; a restore on signet writes no state file | `test/functional/wallet_shrincs_create.py` |
 ### Wallet: spending through SHRINCS
 
 While `pqshrincs` is active, a wallet started with `-p2mrspend=shrincs` spends its P2MR coins
 through the SHRINCS leaf of the three-leaf tree `{Schnorr, {SHRINCS, SLH-DSA}}`. The SHRINCS and
 SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr leaf is at depth
-1 (33 bytes). The size that the fee is set for is taken from the tree of the coin.
+1 (33 bytes). The size that the fee is set for is taken from the tree of the coin. While
+`pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not
+through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
 
 1. **The leaf is chosen per input.** A coin whose tree has a SHRINCS leaf is sized and signed
    through it; a coin whose tree has none (the two-leaf tree `{Schnorr, SLH-DSA}`) through its
@@ -1671,23 +1756,27 @@ SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr
 2. **Stateful or stateless.** A wallet that opted in with `shrincs_stateful` (Wallet: SHRINCS keys
    above) and whose state file it trusts signs with the next one-time key; every other SHRINCS
    signature is stateless (5,777 bytes). A transaction that is signed in the call that funds it
-   (`sendtoaddress`, `sendmany`, `bumpfee`, `send`, `sendall`) is sized from the state under the
-   same hold of the wallet lock that signs it. Its
-   signed size is checked against the size its fee was set for: a larger one (an input sized for a
-   one-time key and signed statelessly, because the state changed in between) is refused with
-   "The signed transaction is larger than its fee was set for: ...", and nothing is sent. The size
-   its fee was set for is the one computed when the fee was set, not one computed again before it
-   is signed. So its fee is at
-   least the fee rate times the size of the signed transaction. A transaction that is
-   signed in another call or by another wallet (`fundrawtransaction`, `walletcreatefundedpsbt`,
-   `psbtbumpfee`, a wallet without private keys,
-   locked, or with an external signer) is sized for the stateless signature plus one byte, the
-   largest.
-3. **A one-time key never signs two messages.** `bumpfee` and every other signing of a changed
-   transaction take the next one-time key. Signing the same transaction again
-   (`signrawtransactionwithwallet`, `walletprocesspsbt`) while the wallet stays loaded gives the
-   same signature, bit for bit, and uses no further key. After the wallet is loaded again it signs
-   that transaction with the next one-time key: another signature, and one more key used.
+   (`sendtoaddress`, `sendmany`, `bumpfee`, `sendall`, and `send`, also with `psbt: true` or
+   `add_to_wallet: false`, which return it signed) is sized from the state under the same hold of
+   the wallet lock that signs it. The wallet keeps the size that the fee was set for, computed
+   when the fee was set, and refuses a signed transaction that is larger, by any amount (an input
+   sized for a one-time key and signed statelessly, because the state changed in between), with
+   "The signed transaction is larger than its fee was set for: ...": nothing is sent or added to
+   the wallet. A signed transaction of that size or smaller is accepted. So its fee is at least the
+   fee rate times the size of the signed transaction (`wallet_shrincs_spend.py`
+   `test_switch_between_funding_and_signing`, for `sendtoaddress`, `send` and `bumpfee` with
+   `-testshrincsswitch`; `spend_tests/shrincs_switch_after_funding_refused` and
+   `shrincs_bumpfee_signed_size_checked`). A transaction that is signed in another call or by
+   another wallet (`fundrawtransaction`, `walletcreatefundedpsbt`, `psbtbumpfee`, a wallet without
+   private keys, locked, or with an external signer) is sized for the stateless signature plus one
+   byte, the largest.
+3. **One copy of the wallet never signs two messages with one one-time key.** `bumpfee` and
+   every other signing of a changed transaction take the next one-time key. Signing the same
+   transaction again (`signrawtransactionwithwallet`, `walletprocesspsbt`) while the wallet stays
+   loaded gives the same signature, bit for bit, and uses no further key. After the wallet is
+   loaded again it signs that transaction with the next one-time key: another signature, and one
+   more key used. Copies of the wallet are not covered (What the wallet guarantees, detects and
+   cannot detect).
 4. **In Phase B of `pqsunset`** the wallet signs a coin through its SHRINCS leaf when its tree has
    one (as item 1 says) and `pqshrincs` is active, and otherwise through its SLH-DSA leaf, whatever `-p2mrspend`
    says, as the first item of The wallet in Phase B (Part 4) says too. The check of a Phase B
@@ -1705,7 +1794,8 @@ SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr
    does not trust: after a restart it signs statelessly, also when the old state file is put back
    alone.
 
-Measured on regtest, a payment from one coin at a three-leaf address to one P2MR output:
+Measured on regtest, a payment from one coin at a three-leaf address to one P2MR output
+(`wallet_shrincs_spend.py`, `test_one_leaf_each`, asserts these sizes):
 
 | Leaf | Signature | Weight | Size |
 |---|---|---|---|
@@ -1721,6 +1811,229 @@ an input is that of the payment less 214), not measured on their own.
 |---|---|
 | A transaction funded under one leaf and signed under another pays the fee of the wrong leaf (the limit of Part 3, Wallet spending). Funded for SHRINCS and signed through SLH-DSA (signed by a node started with `-p2mrspend=slhdsa`, or without `pqshrincs` active) | Sized 1,516 vB, signed 2,032 vB: 516 vB of fee too little |
 | The same, funded under `-p2mrspend=schnorr` and signed through SHRINCS, stateless | Sized 75 vB, signed 1,516 vB: 20 times too little |
-| Funded in one call (sized stateless plus one byte) and signed statefully | Sized 1,516 vB, signed 209 vB: about 7 times too much |
+| Funded by one call (sized stateless plus one byte) and signed statefully by another | Sized 1,516 vB, signed 209 vB: about 7 times too much |
 | The graphical interface signs statelessly a coin that the wallet could sign statefully | 1,516 vB in place of 209 vB |
 | A later one-time key makes a larger stateful signature. A transaction sized and signed in one call pays for it; one funded first is sized for the stateless signature | Measured: 548 bytes at the first key, 564 at the second |
+
+### What the wallet guarantees, detects and cannot detect
+
+The wallet keeps a state file beside `wallet.dat` (`wallet.dat.shrincs`) with the next one-time
+key of each SHRINCS key that has signed, and a generation number that rises with every write of
+that file. Before each stateful signature it writes the new state file to a temporary file,
+flushes it, renames it over the state file and flushes the directory, then records the generation
+in `wallet.dat`, and only then signs; every other write of the state file is recorded in
+`wallet.dat` the same way, a switch to stateless-only before the file is written (item 7 above).
+A state file older than the recorded generation, or one it cannot trust, makes the wallet sign
+statelessly for good. Crashes were tested as a killed process only.
+
+"Guaranteed" holds inside one copy of the wallet. "Detected" means that the wallet sees the case
+and answers it by signing statelessly from then on. "Not detectable" means that a one-time key can
+sign two messages.
+
+| Situation | Class | Rests on | Test |
+|---|---|---|---|
+| Several signing calls at once that spend coins of one key | **Guaranteed**: each one-time key once, no call fails | the wallet lock, then the lock of the state | `wallet_shrincs.py` `test_w6_concurrent` (8 calls: keys 0 to 7, each once) |
+| The process killed at any of 5 points between deciding to sign and releasing the signature | **Guaranteed**: it restarts stateful, and no later signature uses a one-time key that one before the kill could have used | write order: temporary file, flush, rename, directory flush, database record, signature | `wallet_shrincs.py` `test_w5_crash_points` (`-testshrincscrash`, each point 2 times by default) |
+| The process killed after a signature was returned, before it was broadcast | **Guaranteed**: the one-time key stays used | as above | `wallet_shrincs.py` `test_w4_kill_after_signing` |
+| A write of the state file, or its record in the database, fails | **Guaranteed**: no signature; the one-time key counts as used | error checks | `shrincsstate_tests/write_failure_gives_no_key` |
+| A key of the wallet turns stateless-only between funding and signing (another wallet of the process with the same keys) | **Guaranteed**: a transaction signed larger than its fee was set for is refused; nothing is sent, and no one-time key signs another message | the size kept from funding; a one-time key is recorded before it signs | `wallet_shrincs_spend.py` `test_switch_between_funding_and_signing`, `spend_tests/shrincs_switch_after_funding_refused` |
+| An `importdescriptors` request that fails its checks | **Guaranteed**: no change of the SHRINCS state, no state file, no mark | every descriptor of the request is checked first | `wallet_shrincs_create.py` `test_import_is_a_copy` |
+| The same message signed again | **Guaranteed**: the same one-time key and the same signature while the wallet stays loaded; after it is loaded again, the next key | deterministic signing; a memo per key and signature hash | `wallet_shrincs_spend.py` `test_bumpfee_and_resigning`, `wallet_shrincs.py` `test_w9_psbt`, `shrincsstate_tests/same_message_same_one_time_key` |
+| `bumpfee`; a candidate transaction that `sendtoaddress` or `sendall` drops | **Guaranteed**: one new one-time key per bump; a dropped candidate is not signed | each version is another message; candidates are built unsigned | `wallet_shrincs.py` `test_w7_bumpfee` and `test_keys_per_call`, `wallet_shrincs_spend.py` `test_bumpfee_and_resigning` |
+| The last of the 256 one-time keys of a key | **Guaranteed**: one-time key 255 is recorded as used before it signs; after it, that key signs statelessly | write first | `shrincsstate_tests/last_one_time_key` |
+| A locked wallet | **Guaranteed**: it cannot sign; `sendall` returns an incomplete PSBT, which `walletprocesspsbt` completes after the wallet is unlocked | the private keys are encrypted | `wallet_shrincs.py` `test_locked_sendall` |
+| The graphical interface; the proof of `migratetop2mr` | **Guaranteed**: stateless, no one-time key used | item 5 and item 6 above | `spend_tests/shrincs_gui_signs_stateless`; `wallet_shrincs_spend.py` `test_wallet_made_keys`, `wallet_p2mr_migrate.py` `test_three_leaf_destination` |
+| A wallet that did not opt in | **Guaranteed**: it never signs statefully | stateless unless told otherwise | `wallet_shrincs_create.py` `test_three_leaves` and `test_restored_backup_on_second_node` |
+| `wallet.dat` put back to an older copy, the state file kept | **Guaranteed**: the state file wins; the next payment uses the next one-time key. A `wallet.dat` from before the opt-in has no instance id and signs statelessly ("the wallet database has no SHRINCS instance id, but a SHRINCS state file is there") | the state file is the authority | `wallet_shrincs.py` `test_w3_stale_backup` (b) |
+| A second process that opens the same wallet directory | **Guaranteed**: refused | SQLite's exclusive lock | `wallet_shrincs.py` `test_w8_cloned_signer` |
+| Where `pqshrincs` cannot be active | **Guaranteed**: no state file, no record | the events write only where it can be active | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`; `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
+| The events of the table under Wallet: SHRINCS keys (restore, migration, import of private keys without `shrincs_stateful`, `addhdkey` with a key, `createfromdump`), where `pqshrincs` can be active | **Detected**: stateless for good, recorded in the database | the record is kept when the state file is deleted or put back | `wallet_shrincs_create.py`, `wallet_shrincs.py` `test_w3_stale_backup` (a), `shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully` and `first_mark_is_kept` |
+| The state file missing, torn, unreadable, of another wallet instance, or there while the database has no instance id | **Detected** at load | checksum, version, instance id | `shrincsstate_tests/torn_write`, `wrong_instance_id`, `missing_file`, `file_without_instance_in_database`; `wallet_shrincs.py` `test_w8_cloned_signer` (a: only `wallet.dat` copied) |
+| The state file alone put back to a copy from before a signature, also when that signature is not among the wallet's transactions | **Detected** at load | the generation recorded in `wallet.dat`, and the check of the wallet's transactions | `wallet_shrincs.py` `test_state_file_rolled_back_alone` and `test_state_file_alone_signature_outside_wallet`; `wallet_shrincs_spend.py` `test_state_not_trusted` |
+| A switch to stateless-only, then the state file of before the switch put back alone | **Detected** at load | every write is recorded | `wallet_shrincs.py` `test_state_file_alone_after_stateless_switch` |
+| The process killed between the two writes of a switch to stateless-only, then the old state file put back alone | **Detected** at load | the database is written first | `wallet_shrincs_spend.py` `test_crash_in_stateless_switch`, `shrincsstate_tests/stateless_switch_recorded_before_the_file` |
+| `wallet.dat` put back, and later the state file put back, with a load in between | **Detected** at the second load | the first load records the state file's generation | `wallet_shrincs.py` `test_database_then_state_file_rolled_back` |
+| The same keys stateful in two wallets loaded at the same time in one process (imported twice, or a directory copied to a second name) | **Detected** at load or import: both wallets stateless for good | the registry of stateful keys of the process | `wallet_shrincs.py` `test_two_copies_one_node`, `wallet_shrincs_spend.py` `test_state_not_trusted`, `shrincsstate_tests/two_signers_in_one_process` |
+| The same, when one wallet derives the key only later | **Detected** when the input is sized | the registry is checked when an input is sized and when a key is used | `wallet_shrincs.py` `test_overlap_found_when_sizing` |
+| Another holder's transaction reached this node before the signing call | **Detected**, within the scope of Known limits: stateless | every RPC signing route waits for the queue of wallet notifications | `wallet_shrincs.py` `test_signature_seen_just_before_signing` and `test_w8_cloned_signer` (b') |
+| The whole wallet directory rolled back; the later signatures were mined or in the mempool before it signs | **Detected** at load | the rescan from the old position | `wallet_shrincs.py` `test_w3_stale_backup` (c1) |
+| **The whole wallet directory copied to another node; both sign before either sees the other's transaction, or a PSBT is handed over** | **Not detectable** | one holder only | `wallet_shrincs.py` `test_w8_cloned_signer` (b): the test finds the reuse of one-time key 0 |
+| **The whole wallet directory rolled back (also by a file-system or VM snapshot); the later signatures never reached this wallet** | **Not detectable**; seen later only when a signature at or above its next one-time key appears | both files never go back | `wallet_shrincs.py` `test_w3_stale_backup` (c2): the reuse of key 0; snapshots not tested |
+| **A copy loaded in this node after the original was unloaded; both files put back one after the other with no load in between; the same keys imported with `shrincs_stateful` into a wallet that is not loaded beside this one** | **Not detectable** | one holder only | not tested |
+| **A copy, a restore, a migration, a dump or an import of private keys that nothing recorded (v32.1, a version of this program from before SHRINCS, or this program where `pqshrincs` cannot be active), or another wallet made from the same seed, that opts in** | **Not detectable** | the Limit of Wallet: SHRINCS keys | not tested by a test; reproduced by hand on regtest for an import (Known limits) |
+| The process stopped by `restorewallet` between the write of the stateless-only state file and the copy of `wallet.dat` | **Detected**: the state file is on the disk first; the wallet, restored again or loaded, signs statelessly and refuses the opt-in | the order of the two steps | `wallet_shrincs_create.py` `test_restore_killed_between_its_writes` (`-testshrincscrash=restore:1`) |
+| **An import with `shrincs_stateful` whose descriptor holds the master key of another wallet** | **Not detectable** | the Limit of Wallet: SHRINCS keys | not tested |
+| **Another holder's signatures outside the scope of Known limits** | **Not detectable** | | not tested |
+| **A power cut, an operating-system crash, a disk that ignores flushes** | **Not detectable** if the disk ignores flushes; not tested otherwise | Known limits | none |
+| **Someone who can write files but has no passphrase puts back both the state file and `wallet.dat`** | **Not detectable**: neither file is authenticated by the wallet passphrase | both files never go back | not tested (the mechanism of the rollback rows) |
+
+A one-time key that signed two messages costs its coins: anyone who sees the two signatures can
+forge a third. Counted, not run (signature-comparison.md, SHRINCS): a forger needs a median of
+2^38.5 SHA-256 compressions after two signatures of one one-time key (2^26.1 to 2^51.7 over 300
+random pairs), about 3.3 hours on one core of the 18-core Mac, and 2^24.7 after three. The node
+cannot see a reuse: both signatures verify.
+
+Every event that makes a wallet stateless-only:
+
+1. The six events of the table under Wallet: SHRINCS keys, where `pqshrincs` can be active. They
+   are recorded in the database. Elsewhere they make no wallet stateless-only.
+2. A wallet that made or imported its first SHRINCS keys without `shrincs_stateful`: it never
+   had a stateful state ("shrincs_stateful was not set when the wallet made its first SHRINCS
+   keys").
+3. At load: the state file is missing ("the SHRINCS state file is missing"), cannot be read ("the
+   SHRINCS state file cannot be read"), is of another wallet instance, is there while the database
+   has no instance id, or is older than the database ("the SHRINCS state file is older than the
+   wallet database (generation <n>, the database has <m>)"); or the generation of a newer state
+   file cannot be recorded in the database.
+4. Another stateful wallet of the process holds the same wallet instance or one of the same
+   SHRINCS keys, found when a wallet is loaded or opts in, when an input is sized or when a key is
+   used: both turn stateless-only ("another wallet loaded in this process signs statefully for the
+   same wallet instance or the same SHRINCS keys").
+5. A transaction on the chain or in the mempool has a stateful signature of one of the wallet's
+   keys at or above that key's next one-time key ("a signature with one-time key <i> of the
+   SHRINCS key <key> is on the chain or in the mempool, and this wallet did not make it (its next
+   one-time key is <n>)").
+
+Items 3 to 5 are written to the state file; a wallet that loads with a stateless-only state file
+and no record in the database writes the record. One key whose 256 one-time keys are used signs
+statelessly; the wallet's other keys stay stateful.
+
+### Decisions
+
+| # | Decision | Reason | Cost |
+|---|---|---|---|
+| H1 | `pqshrincs` (bit 1) is a deployment of its own, separate from `pq`. It is always active on regtest and `pqsignet`, never active on main, testnet3, testnet4 and signet, and `-vbparams=pqshrincs` is refused outside regtest. Its rules apply only where `pq` is active too. | Part 1 to 3 stay as they are, and the SHRINCS rules can be switched off on regtest on their own, which shows that they are a soft fork and that the node behaves as before without them. Active on the two networks where `pq` is, so that wallets and tests can use SHRINCS without an option. | The January 2027 drafts may change the scheme, the leaf version or the output type: the rules then change, and `pqsignet` (not online yet) starts a new chain. The wallet records copies, restores, migrations, dumps and imports of private keys only where `pqshrincs` can be active, so a release that later makes it active on another network inherits, for every wallet copied, restored, migrated, made from a dump or given private keys there before that release, a wallet without a mark (Known limits), and must deal with that then. |
+| H2 | The scheme is the draft of 2026-12-05: `OP_CHECKSHRINCS` is `0x81` and the key version is 4. Keys are made from hardened BIP 32 children of the nodes `m/360h/coinh/3h/ch`, and no public key above a SHRINCS key is shown. | SHRINCS is the hash-based scheme being proposed for Bitcoin. A payment through its first one-time key costs 254 vB against 2,077 vB for SLH-DSA, and a signer that has lost its state signs statelessly under the same key. The draft's sizes have been stable since 2026-08-26. | A new draft is a breaking change: signatures made under this one would not verify under it. The draft has no negative test vectors, and its security analysis is not yet peer reviewed. |
+| H3 | While `pqshrincs` is active for the next block, new P2MR descriptors of the wallet have three leaves, `mr({pk(K),{shrincs(S),slh(H)}})`: Schnorr at depth 1, SHRINCS and SLH-DSA at depth 2. Two-leaf descriptors and their addresses stay valid, found and spendable. | The draft is not final and not peer reviewed (H2): the SLH-DSA leaf of a final standard (FIPS 205) stays as a way to spend if the draft changes or fails. The Schnorr leaf stays at depth 1, so the smallest spend does not grow. | A spend through the SHRINCS or the SLH-DSA leaf carries a control block of 65 bytes instead of 33: 8 vB more (2,085 vB against 2,077 vB through SLH-DSA). Making the default key pool takes about 55 s instead of about 19 s, and `wallet.dat` grows about 216 bytes more per address. |
+| H4 | A wallet signs through the SHRINCS leaf statelessly unless it opted in with `shrincs_stateful` at its first SHRINCS keys, on a wallet that no event marked as a possible copy. | A wallet on a general-purpose computer cannot tell that its files were copied by hand, put back from a snapshot or restored by another program, nor that another wallet was made from the same seed, and two stateful copies let anyone forge. The draft's state guide says that state must not be kept only on files or SQL databases. A stateless signature is safe in every copy. | A payment from one coin costs 1,569 vB stateless against 262 vB stateful (measured), and each input 1,516 vB against 209 vB (computed, Limits of Wallet: spending through SHRINCS): about 6 times the fee for every user who does not opt in, 7 times per input. |
+| H5 | `-p2mrspend=schnorr\|slhdsa\|shrincs`, default still `schnorr`. With `shrincs`, a coin whose tree has no SHRINCS leaf is spent through its SLH-DSA leaf, chosen per input. In Phase B of `pqsunset` the wallet signs through the SHRINCS leaf when the tree has one and `pqshrincs` is active, else through the SLH-DSA leaf. While `pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. | A wallet that had P2MR addresses before SHRINCS holds coins of both trees, and one payment may need both. In Phase B the SHRINCS leaf is the smaller post-quantum witness. | No choice of the leaf per transaction or per coin. A transaction funded under one value and signed under another pays the fee of the wrong leaf (Limits above). |
+| H6 | PSBT fields: input subtypes `0x04` (SHRINCS signature) and `0x05` (SHRINCS key origin) of the proprietary fields with the identifier `bitcoin-pq` (Part 3). There is no output field for a SHRINCS key. | The same form as the SLH-DSA fields: a wallet without private keys funds a PSBT, and the signing wallet completes it through the SHRINCS leaf (`wallet_shrincs_spend.py`, `test_watch_only_psbt`). | The subtypes are renumbered if a BIP assigns fields. A PSBT does not carry the origin of the SHRINCS key of an output (Not provided). |
+| H7 | Not provided: stateful signing from the graphical interface (it signs statelessly), hardware and external signers for SHRINCS, miniscript inside `mr()`, aggregation. | Signing statelessly is safe on every route of the graphical interface without sharing the state with it. A hardware signer would keep the state itself, as the draft's guide recommends, but no signer interface for SHRINCS exists. Miniscript inside `mr()` is not provided for the other leaves either (Part 3). | A payment from the graphical interface costs the stateless size even for an opted-in wallet: 1,516 vB in place of 209 vB per input (computed, Limits above). |
+
+### Differences from the draft
+
+* **Where the state is kept.** The draft's state guide (`docs/state.md`, supplemental to the
+  draft) says that wallets "must *not* store state only on standard filesystems, SQL databases"
+  and the like, and that at least one storage medium should be durable and rollback-resistant: a
+  secure element, a TPM or a dedicated signing device. This wallet keeps the state in a file beside
+  `wallet.dat` and records each write's generation in the SQLite wallet database: two such media,
+  and no rollback-resistant one. That is why stateful signing is an opt-in (H4), and why a rollback
+  of both files cannot be detected.
+* **The stateless limit is not counted.** The draft's stateless parameters allow 2^40 signatures
+  per key, against 2^64 for SLH-DSA. Nothing counts them.
+* **Choices where the draft is silent.** The draft names no opcode, leaf version or key version,
+  and leaves the context string to the caller (its example is `bitcoin-tx`). This fork chooses
+  opcode `0x81`, leaf version `0xc0` in P2MR, key version 4 in the signature message of BIP 342,
+  the empty context string, and an optional hash type byte. Also its own: the key derivation from
+  a BIP 32 child and the path `m/360h/coinh/3h/ch` (above), no public key above the SHRINCS node
+  shown, the `shrincs()` descriptor, the PSBT fields (H6) and the state file.
+* **Stateful signing without a cache.** The signer computes the stateful tree of depth 255 again
+  for each signature. The draft says that caching leaves or nodes can make stateful signing
+  "orders of magnitude" faster; it was not built or measured. A stateful signature took about
+  4.0 ms and a stateless one 52.4 ms (signature-comparison.md, Main table, measured on the
+  comparison branch), not counting the durable write of the state.
+
+### Not provided
+
+* Stateful signing from the graphical interface, hardware and external signers for SHRINCS,
+  miniscript inside `mr()`, and aggregation (H7).
+* A choice of the leaf for one transaction or one coin (H5).
+* A PSBT field for the one-time key that a signer plans to use, and PSBT output fields for the
+  SHRINCS keys of change outputs (H6).
+* Detection of another holder's signature at a one-time key below this wallet's next one, and
+  detection of a reuse beyond this node's chain and mempool.
+* A count of the stateless signatures of a key (Differences from the draft).
+* A record of the events of Wallet: SHRINCS keys made where `pqshrincs` cannot be active (H1,
+  Known limits).
+
+### Known limits
+
+* With `shrincs_stateful`, a one-time key is recorded as used before it signs. This was tested
+  only by killing the process. Surviving a power cut or an operating-system crash depends on the
+  drive honouring `F_FULLFSYNC` (macOS) or `fsync` (elsewhere) of the state file and its directory,
+  and, for the database record, on `-unsafesqlitesync=0`. On Windows the directory is not
+  flushed. No test detects the loss of these flushes.
+* The wallet notices another holder's SHRINCS signature only for keys it has already derived,
+  only at one-time keys at or above its own next, and only for a witness of exactly three items
+  (no annex). A signature outside these is never checked again later.
+* Where `pq` is active and `pqshrincs` is not, the wallet refuses to hand out addresses with a
+  `shrincs()` leaf. Addresses it handed out earlier still receive, `keypoolrefill` still derives
+  SHRINCS keys, and `deriveaddresses` and `generatetodescriptor` still make and pay such
+  addresses. Until `pqshrincs` activates, anyone can spend an output paid to one of them through
+  its SHRINCS leaf (by reading the code, not tested).
+* `restorewallet` writes the stateless-only state file before it copies `wallet.dat`. A process
+  stopped between the two leaves a wallet directory that holds only the state file. A wallet
+  created later under that name (`createwallet`) loads that stateless-only state file, records its
+  reason ("the wallet was restored from a backup") and can never opt in; delete the state file
+  before creating it. No one-time key is reused (by reading the code, not tested).
+* The leaf of a coin of the tree of three leaves is chosen per descriptor: an input is sized
+  through the SLH-DSA leaf if any descriptor of the wallet with that script gives the SLH-DSA
+  private key and not the SHRINCS one, and each descriptor signs through the leaf its own keys
+  allow. Two descriptors with the same script and different private keys can therefore size and
+  sign through different leaves. A transaction signed in the call that funds it is then refused
+  if its signed size is larger than its fee was set for (item 2 of Wallet: spending through
+  SHRINCS); one signed later pays the fee of the leaf it was sized for (by reading the code, not
+  tested; normal RPCs do not make two such descriptors).
+* The error for a leaf of `mr()` that is not allowed says "mr(): only pk() and slh() are allowed as
+  leaves", also while `shrincs()` is allowed there: the descriptor parser does not know the state
+  of the deployment, and the text is the same with `pqshrincs` off
+  (`src/test/p2mr_descriptor_tests.cpp` pins it).
+* The marks of Wallet: SHRINCS keys are written only where `pqshrincs` can be active. A restore,
+  a migration, a dump, an import of private keys or `addhdkey` with a key made anywhere else
+  leaves the wallet without a mark, and it can opt in later as if it were the only copy. On
+  regtest: wallet `b` imports the private descriptors of wallet `a` (`listdescriptors true`)
+  while the node runs with `-vbparams=pqshrincs:-2:9223372036854775807`, which writes no state
+  file and no record; after a restart without that option, `b` runs `createwalletdescriptor
+  "p2mr" {"hdkey": <a's master key>, "shrincs_stateful": true}` and `a` runs
+  `createwalletdescriptor "p2mr" {"shrincs_stateful": true}`, each while the other is not
+  loaded. Both are accepted, both report `{"mode": "stateful"}`, and both hold the same three-leaf
+  descriptor (reproduced by hand, not a test). The two then sign with the same one-time keys, and
+  anyone who sees two signatures of one one-time key can forge a third. On main, testnet3,
+  testnet4 and signet this needs a later release that makes `pqshrincs` active there (H1).
+* The state file holds one entry per SHRINCS key that has signed, and each key has 256 one-time
+  keys. A key used more often signs statelessly.
+
+### Tests
+
+| What | Where |
+|---|---|
+| The draft's 6 key generations and 4 signatures, and 6 keys, 37 signatures and 210 verdicts made with the draft's reference implementation; no bit flip of two stateful signatures (with an index of one byte and of two bytes) verifies, nor a stateless one changed in any of its first 640 bits or in one bit of every later byte | `src/test/shrincs_tests.cpp` |
+| The opcode: valid stateful and stateless signatures with every hash type, changed bits, other keys and key versions, wrong sizes and hash types, empty signatures; two messages signed with one one-time key both verify; where it is defined; the opcode scan; stack element sizes; validation weight; signature cache; relay policy; each spend the rules reject is valid without the `SHRINCS` flag | `src/test/checkshrincs_tests.cpp` |
+| Deployment: bit 1 on every network, shared with no other deployment; always active on regtest and `pqsignet`, never on the other four (`deployment_defaults`); `-vbparams=pqshrincs:...` and a caller that builds the parameters refused outside regtest (`deployment_only_changeable_on_regtest`); on regtest with `pq` off, scheduled or scheduled to fail, `pqshrincs` is off too unless `-vbparams=pqshrincs:...` is given (`deployment_follows_pq`); the `SHRINCS` flag in the flags computed at the genesis block on regtest by default (for an always-active deployment, the same as block 1), not with `pqshrincs` off, and not with `pq` off whether `pqshrincs` is switched on or not (`block_flags_*`) | `src/test/checkshrincs_tests.cpp` |
+| Active for block 1 and block 1,000 on `pqsignet` and with another challenge; never active on main, testnet3, testnet4 and signet at heights 0, 1 and 4,033 on a chain where every block signals every bit; `-vbparams=pqshrincs:0:1` refused on `pqsignet` | `src/test/pqsignet_tests.cpp` |
+| SHRINCS keys from BIP 32 children: the three vectors above, computed by the Python implementation; signing with a given one-time key, sizes and the stateless path after the last key; the one-time key read back from a signature; children differ, invalid keys | `src/test/shrincskey_tests.cpp` |
+| `shrincs()`: ranged private keys and their key origins, the form without private keys shows no extended public key, fixed keys, refusals (an extended public key, a key of `pk()` on the path of the node, `shrincs()` outside `mr()`), sizes by one-time key and with a hash type byte; signing through the leaf that is asked for, stateless without a keeper of the state, one-time keys in the order of the inputs, no signature when the keeper refuses; a PSBT carries the signature and the key origin in its fields, is signed again without a further one-time key, and a finalizer without keys completes it; a signature with another hash type or of a wrong size is not used | `src/test/shrincs_descriptor_tests.cpp` |
+| The state file: beside the database; written before a one-time key is given out; the same message gets the same key; the last key; a limit refuses without using a key; a torn write, another instance id, a missing file, a file without an instance id in the database, a restored wallet; stateless-only for good; a signature seen on the chain; two signers in one process; a failed write gives no key; the generation against the database, every write recorded, a switch to stateless-only recorded before the file; the values of `-testshrincscrash`, the crash point `restore` included; a migrated wallet is marked and refuses the opt-in; the first reason is kept; on main nothing is recorded (`shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`), and a restore on signet writes no state file and no mark (`shrincsstate_tests_signet/restore_writes_nothing_where_shrincs_cannot_be_active`) | `src/wallet/test/shrincsstate_tests.cpp` |
+| The three-leaf descriptor: its text, the three private keys kept, no key at or above the SHRINCS node, the addresses need both nodes, the SHRINCS key from the hardened child; without the leaf the two-leaf descriptor (`p2mr_wallet_descriptor_with_shrincs_leaf`) | `src/wallet/test/scriptpubkeyman_tests.cpp` |
+| The graphical interface's routes (send, fee bump, PSBT) sign statelessly, use no one-time key, and pay at least the fee rate times the signed size, while the node's commands sign the same wallet statefully (`shrincs_gui_signs_stateless`); a fee bump sized for a one-time key and signed statelessly is refused and uses no key (`shrincs_bumpfee_signed_size_checked`); a transaction funded for a one-time key whose wallet turns stateless-only before it is signed is refused and uses no key (`shrincs_switch_after_funding_refused`) | `src/wallet/test/spend_tests.cpp` |
+| End to end on regtest, signed by the independent Python implementation: stateful and stateless spends mined and measured, the deepest one-time key and the stateless path after it, a restored signer, invalid signatures refused in the mempool and in blocks by a node with the defaults and accepted in blocks by a node with `pqshrincs` off; `getdeploymentinfo` and `getblocktemplate` with the defaults, with `pqshrincs` off, with `pq` off, scheduled or scheduled to fail, and with both scheduled | `test/functional/feature_shrincs.py` |
+| `getdeploymentinfo` lists `pqshrincs` as active and `SHRINCS` in `script_flags`; `getblocktemplate` lists `pqshrincs` in `rules` | `test/functional/rpc_blockchain.py`, `test/functional/mining_basic.py` |
+| On `pqsignet`: `pqshrincs` active and in `rules`; `-vbparams=pqshrincs:-2:9223372036854775807` refused at startup; the wallet's SLH-DSA spend has a control block of 65 bytes; a coin of an imported tree of two leaves is found and spent through its SLH-DSA leaf with a control block of 33 bytes (`test_slhdsa_spend`) | `test/functional/feature_pqsignet.py` |
+| The wallet with imported SHRINCS descriptors, every signing call through a check that no one-time key signs two messages: payments (W1, W2, W10), `bumpfee` (W7), no SHRINCS address, import or signature while `pqshrincs` is off, one-time keys per call, `migratetop2mr` refuses a tree without an SLH-DSA leaf, the state file put back alone (five ways) or across a switch, `wallet.dat` and then the state file put back, two copies in one node, a copy's signature seen just before signing, a locked wallet, a key derived later, 8 calls at once (W6), backups and rollbacks (W3), copies on a second node (W8), a kill after signing (W4), PSBTs (W9), the process stopped at each crash point (W5); at the end every transaction of every block and mempool is read and the only reuses are those of W3 (c2) and W8 (b) | `test/functional/wallet_shrincs.py` |
+| The three-leaf descriptors and addresses equal those made in Python from the master key; no extended public key inside `shrincs(`; stateless by default and so reported; the opt-in, kept after a restart, and refused when made a second time; two leaves with `pqshrincs` off and `getwalletinfo` unchanged; a two-leaf wallet gets the three-leaf pair, keeps finding and spends its old coin; with `pqshrincs` off, on, off and on across restarts, `createwalletdescriptor "p2mr"` makes the pair that fits active again, makes no third pair, and every coin on both pairs is spent; a wallet that made its SHRINCS keys statelessly cannot opt in by importing its own descriptors with `shrincs_stateful`, while a blank wallet can, in one call; `encryptwallet` chooses the tree by `pqshrincs`, and keeps a stateful wallet stateful; a backup restored on a second node makes the same keys, refuses the opt-in through both RPCs, also after its state file is deleted; an import of `listdescriptors true`, of another seed, `addhdkey` with a key, and `createfromdump` refuse the opt-in; a stateful wallet that imports a private key turns stateless-only; a locked wallet runs out of addresses and gives none it cannot sign for; a restore on signet writes no state file, logs no SHRINCS line and `getwalletinfo` has the fields of v32.1; `restorewallet` stopped between its two writes (`-testshrincscrash=restore:1`) leaves a wallet that signs statelessly and refuses the opt-in, and `-testshrincscrash` is checked at startup also with no wallet; an import that fails its checks changes no SHRINCS state of a stateful or a blank wallet; an opt-in through either RPC that another loaded wallet with the same keys turns stateless-only at once returns the warning | `test/functional/wallet_shrincs_create.py` |
+| Spending a three-leaf coin through each leaf, with the sizes of the table above; `sendtoaddress` and `send` from a stateless and a stateful wallet, the estimate within 1 vB, also for `send` with `psbt: true` and with `add_to_wallet: false` (sized from the state); a wallet turned stateless-only between funding and signing (`-testshrincsswitch`) refuses the transaction of `sendtoaddress`, `send` and `bumpfee`, and the mempool and the wallet's transactions stay unchanged (`test_switch_between_funding_and_signing`); one transaction with a two-leaf and a three-leaf coin, each through its own leaf, stateless and stateful; a stateful wallet whose state file is missing, older or held by another wallet signs statelessly and the fee covers it; `bumpfee` takes the next one-time key, signing again gives the same signature, after a reload the next key; a watch-only wallet funds a PSBT that the signer completes statefully; a kill between the two writes of a switch to stateless-only; a wallet that made its own keys spends through each leaf, a second one opts in, `migratetop2mr` moves its coins without a one-time key, it spends statefully, and its backup restored on another node signs statelessly; at the end no one-time key signed two messages | `test/functional/wallet_shrincs_spend.py` |
+| In Phase B of `pqsunset`, a three-leaf coin is signed through its SHRINCS leaf and a two-leaf coin through its SLH-DSA leaf, whatever `-p2mrspend` says, and both are mined; a three-leaf coin whose descriptor gives the SLH-DSA private key and not the SHRINCS one is spent through its SLH-DSA leaf, in Phase B and with `-p2mrspend=shrincs` outside it; a wallet with only two-leaf coins completes a PSBT (`walletcreatefundedpsbt`, `walletprocesspsbt`) and a `sendtoaddress` and its `bumpfee` through the SLH-DSA leaf with a 33-byte control block, at least at the fee rate (`test_shrincs_in_phase_b`; also `test_payment_in_phase_b` and `test_signing_in_phase_b`) | `test/functional/wallet_pqsunset.py` |
+| `migratetop2mr` to a three-leaf address shows that it can spend through all three leaves and uses no one-time key, and to a two-leaf address (`test_three_leaf_destination`) | `test/functional/wallet_p2mr_migrate.py` |
+| The tree of two leaves with `pqshrincs` off: these tests start their nodes with `-vbparams=pqshrincs:-2:9223372036854775807` | `test/functional/wallet_p2mr.py`, `test/functional/feature_pqcompare_slhdsa.py` |
+| Parts 1 to 3 with `pqshrincs` off: the test runner runs these tests a second time with the framework option `--pqshrincsoff`, which gives every regtest node `-vbparams=pqshrincs:-2:9223372036854775807` last | `test/functional/feature_p2mr.py --pqshrincsoff`, `test/functional/feature_pq_sig.py --pqshrincsoff` |
+| `createwalletdescriptor` makes P2MR pairs active again, and no other type (`test_imported_other_keys`) | `test/functional/wallet_createwalletdescriptor.py` |
+| The Python implementation: sizes, key generation, signing and verifying, the signer's state, keys from BIP 32 children | `test/functional/test_framework/shrincs.py` (run by `feature_framework_unit_tests.py`) |
+| Fuzz target `shrincs`: verification of arbitrary keys, contexts, messages and signatures does not crash, gives the same answer twice and never accepts a wrong size; a valid signature (stateful at depths 1, 10 and 255, and stateless) verifies, and with one bit of it, of its key, message or context flipped, or with other changes, it does not | `src/test/fuzz/shrincs.cpp` |
+| Fuzz target `script_flags`: adding `SCRIPT_VERIFY_SHRINCS` makes a failing spend valid only for a P2MR leaf with byte `0x81` that failed as `OP_SUCCESS129` | `src/test/fuzz/script_flags.cpp` |
+| Fuzz target `script_sigcache`: valid SHRINCS signatures and versions changed in one byte; the cache never changes the result, and a SHRINCS entry is never taken for an SLH-DSA check | `src/test/fuzz/script_sigcache.cpp` |
+| Fuzz target `signature_checker`: scripts run as P2MR leaves with the opcodes of Parts 2 and 6 defined by their flags | `src/test/fuzz/signature_checker.cpp` |
+| The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
+| Key generation, signing (stateful at the first, tenth and deepest one-time key, and stateless) and verification, also with portable SHA-256 (benchmarks, not tests: the numbers of Cost) | `src/bench/shrincs.cpp` |
+
+With `pqshrincs` off, these are checked: the four tests of the two rows above, run with it off; the
+cases with it off in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off`) and
+`wallet_shrincs_create.py`; and `checkshrincs_tests.cpp` and `pqsignet_tests.cpp` for the
+deployment. No other test runs with it off. Any functional test can be run so by hand with
+`--pqshrincsoff`, but a test that asserts the tree of three leaves then fails at that assertion
+and checks nothing after it: `wallet_pqsunset.py --pqshrincsoff` fails in
+`test_payment_in_phase_b` ("not(7856 == 5777)": with `pqshrincs` off the wallet has two-leaf
+addresses and signs through the SLH-DSA leaf in Phase B, as this part says), and
+`wallet_p2mr_migrate.py --pqshrincsoff` in `test_backup_from_before` ("not([7856, 34, 33] ==
+[7856, 34, 65])": the SLH-DSA leaf of a two-leaf tree has a control block of 33 bytes). Both
+failures are assertions about the tree of three leaves, not wrong behaviour; these two tests are
+not in the runner with the option.

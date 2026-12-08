@@ -1682,8 +1682,9 @@ RPCMethod migratetop2mr()
         "Without dry_run=false nothing is sent, and the result says which transactions would be made.\n"
         "Only confirmed coins that are not locked are moved, and only coins that are worth a transaction of their own\n"
         "at the fee rate. Each transaction pays to one new P2MR address of the wallet.\n"
-        "Before a transaction is made, the wallet signs a spend from that address through the Schnorr leaf and one through\n"
-        "the SLH-DSA leaf, and checks both. The call stops at the first transaction that cannot be made.\n"
+        "Before a transaction is made, the wallet signs a spend from that address through the Schnorr leaf, one through\n"
+        "the SLH-DSA leaf and, if the address has a SHRINCS leaf, one through that leaf, and checks each. The SHRINCS\n"
+        "signature is stateless and uses no one-time key. The call stops at the first transaction that cannot be made.\n"
         "The wallet needs P2MR addresses (createwalletdescriptor \"p2mr\") and must be unlocked.\n",
         {
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "",

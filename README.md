@@ -14,6 +14,10 @@ existing chain, transaction history and supply rules unchanged.
 - The fork also has the sunset rules of BIP 361 for regtest, off by default; their
   Phase B is a freeze of ECDSA and Schnorr spends, without the rescue protocol of
   the BIP.
+- SHRINCS signatures (`OP_CHECKSHRINCS`, from a draft BIP) are active on regtest
+  and pqsignet. The wallet signs with them when it is started with
+  `-p2mrspend=shrincs` or in Phase B of the sunset rules, statelessly unless a
+  wallet opts in (doc/pq/spec.md, Part 6).
 - This is not a Bitcoin Core release and is not published by the Bitcoin Core
   project. Do not use it to secure real funds.
 - Report security issues in the post-quantum code as described in
