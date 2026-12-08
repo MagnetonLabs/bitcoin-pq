@@ -163,6 +163,11 @@ There are ten differences from Bitcoin Core v32.1 that do not depend on the depl
     `createwalletdescriptor "p2mr" {"shrincs_stateful": true}` fails first with "Unknown address
     type 'p2mr'", as in v32.1; the refusal above answers another address type there. The help of
     `migratetop2mr` (item 3) names the SHRINCS leaf on every network.
+    On regtest with `pqshrincs` off, a wallet that has SHRINCS
+    records (made or marked while it was active) still loads its state file, reconciles it with
+    the database, keeps its mode and logs it; no wallet of v32.1 has such records, and a wallet
+    without them writes no state file and logs no SHRINCS line (`wallet_shrincs.py`
+    `test_deployment_off_and_on`).
 11. Items 9 and 10 reach the RPC metadata on every network: `getopenrpcinfo` describes the field
     `shrincs_stateful` of `importdescriptors` and of the options of `createwalletdescriptor`, the
     result field `warnings` of `createwalletdescriptor` and the result field `shrincs_signing` of
@@ -2130,7 +2135,8 @@ statelessly; the wallet's other keys stay stateful.
 | Key generation, signing (stateful at the first, tenth and deepest one-time key, and stateless) and verification, also with portable SHA-256 (benchmarks, not tests: the numbers of Cost) | `src/bench/shrincs.cpp` |
 
 With `pqshrincs` off, these are checked: the six tests of the two rows above, run with it off; the
-cases with it off in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off`) and
+cases with it off in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off` and
+`test_deployment_off_and_on`) and
 `wallet_shrincs_create.py`; and `checkshrincs_tests.cpp` and `pqsignet_tests.cpp` for the
 deployment. No other test runs with it off. Any other functional test can be run so by hand with
 `--pqshrincsoff`, but a test that asserts the tree of three leaves then fails at that assertion

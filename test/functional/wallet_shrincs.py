@@ -30,6 +30,7 @@ import json
 import os
 import random
 import shutil
+import sqlite3
 import struct
 import threading
 import time
@@ -480,6 +481,76 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal(s.state(node)["next"], {})
         self.sync_mempools()
         self.mine()
+        self.restart_node(1, self.base_args)
+        self.connect_nodes(0, 1)
+
+    @staticmethod
+    def shrincs_records(wallet_dir):
+        """The three SHRINCS records of the database of a wallet that is not loaded: raw values, None if absent."""
+        con = sqlite3.connect(f"file:{wallet_dir / 'wallet.dat'}?mode=ro", uri=True)
+        try:
+            rows = dict(con.execute("SELECT key, value FROM main").fetchall())
+        finally:
+            con.close()
+        return {name: rows.get(bytes([len(name)]) + name.encode()) for name in ("shrincsinstance", "shrincsgeneration", "shrincsstatelessonly")}
+
+    def test_deployment_off_and_on(self):
+        self.log.info("A stateful wallet loaded while pqshrincs is off keeps its state: active, off, active")
+        node = self.nodes[1]
+        s = Signer(self, node, "offon")
+        address = s.w.getnewaddress("", "p2mr")
+        for _ in range(2):
+            self.miner.sendtoaddress(address, 0.01)
+        self.mine()
+        self.sync_blocks()
+        dest = self.receiver.getnewaddress("", "p2mr")
+        coins = [u for u in s.w.listunspent() if u["address"] == address]
+        assert_equal(len(coins), 2)
+        pubkey = s.pubkey(0, 0).hex()
+
+        def pay(coin):
+            res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[{"txid": coin["txid"], "vout": coin["vout"]}])
+            return shrincs_signatures(tx_from_hex(s.w.gettransaction(res["txid"])["hex"]))[0][3]
+        assert_equal(pay(coins[0]), 0)
+        self.sync_mempools()
+        self.mine()
+        self.sync_blocks()
+        self.stop_node(1)
+        state_bytes = s.state_file(node).read_bytes()
+        records = self.shrincs_records(s.wallet_dir(node))
+        assert records["shrincsinstance"] is not None
+        assert_equal(struct.unpack("<Q", records["shrincsgeneration"])[0], read_state(s.state_file(node))["generation"])
+        assert_equal(records["shrincsstatelessonly"], None)
+
+        # Off: the wallet loads (getwalletinfo shows no SHRINCS mode where pqshrincs is not
+        # active), and writes nothing.
+        self.start_node(1, self.base_args + [SHRINCS_OFF, "-wallet=offon"])
+        self.connect_nodes(0, 1)
+        s.rebind(node)
+        assert "shrincs_signing" not in s.w.getwalletinfo()
+        self.stop_node(1)
+        assert_equal(s.state_file(node).read_bytes(), state_bytes)
+        assert_equal(self.shrincs_records(s.wallet_dir(node)), records)
+
+        # Active again: the next one-time key, neither the one used before nor a later one.
+        self.start_node(1, self.base_args + ["-wallet=offon"])
+        self.connect_nodes(0, 1)
+        s.rebind(node)
+        assert_equal(s.w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        assert_equal(pay(coins[1]), 1)
+        assert_equal(s.state(node)["next"], {pubkey: 2})
+        assert_equal(s.state(node)["mode"], "stateful")
+        self.sync_mempools()
+        self.mine()
+
+        self.log.info("A wallet without SHRINCS records, with pqshrincs off: no state file, no SHRINCS log line")
+        self.restart_node(1, self.base_args + [SHRINCS_OFF])
+        self.connect_nodes(0, 1)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["SHRINCS"]):
+            node.createwallet("plain_off")
+            node.unloadwallet("plain_off")
+            node.loadwallet("plain_off")
+        assert not (Signer.dir_of(node, "plain_off") / "wallet.dat.shrincs").exists()
         self.restart_node(1, self.base_args)
         self.connect_nodes(0, 1)
 
@@ -1262,6 +1333,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_w10_estimate()
         self.test_w7_bumpfee()
         self.test_deployment_off()
+        self.test_deployment_off_and_on()
         self.test_keys_per_call()
         self.test_migrate_destination()
         self.test_state_file_rolled_back_alone()
