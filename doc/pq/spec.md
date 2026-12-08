@@ -1901,7 +1901,11 @@ in `wallet.dat`, and only then signs; every other write of the state file is rec
 The first write, at the opt-in, is recorded too (generation 1) before the opt-in succeeds
 (`shrincsstate_tests_wallet/opt_in_records_generation_one`).
 A state file older than the recorded generation, or one it cannot trust, makes the wallet sign
-statelessly for good. Crashes were tested as a killed process only.
+statelessly for good. Crashes were tested as a killed process only. No write makes the state file
+larger than the 64 MiB that the wallet reads back (such a write fails like any other, and no
+one-time key signs), and generation 2^64 - 1 is terminal: a stateful write never reaches it, a
+state file at it loads stateless-only, and a stateless-only state stays at it
+(`shrincsstate_tests/file_size_bound`, `largest_generation_is_terminal`).
 
 "Guaranteed" holds inside one copy of the wallet. "Detected" means that the wallet sees the case
 and answers it by signing statelessly from then on. "Not detectable" means that a one-time key can

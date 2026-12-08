@@ -13,6 +13,7 @@
 #include <wallet/walletutil.h>
 
 #include <coins.h>
+#include <hash.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
 #include <key.h>
@@ -28,6 +29,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -59,6 +61,37 @@ void WriteAll(const fs::path& file, const std::vector<char>& bytes)
 {
     std::ofstream out{file.std_path(), std::ios::binary | std::ios::trunc};
     out.write(bytes.data(), bytes.size());
+}
+
+//! A state file as ShrincsState writes it (version 2), with any contents: `keys` keys that have
+//! signed once each, and a reason that makes the file `size` bytes long if `size` is given.
+void WriteStateFile(const fs::path& file, const uint256& instance_id, uint64_t generation, ShrincsState::Mode mode, const std::string& reason, uint32_t keys = 0, std::optional<uint64_t> size = std::nullopt)
+{
+    const auto serialize{[&](const std::string& r) {
+        DataStream stream;
+        stream << uint32_t{0x53524853} << uint8_t{2} << instance_id << generation << static_cast<uint8_t>(mode) << r;
+        WriteCompactSize(stream, keys);
+        for (uint32_t i{0}; i < keys; ++i) {
+            std::array<uint8_t, ShrincsPubKey::SIZE> bytes{};
+            std::copy_n(reinterpret_cast<const uint8_t*>(&i), sizeof(i), bytes.begin());
+            bytes.back() = 0xee;
+            stream << ShrincsPubKey{bytes} << uint64_t{1};
+        }
+        HashWriter hasher;
+        hasher.write(std::as_bytes(std::span{stream}));
+        stream << hasher.GetSHA256();
+        return stream;
+    }};
+    DataStream stream{serialize(reason)};
+    if (size) {
+        // A reason of 65536 bytes or more has a length of 5 bytes in place of 1.
+        const uint64_t base{stream.size() - reason.size() + 4};
+        BOOST_REQUIRE(*size >= base + 65536);
+        stream = serialize(std::string(*size - base, 'x'));
+        BOOST_REQUIRE_EQUAL(stream.size(), *size);
+    }
+    std::ofstream out{file.std_path(), std::ios::binary | std::ios::trunc};
+    out.write(reinterpret_cast<const char*>(stream.data()), stream.size());
 }
 
 //! Reserve a one-time key, which must be given.
@@ -410,6 +443,67 @@ BOOST_AUTO_TEST_CASE(failed_write_then_reload)
     // After a later write that succeeds, the reload has it as used too.
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
+}
+
+BOOST_AUTO_TEST_CASE(file_size_bound)
+{
+    // A stateful file of n keys is 84 + 56 n bytes long (the count takes 5 bytes); the reader takes
+    // at most MAX_FILE_SIZE. No write makes a file larger, so the file stays readable.
+    constexpr uint64_t KEY{ShrincsPubKey::SIZE + 8};
+    constexpr uint32_t MOST_KEYS{(ShrincsState::MAX_FILE_SIZE - 84) / KEY};
+    // One key more would not fit: no one-time key is given, and the file is the one of before.
+    WriteStateFile(file, id, 5, ShrincsState::Mode::STATEFUL, "", MOST_KEYS);
+    const uintmax_t full{fs::file_size(file)};
+    BOOST_REQUIRE_GT(full + KEY, ShrincsState::MAX_FILE_SIZE);
+    {
+        auto state{Reload(id)};
+        BOOST_REQUIRE(state->GetMode() == ShrincsState::Mode::STATEFUL);
+        std::optional<uint64_t> index;
+        BOOST_CHECK(!state->Reserve(Key(1), Message(1), std::nullopt, index));
+        BOOST_CHECK(!index);
+    }
+    BOOST_CHECK_EQUAL(fs::file_size(file), full);
+    // One key fewer: the write that adds a key is done, and the file is read again.
+    WriteStateFile(file, id, 5, ShrincsState::Mode::STATEFUL, "", MOST_KEYS - 1);
+    {
+        auto state{Reload(id)};
+        BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    }
+    BOOST_CHECK_EQUAL(fs::file_size(file), full);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
+}
+
+BOOST_AUTO_TEST_CASE(largest_generation_is_terminal)
+{
+    constexpr uint64_t MAX{std::numeric_limits<uint64_t>::max()};
+    // The last generation a stateful write can reach is MAX - 1; the write after it gives no key.
+    WriteStateFile(file, id, MAX - 2, ShrincsState::Mode::STATEFUL, "");
+    {
+        auto state{Reload(id)};
+        BOOST_REQUIRE(state->GetMode() == ShrincsState::Mode::STATEFUL);
+        BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+        BOOST_CHECK_EQUAL(state->Generation(), MAX - 1);
+        std::optional<uint64_t> index;
+        BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+        BOOST_CHECK(!index);
+        BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX - 1);
+        // A switch to stateless-only is written at MAX, and stays there.
+        BOOST_CHECK(state->SetStatelessOnly("imported"));
+        BOOST_CHECK_EQUAL(state->Generation(), MAX);
+    }
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
+    // A stateful file at MAX, or a database at MAX: stateless-only, written at MAX, never wrapped.
+    WriteStateFile(file, id, MAX, ShrincsState::Mode::STATEFUL, "");
+    BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
+    WriteStateFile(file, id, 7, ShrincsState::Mode::STATEFUL, "");
+    {
+        auto loaded{ShrincsState::Load(file, id, MAX)};
+        BOOST_REQUIRE(loaded);
+        BOOST_CHECK((*loaded)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        BOOST_CHECK_EQUAL((*loaded)->Generation(), MAX);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(flush_that_does_not_happen_fails)

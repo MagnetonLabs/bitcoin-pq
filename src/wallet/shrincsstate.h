@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,6 +66,11 @@ public:
         STATEFUL = 0,
         STATELESS_ONLY = 1,
     };
+
+    //! The largest state file that is read; no larger one is written. No real state comes near it.
+    static constexpr uint64_t MAX_FILE_SIZE{64 << 20};
+    //! A stateful write never reaches this generation; a stateless-only state stays at it.
+    static constexpr uint64_t MAX_GENERATION{std::numeric_limits<uint64_t>::max()};
 
     //! The state file of the wallet whose database file is `database_file`.
     static fs::path FileFor(const fs::path& database_file);

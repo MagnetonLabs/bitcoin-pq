@@ -32,7 +32,7 @@ namespace {
 constexpr uint32_t FILE_MAGIC{0x53524853};
 constexpr uint8_t FILE_VERSION{2};
 //! No real state comes near this size: 48 + 8 bytes per key.
-constexpr uint64_t MAX_FILE_SIZE{64 << 20};
+constexpr uint64_t MAX_FILE_SIZE{ShrincsState::MAX_FILE_SIZE};
 
 struct FileContents {
     uint256 instance_id;
@@ -151,6 +151,11 @@ bool WriteTemp(const fs::path& file, const FileContents& contents)
 {
     const std::vector<unsigned char> bytes{Serialize(contents)};
     const fs::path tmp{TempFile(file)};
+    // A file that Read() would refuse is not written: the state would be lost at the next load.
+    if (bytes.size() > MAX_FILE_SIZE) {
+        LogError("SHRINCS state: the state would take %u bytes, more than the %u that are read back", bytes.size(), MAX_FILE_SIZE);
+        return false;
+    }
     FILE* f{fsbridge::fopen(tmp, "wb")};
     if (!f) {
         LogError("SHRINCS state: cannot open %s: %s", fs::PathToString(tmp), SysErrorString(errno));
@@ -321,6 +326,9 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
         reason = "the wallet database has no SHRINCS instance id, but a SHRINCS state file is there";
     } else if (contents->instance_id != *instance_id) {
         reason = "the SHRINCS state file is of another wallet instance";
+    } else if (contents->generation >= MAX_GENERATION) {
+        // No stateful write can follow the largest generation.
+        reason = "the SHRINCS state file has the largest generation";
     } else if (contents->generation < database_generation) {
         // The database recorded a later state before a signature: this file is an older copy,
         // and may give out one-time keys that have signed.
@@ -332,7 +340,9 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
     }
     // Stateless-only, and written so: the state that was there is not trusted again.
     LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
-    const uint64_t generation{std::max(contents ? contents->generation : 0, database_generation) + 1};
+    // The largest generation is terminal: it is not passed, and a stateless-only state stays at it.
+    const uint64_t newest{std::max(contents ? contents->generation : 0, database_generation)};
+    const uint64_t generation{newest == MAX_GENERATION ? MAX_GENERATION : newest + 1};
     const FileContents stateless{.instance_id = id, .generation = generation, .mode = Mode::STATELESS_ONLY, .reason = reason};
     if (!WriteTemp(file, stateless) || !CommitTemp(file)) {
         return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
@@ -409,7 +419,8 @@ bool ShrincsState::PersistStatelessOnlyLocked()
     // the database ahead of the state file, and that file, or any older one put back alone, loads
     // stateless-only. The file is written also if the record failed. Either write alone makes a
     // reload stateless-only; both are tried again until both are done.
-    ++m_generation;
+    // At the largest generation, which is terminal, the switch is written at it again.
+    if (m_generation < MAX_GENERATION) ++m_generation;
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
     const bool recorded{RecordGenerationLocked()};
     MaybeCrash(ShrincsCrashPoint::STATELESS_SWITCH);
@@ -503,6 +514,11 @@ bool ShrincsState::RecordGenerationLocked()
 bool ShrincsState::WriteLocked()
 {
     AssertLockHeld(m_mutex);
+    // A stateful write never reaches the largest generation, which is left to stateless-only.
+    if (m_generation >= MAX_GENERATION - 1) {
+        LogError("SHRINCS state: the generation cannot rise further; no one-time key is given");
+        return false;
+    }
     // The generation counts as used also if the write fails, like the one-time key.
     ++m_generation;
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
