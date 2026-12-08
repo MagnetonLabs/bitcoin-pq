@@ -158,8 +158,17 @@ There are ten differences from Bitcoin Core v32.1 that do not depend on the depl
     active). `createwalletdescriptor` accepts
     `{"shrincs_stateful": false}` there, and refuses `true` while `pqshrincs` is not active
     ("shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes
-    while pqshrincs is active for the next block"). The help of `migratetop2mr` (item 3) names the
-    SHRINCS leaf on every network.
+    while pqshrincs is active for the next block"). Where `pq` is not active (main, testnet3,
+    testnet4 and signet) the address type `p2mr` does not exist, and
+    `createwalletdescriptor "p2mr" {"shrincs_stateful": true}` fails first with "Unknown address
+    type 'p2mr'", as in v32.1; the refusal above answers another address type there. The help of
+    `migratetop2mr` (item 3) names the SHRINCS leaf on every network.
+11. Items 9 and 10 reach the RPC metadata on every network: `getopenrpcinfo` describes the field
+    `shrincs_stateful` of `importdescriptors` and of the options of `createwalletdescriptor`, the
+    result field `warnings` of `createwalletdescriptor` and the result field `shrincs_signing` of
+    `getwalletinfo`; `help dump_all_command_conversions` has the entry
+    `["createwalletdescriptor", 1, "shrincs_stateful", false]`. Nothing else in either differs
+    from the main line before SHRINCS.
 
 ## Part 1: P2MR
 
@@ -1473,8 +1482,12 @@ networks cannot be built with the deployment changed by any other caller either.
 `getdeploymentinfo` lists `pqshrincs` where it is not never active, and `getblocktemplate` lists
 `pqshrincs` in `rules` while it is active, without the `!` prefix of BIP 9: the rules change no
 part of a block that a mining client builds itself. On main, testnet3, testnet4 and signet, and
-on regtest with `pq` off, their output is the same as Bitcoin Core's. On regtest with `pq` scheduled
-or scheduled to fail and no `-vbparams=pqshrincs:...`, they do not list `pqshrincs`.
+on regtest with `pq` off and no `-vbparams=pqshrincs:...`, their output is the same as Bitcoin
+Core's. On regtest with `pq` off and `-vbparams=pqshrincs:-1:9223372036854775807`, both list
+`pqshrincs` (`getdeploymentinfo` as active from height 0, `getblocktemplate` in `rules`), although
+nothing is enforced: the `script_flags` of `getdeploymentinfo` have none of `P2MR`, `SLHDSA` and
+`SHRINCS`, and a block may spend through a SHRINCS leaf with any witness. On regtest with `pq`
+scheduled or scheduled to fail and no `-vbparams=pqshrincs:...`, they do not list `pqshrincs`.
 
 The rules are a soft fork: every spend that is valid with them is valid without them. While they
 do not apply, `0x81` in a P2MR leaf is `OP_SUCCESS129`: a block may spend through such a leaf
@@ -1777,7 +1790,10 @@ through the SHRINCS leaf of the three-leaf tree `{Schnorr, {SHRINCS, SLH-DSA}}`.
 SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr leaf is at depth
 1 (33 bytes). The size that the fee is set for is taken from the tree of the coin. While
 `pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not
-through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
+through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. The exception is
+Phase B of `pqsunset`, where every wallet spends through the SLH-DSA leaf while `pqshrincs` is not
+active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it with
+`-p2mrspend=shrincs` too.
 
 1. **The leaf is chosen per input.** A coin whose tree has a SHRINCS leaf is sized and signed
    through it; a coin whose tree has none (the two-leaf tree `{Schnorr, SLH-DSA}`) through its
@@ -1950,7 +1966,7 @@ statelessly; the wallet's other keys stay stateful.
 | H2 | The scheme is the draft of 2026-12-05: `OP_CHECKSHRINCS` is `0x81` and the key version is 4. Keys are made from hardened BIP 32 children of the nodes `m/360h/coinh/3h/ch`, and no public key above a SHRINCS key is shown. | SHRINCS is the hash-based scheme being proposed for Bitcoin. A payment through its first one-time key costs 254 vB against 2,077 vB for SLH-DSA, and a signer that has lost its state signs statelessly under the same key. The draft's sizes have been stable since 2026-08-26. | A new draft is a breaking change: signatures made under this one would not verify under it. The draft has no negative test vectors, and its security analysis is not yet peer reviewed. |
 | H3 | While `pqshrincs` is active for the next block, new P2MR descriptors of the wallet have three leaves, `mr({pk(K),{shrincs(S),slh(H)}})`: Schnorr at depth 1, SHRINCS and SLH-DSA at depth 2. Two-leaf descriptors and their addresses stay valid, found and spendable. | The draft is not final and not peer reviewed (H2): the SLH-DSA leaf of a final standard (FIPS 205) stays as a way to spend if the draft changes or fails. The Schnorr leaf stays at depth 1, so the smallest spend does not grow. | A spend through the SHRINCS or the SLH-DSA leaf carries a control block of 65 bytes instead of 33: 8 vB more (2,085 vB against 2,077 vB through SLH-DSA). Making the default key pool takes about 55 s instead of about 19 s, and `wallet.dat` grows about 216 bytes more per address. |
 | H4 | A wallet signs through the SHRINCS leaf statelessly unless it opted in with `shrincs_stateful` at its first SHRINCS keys, on a wallet that no event marked as a possible copy. | A wallet on a general-purpose computer cannot tell that its files were copied by hand, put back from a snapshot or restored by another program, nor that another wallet was made from the same seed, and two stateful copies let anyone forge. The draft's state guide says that state must not be kept only on files or SQL databases. A stateless signature is safe in every copy. | A payment from one coin costs 1,569 vB stateless against 262 vB stateful (measured), and each input 1,516 vB against 209 vB (computed, Limits of Wallet: spending through SHRINCS): about 6 times the fee for every user who does not opt in, 7 times per input. |
-| H5 | `-p2mrspend=schnorr\|slhdsa\|shrincs`, default still `schnorr`. With `shrincs`, a coin whose tree has no SHRINCS leaf is spent through its SLH-DSA leaf, chosen per input. In Phase B of `pqsunset` the wallet signs through the SHRINCS leaf when the tree has one and `pqshrincs` is active, else through the SLH-DSA leaf. While `pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. | A wallet that had P2MR addresses before SHRINCS holds coins of both trees, and one payment may need both. In Phase B the SHRINCS leaf is the smaller post-quantum witness. | No choice of the leaf per transaction or per coin. A transaction funded under one value and signed under another pays the fee of the wrong leaf (Limits above). |
+| H5 | `-p2mrspend=schnorr\|slhdsa\|shrincs`, default still `schnorr`. With `shrincs`, a coin whose tree has no SHRINCS leaf is spent through its SLH-DSA leaf, chosen per input. In Phase B of `pqsunset` the wallet signs through the SHRINCS leaf when the tree has one and `pqshrincs` is active, else through the SLH-DSA leaf. Outside Phase B, while `pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. | A wallet that had P2MR addresses before SHRINCS holds coins of both trees, and one payment may need both. In Phase B the SHRINCS leaf is the smaller post-quantum witness. | No choice of the leaf per transaction or per coin. A transaction funded under one value and signed under another pays the fee of the wrong leaf (Limits above). |
 | H6 | PSBT fields: input subtypes `0x04` (SHRINCS signature) and `0x05` (SHRINCS key origin) of the proprietary fields with the identifier `bitcoin-pq` (Part 3). There is no output field for a SHRINCS key. | The same form as the SLH-DSA fields: a wallet without private keys funds a PSBT, and the signing wallet completes it through the SHRINCS leaf (`wallet_shrincs_spend.py`, `test_watch_only_psbt`). | The subtypes are renumbered if a BIP assigns fields. A PSBT does not carry the origin of the SHRINCS key of an output (Not provided). |
 | H7 | Not provided: stateful signing from the graphical interface (it signs statelessly), hardware and external signers for SHRINCS, miniscript inside `mr()`, aggregation. | Signing statelessly is safe on every route of the graphical interface without sharing the state with it. A hardware signer would keep the state itself, as the draft's guide recommends, but no signer interface for SHRINCS exists. Miniscript inside `mr()` is not provided for the other leaves either (Part 3). | A payment from the graphical interface costs the stateless size even for an opted-in wallet: 1,516 vB in place of 209 vB per input (computed, Limits above). |
 

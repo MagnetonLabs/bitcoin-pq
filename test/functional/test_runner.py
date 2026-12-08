@@ -111,6 +111,7 @@ BASE_SCRIPTS = [
     'feature_pq_sig.py --pqshrincsoff',
     'feature_pqcompare_slhdsa.py',
     'feature_shrincs.py',
+    'feature_shrincs_deployment.py',
     'feature_block.py',
     'mempool_ephemeral_dust.py',
     'wallet_conflicts.py',

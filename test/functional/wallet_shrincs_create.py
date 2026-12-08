@@ -713,8 +713,14 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         # Difference 10 from v32.1 in doc/pq/spec.md, on a network where pqshrincs cannot be active.
         help_text = node.help("createwalletdescriptor")
         assert "shrincs_stateful" in help_text and '"warnings"' in help_text, help_text
+        # Difference 11: the named conversion of the option, on this network too.
+        assert ["createwalletdescriptor", 1, "shrincs_stateful", False] in node.help("dump_all_command_conversions")
         node.createwallet("signet_wallet")
         wallet = node.get_wallet_rpc("signet_wallet")
+        # Where pq is not active the address type p2mr does not exist: that error comes first, as in
+        # v32.1. The SHRINCS refusal answers another address type.
+        assert_raises_rpc_error(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type 'p2mr'", wallet.createwalletdescriptor, "p2mr", shrincs_stateful=True)
+        assert_raises_rpc_error(RPC_INVALID_PARAMETER, NOT_THREE_LEAF, wallet.createwalletdescriptor, "bech32m", shrincs_stateful=True)
         backup = os.path.join(self.options.tmpdir, "signet_wallet.bak")
         wallet.backupwallet(backup)
         # No log line, no state file and no database record: the load after the restore, and a
