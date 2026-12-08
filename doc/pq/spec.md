@@ -1872,7 +1872,9 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    statelessly in memory, the switch reports a failure, and both writes are tried again at every
    later switch, signature, signature seen on the chain or in the mempool, and at the unload,
    until both are done; each call reports a failure until one of them is
-   (`shrincsstate_tests/failed_stateless_switch_is_retried`).
+   (`shrincsstate_tests/failed_stateless_switch_is_retried`). A wallet whose generation record
+   cannot be read has no database write here: its switch fails, with the same log line, until
+   the file is written (`failed_stateless_switch_without_record`).
 
 Measured on regtest, a payment from one coin at a three-leaf address to one P2MR output
 (`wallet_shrincs_spend.py`, `test_one_leaf_each`, asserts these sizes):

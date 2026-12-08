@@ -423,10 +423,12 @@ bool ShrincsState::PersistStatelessOnlyLocked()
     // At the largest generation, which is terminal, the switch is written at it again.
     if (m_generation < MAX_GENERATION) ++m_generation;
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
-    const bool recorded{RecordGenerationLocked()};
+    // Without a generation record (one that cannot be read), only the file can say it.
+    const bool has_record{bool(m_record_generation)};
+    const bool recorded{has_record && RecordGenerationLocked()};
     MaybeCrash(ShrincsCrashPoint::STATELESS_SWITCH);
     const bool written{WriteTemp(m_file, contents) && CommitTemp(m_file)};
-    m_stateless_pending = !(recorded && written);
+    m_stateless_pending = !written || (has_record && !recorded);
     if (!recorded && !written) {
         LogError("SHRINCS state: neither the wallet database nor the state file records that this wallet is stateless-only; it signs statelessly, and the write is tried again at the next signature, at the next signature seen and at the unload");
         return false;

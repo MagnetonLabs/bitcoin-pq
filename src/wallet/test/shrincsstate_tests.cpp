@@ -21,6 +21,7 @@
 #include <random.h>
 #include <script/descriptor.h>
 #include <streams.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
 #include <util/time.h>
@@ -644,6 +645,25 @@ BOOST_AUTO_TEST_CASE(stateless_switch_recorded_before_the_file)
     std::optional<uint64_t> index{0};
     BOOST_CHECK((*loaded)->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
+}
+
+BOOST_AUTO_TEST_CASE(failed_stateless_switch_without_record)
+{
+    // A state without a generation record (as one whose record cannot be read): a switch whose
+    // file write fails is a failure, logged, and is written once the storage recovers.
+    fs::path tmp{file};
+    tmp += ".new";
+    auto state{Fresh()};
+    fs::create_directories(tmp);
+    {
+        ASSERT_DEBUG_LOG("neither the wallet database nor the state file records");
+        BOOST_CHECK(!state->SetStatelessOnly("imported"));
+    }
+    BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(ShrincsState::Load(file, id).value()->GetMode() == ShrincsState::Mode::STATEFUL);
+    fs::remove(tmp);
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    BOOST_CHECK(ShrincsState::Load(file, id).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 }
 
 BOOST_AUTO_TEST_CASE(failed_stateless_switch_is_retried)
