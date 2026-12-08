@@ -132,10 +132,21 @@ public:
      * This state signs for `pubkeys` in this process. If another stateful state of this process
      * has the same instance id or signs for one of the same keys, both become stateless-only, for
      * good: two copies of one key signing statefully in one process would give out the same
-     * one-time keys. Nothing for a stateless-only state. Reserve() makes the same check for the
-     * key it signs with.
+     * one-time keys. Reserve() makes the same check for the key it signs with.
+     *
+     * The process never forgets a key it has seen here: per key, whether it is stopped, the path of
+     * the state file that last held it statefully, and the next one-time key after the highest
+     * that a state of the process gave out for it (kept when a holder is destroyed). This state
+     * also becomes stateless-only if one of `pubkeys` is stopped, was held from another path, or
+     * has a later next one-time key than this state has for it; the key is then stopped, and so is
+     * every loaded holder of it. A stateless-only state stops each of `pubkeys` and every loaded
+     * holder of them, and holds none.
      */
     void Claim(const std::vector<ShrincsPubKey>& pubkeys) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** Forget every key Claim() has seen, and remember at most `max_keys` from now on (the default
+     *  without one). For tests, which use the same keys in many states of one process; no state
+     *  may be alive. */
+    static void ForgetKeysForTesting(std::optional<size_t> max_keys = std::nullopt);
     bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) override EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     /** Reserve() for a signature of the input of the unsigned transaction `coin.first` that spends
      *  the wallet's coin `coin.second`: a key that has signed another message of that input

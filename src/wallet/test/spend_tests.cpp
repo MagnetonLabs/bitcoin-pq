@@ -398,6 +398,9 @@ struct ShrincsGuiSetup : public TestChain100Setup {
             coin_script = *scripts.begin();
             BOOST_REQUIRE(coin_script.IsPayToMerkleRoot());
         }
+        // Every case of this setup makes a wallet of the same seed in a directory of its own, which
+        // a process that has seen another of them would stop: each case as a process of its own.
+        ShrincsState::ForgetKeysForTesting();
         auto state{ShrincsState::Create(ShrincsState::FileFor(m_path_root / "gui.dat"), m_rng.rand256())};
         BOOST_REQUIRE(state);
         wallet->SetUpShrincsState(std::move(*state));

@@ -808,6 +808,105 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal((s.state()["mode"], copy.state()["mode"]), ("stateless-only", "stateless-only"))
         self.copies_sign_stateless(s, copy, dest)
 
+    def sign_only(self, s, coin, dest, amount):
+        """A spend of `coin` signed by s and handed out, not broadcast: its one-time keys."""
+        psbt = s.w.walletcreatefundedpsbt([coin], [{dest: amount}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})["psbt"]
+        res = s.w.walletprocesspsbt(psbt)
+        assert res["complete"]
+        return [index for *_, index in shrincs_signatures(tx_from_hex(res["hex"]))]
+
+    def mode(self, s):
+        return s.w.getwalletinfo()["shrincs_signing"]["mode"]
+
+    def test_copies_after_a_conflict(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        self.log.info("A signs (handed out, not broadcast); A and a later copy B, loaded together, stop")
+        s = Signer(self, node, "conflict_a")
+        self.fund_many(s.w.getnewaddress("", "p2mr"), 4)
+        self.mine()
+        node.unloadwallet("conflict_a")
+        for name in ("conflict_c2", "conflict_c3"):
+            shutil.copytree(s.wallet_dir(), Signer.dir_of(node, name))
+        node.loadwallet("conflict_a")
+        assert_equal(self.sign_only(s, self.coin(s.w), dest, 0.00101), [0])
+        node.unloadwallet("conflict_a")
+        shutil.copytree(s.wallet_dir(), Signer.dir_of(node, "conflict_b"))
+        node.loadwallet("conflict_a")
+        node.loadwallet("conflict_b")
+        b = Signer(self, node, "conflict_b", master=s.master, create=False)
+        assert_equal((self.mode(s), self.mode(b)), ("stateless-only", "stateless-only"))
+        reuses_before = len(self.oracle.reuses)
+
+        self.log.info("A and B unloaded, then a copy from before A signed (C2) loaded: stateless-only, no reuse")
+        node.unloadwallet("conflict_a")
+        node.unloadwallet("conflict_b")
+        node.loadwallet("conflict_c2")
+        c2 = Signer(self, node, "conflict_c2", master=s.master, create=False)
+        assert_equal(self.sign_only(c2, self.coin(c2.w), dest, 0.00102), [None])
+        assert_equal(self.mode(c2), "stateless-only")
+        node.unloadwallet("conflict_c2")
+
+        self.log.info("A loaded again (stateless-only from its own files), and another copy from before (C3) beside it: stateless-only, no reuse")
+        node.loadwallet("conflict_a")
+        assert_equal(self.mode(s), "stateless-only")
+        node.loadwallet("conflict_c3")
+        c3 = Signer(self, node, "conflict_c3", master=s.master, create=False)
+        assert_equal(self.sign_only(c3, self.coin(c3.w), dest, 0.00103), [None])
+        assert_equal(self.mode(c3), "stateless-only")
+        assert_equal(len(self.oracle.reuses), reuses_before)
+
+        self.log.info("A wallet unloaded and loaded again from the same directory, nothing else loaded: stateful, the next one-time key")
+        r = Signer(self, node, "conflict_reload")
+        self.fund_many(r.w.getnewaddress("", "p2mr"), 3)
+        self.mine()
+        assert_equal(self.sign_only(r, self.coin(r.w), dest, 0.00104), [0])
+        node.unloadwallet("conflict_reload")
+        node.loadwallet("conflict_reload")
+        assert_equal(self.mode(r), "stateful")
+        assert_equal(self.sign_only(r, self.coin(r.w), dest, 0.00105), [1])
+
+        self.log.info("The same wallet's directory put back to a copy from before a signature and loaded again in this node: stateless-only, no reuse")
+        snapshot = os.path.join(self.options.tmpdir, "conflict_reload.snapshot")
+        node.unloadwallet("conflict_reload")
+        shutil.copytree(r.wallet_dir(), snapshot)
+        node.loadwallet("conflict_reload")
+        assert_equal(self.sign_only(r, self.coin(r.w), dest, 0.00106), [2])
+        node.unloadwallet("conflict_reload")
+        self.cleanup_folder(r.wallet_dir())
+        shutil.copytree(snapshot, r.wallet_dir())
+        node.loadwallet("conflict_reload")
+        assert_equal(self.mode(r), "stateless-only")
+        assert_equal(self.sign_only(r, self.coin(r.w), dest, 0.00107), [None])
+
+        self.log.info("A wallet moved to another directory and loaded again in this node: stateless-only")
+        m = Signer(self, node, "conflict_moved")
+        self.fund_many(m.w.getnewaddress("", "p2mr"), 2)
+        self.mine()
+        assert_equal(self.sign_only(m, self.coin(m.w), dest, 0.00108), [0])
+        node.unloadwallet("conflict_moved")
+        os.rename(m.wallet_dir(), Signer.dir_of(node, "conflict_moved2"))
+        node.loadwallet("conflict_moved2")
+        m2 = Signer(self, node, "conflict_moved2", master=m.master, create=False)
+        assert_equal(self.mode(m2), "stateless-only")
+        assert_equal(self.sign_only(m2, self.coin(m2.w), dest, 0.00109), [None])
+        assert_equal(len(self.oracle.reuses), reuses_before)
+
+        self.log.info("Each wallet stopped here stays stateless-only after a reload and after a restart")
+        names = ["conflict_c2", "conflict_c3", "conflict_reload", "conflict_moved2"]
+        node.unloadwallet("conflict_c3")
+        node.loadwallet("conflict_c2")
+        node.loadwallet("conflict_c3")
+        stopped = [c2, c3, r, m2]
+        assert_equal([self.mode(w) for w in stopped], ["stateless-only"] * 4)
+        self.restart0(names)
+        for w in stopped:
+            w.rebind(node)
+        assert_equal([self.mode(w) for w in stopped], ["stateless-only"] * 4)
+        assert_equal([w.state()["mode"] for w in stopped], ["stateless-only"] * 4)
+        for name in names:
+            node.unloadwallet(name)
+
     def copies_sign_stateless(self, a, b, dest):
         reuses_before = len(self.oracle.reuses)
         x = self.coin(a.w)
@@ -1153,7 +1252,10 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.nodes[0].unloadwallet("w3c1")
         self.cleanup_folder(s.wallet_dir())
         shutil.copytree(snapshot, s.wallet_dir())
-        self.nodes[0].loadwallet("w3c1")
+        # A restart: a node that ran the wallet before the rollback stops it at the load already
+        # (test_copies_after_a_conflict).
+        self.restart0(["w3c1"])
+        s.rebind(self.nodes[0])
         # Loading rescans the blocks since the snapshot: signatures with one-time keys 0 and 1,
         # which the rolled-back state would give out again.
         assert_equal(s.state()["mode"], "stateless-only")
@@ -1182,7 +1284,9 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.nodes[0].unloadwallet("w3c2")
         self.cleanup_folder(s.wallet_dir())
         shutil.copytree(snapshot, s.wallet_dir())
-        self.nodes[0].loadwallet("w3c2")
+        # After a restart: the node that signed with the later state would stop the rollback.
+        self.restart0(["w3c2"])
+        s.rebind(self.nodes[0])
         assert_equal(s.state()["mode"], "stateful")
         reuses_before = len(self.oracle.reuses)
         res = s.w.sendall([dest], fee_rate=FEE_RATE, inputs=[self.coin(s.w, exclude=spent)])
@@ -1544,6 +1648,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_state_file_rolled_back_alone()
         self.test_state_file_alone_signature_outside_wallet()
         self.test_two_copies_one_node()
+        self.test_copies_after_a_conflict()
         self.test_signature_seen_just_before_signing()
         self.test_signature_seen_before_each_signing_call()
         self.test_locked_sendall()

@@ -616,8 +616,11 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
             res = failed.importdescriptors([{"desc": desc, **bad_range}])
             assert_equal([(r["success"], r["error"]["message"]) for r in res], [(False, "next_index is out of range")])
             assert not state_file(node, "failed_import").exists()
-        # Nothing marked it: its first SHRINCS keys, imported with shrincs_stateful, sign statefully.
-        assert_equal(failed.importdescriptors(flagged), [{"success": True}, {"success": True}])
+        # Nothing marked it: its first SHRINCS keys, made with shrincs_stateful, sign statefully.
+        # (Keys of its own: those of "three" are held by stateless-only wallets of this node, which
+        # stop them for every wallet of the node.)
+        xpub = failed.addhdkey()["xpub"]
+        failed.createwalletdescriptor("p2mr", hdkey=xpub, shrincs_stateful=True)
         assert_equal(failed.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
         node.unloadwallet("failed_import")
 

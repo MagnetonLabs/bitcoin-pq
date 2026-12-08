@@ -218,15 +218,43 @@ std::optional<std::pair<ShrincsCrashPoint, int>> ParseShrincsCrash(std::string_v
 }
 
 namespace {
+//! What the process remembers of a SHRINCS key it has seen, for as long as it runs.
+struct SeenKey {
+    //! The state file that last held the key statefully (a hash of its path).
+    uint256 file;
+    //! The next one-time key after the highest that a state of the process gave out for it (at
+    //! most SHRINCS_ONE_TIME_KEYS).
+    uint16_t next{0};
+    //! A state that held the key was switched to stateless-only in this process, or was loaded so.
+    bool stopped{false};
+};
+
+/**
+ * The most SHRINCS keys the process remembers. A key it cannot remember counts as stopped: its
+ * holder turns stateless-only. Each key takes about 128 bytes (the 48-byte key, a 32-byte hash of
+ * the path and 3 bytes, in a node of the map). In practice the keys are those of the wallets loaded
+ * in the process (each has its keypool of SHRINCS keys, 2,000 for two descriptors at the default
+ * keypool of 1,000): about 500 such wallets fill it, at about 128 MiB. Only a caller that loads
+ * and unloads new wallets again and again gets there; it costs that caller stateful signing for
+ * the wallets it loads after that, never a one-time key signing twice.
+ */
+constexpr size_t MAX_REMEMBERED_KEYS{1 << 20};
+static_assert(SHRINCS_ONE_TIME_KEYS <= std::numeric_limits<uint16_t>::max());
+
 /**
  * The stateful states of this process, with their instance ids and the SHRINCS keys each one signs
- * for. Lock order: the registry's mutex, then a state's m_mutex; the registry's mutex is never
- * taken while a state's m_mutex is held (see ShrincsState::m_mutex).
+ * for, and every SHRINCS key that a state of the process has claimed, for the life of the process.
+ * Lock order: the registry's mutex, then a state's m_mutex; the registry's mutex is never taken
+ * while a state's m_mutex is held (see ShrincsState::m_mutex).
  */
 struct Registry {
     Mutex mutex;
     std::map<ShrincsState*, uint256> instances GUARDED_BY(mutex);
     std::map<ShrincsPubKey, std::set<ShrincsState*>> signers GUARDED_BY(mutex);
+    //! Never forgotten while the process runs: a copy of a wallet loaded after the holders of its
+    //! keys were unloaded is checked against what they did.
+    std::map<ShrincsPubKey, SeenKey> seen GUARDED_BY(mutex);
+    size_t max_seen GUARDED_BY(mutex){MAX_REMEMBERED_KEYS};
     //! The states that a Claim() is writing after it released the mutex, each with the number of
     //! such Claim() calls: a state is not destroyed while it is here.
     std::map<const ShrincsState*, int> pinned GUARDED_BY(mutex);
@@ -241,15 +269,37 @@ Registry& GetRegistry()
 }
 
 constexpr std::string_view SAME_PROCESS_REASON{"another wallet loaded in this process signs statefully for the same wallet instance or the same SHRINCS keys"};
+constexpr std::string_view STATELESS_COPY_REASON{"another wallet loaded in this process holds the same SHRINCS keys and signs with the stateless path only"};
+constexpr std::string_view STOPPED_REASON{"another wallet of this process with the same SHRINCS keys signs, or signed, with the stateless path only"};
+constexpr std::string_view OTHER_FILE_REASON{"the same SHRINCS keys signed statefully in this process from a state file at another path (a copy, or this wallet moved)"};
+constexpr std::string_view BEHIND_REASON{"this process gave out later one-time keys of the same SHRINCS keys than this state file has (a copy, or this file put back)"};
+constexpr std::string_view FULL_REASON{"this process remembers no further SHRINCS keys"};
+
+uint256 FileId(const fs::path& file)
+{
+    return (HashWriter{} << fs::PathToString(file)).GetSHA256();
+}
 } // namespace
+
+void ShrincsState::ForgetKeysForTesting(std::optional<size_t> max_keys)
+{
+    Registry& registry{GetRegistry()};
+    LOCK(registry.mutex);
+    registry.seen.clear();
+    registry.max_seen = max_keys.value_or(MAX_REMEMBERED_KEYS);
+}
 
 ShrincsState::~ShrincsState()
 {
     // A switch to stateless-only that is not on the disk yet: a last try at the unload. (A state
     // loaded only to be read never has one.)
+    bool stateful;
+    std::map<ShrincsPubKey, uint64_t> next;
     {
         LOCK(m_mutex);
         PersistStatelessOnlyLocked();
+        stateful = m_mode == Mode::STATEFUL;
+        next = m_next;
     }
     // A state that never entered the registry is in none of its maps. Such a state (one loaded only
     // to be read) may be destroyed while another state's m_mutex is held.
@@ -260,7 +310,14 @@ ShrincsState::~ShrincsState()
     registry.unpinned.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(registry.mutex) { return !registry.pinned.contains(this); });
     registry.instances.erase(this);
     for (auto it{registry.signers.begin()}; it != registry.signers.end();) {
-        it->second.erase(this);
+        if (it->second.erase(this)) {
+            // The process keeps what this holder did with the key: the one-time keys it gave out,
+            // and whether it was stopped.
+            if (const auto seen{registry.seen.find(it->first)}; seen != registry.seen.end()) {
+                if (const auto n{next.find(it->first)}; n != next.end()) seen->second.next = static_cast<uint16_t>(std::max<uint64_t>(seen->second.next, n->second));
+                if (!stateful) seen->second.stopped = true;
+            }
+        }
         it = it->second.empty() ? registry.signers.erase(it) : std::next(it);
     }
 }
@@ -275,32 +332,74 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
     bool conflict{false};
     {
     LOCK(registry.mutex);
-    if (GetMode() != Mode::STATEFUL) return;
+    const bool stateful{GetMode() == Mode::STATEFUL};
+    const std::map<ShrincsPubKey, uint64_t> next{NextIndexes()};
+    const uint256 file{FileId(m_file)};
     std::set<ShrincsState*> others;
-    for (const auto& [state, id] : registry.instances) {
-        if (state != this && id == m_instance_id) others.insert(state);
-    }
-    registry.instances.emplace(this, m_instance_id);
-    m_registered = true;
-    for (const ShrincsPubKey& pubkey : pubkeys) {
-        auto& signers{registry.signers[pubkey]};
-        for (ShrincsState* state : signers) {
-            if (state != this) others.insert(state);
+    if (stateful) {
+        for (const auto& [state, id] : registry.instances) {
+            if (state != this && id == m_instance_id) others.insert(state);
         }
-        signers.insert(this);
+        registry.instances.emplace(this, m_instance_id);
+        m_registered = true;
+    }
+    // Why this state stops, if it does: the first cause found. A stateless-only state stops every
+    // key it reports (it, or the wallet it was copied from, may have used their one-time keys);
+    // it does not hold them.
+    std::optional<std::string_view> reason;
+    if (!others.empty()) reason = SAME_PROCESS_REASON;
+    for (const ShrincsPubKey& pubkey : pubkeys) {
+        const auto n{next.find(pubkey)};
+        const uint64_t key_next{n == next.end() ? 0 : n->second};
+        std::optional<std::string_view> stop;
+        if (const auto holders{registry.signers.find(pubkey)}; holders != registry.signers.end()) {
+            // Which of the two is the copy cannot be told, and a second copy in this process means
+            // the directory or the keys were copied: a third copy may exist elsewhere. Both stop,
+            // in memory first, here: from this point neither gives out a one-time key. Another
+            // holder that is stateless-only already (as after an earlier conflict) is a conflict
+            // too: it may have used the one-time keys that this state would give.
+            for (ShrincsState* state : holders->second) {
+                if (state == this) continue;
+                others.insert(state);
+                stop = stateful ? SAME_PROCESS_REASON : STATELESS_COPY_REASON;
+            }
+        }
+        auto seen{registry.seen.find(pubkey)};
+        if (seen == registry.seen.end()) {
+            if (registry.seen.size() < registry.max_seen) {
+                seen = registry.seen.emplace(pubkey, SeenKey{.file = file, .next = static_cast<uint16_t>(key_next), .stopped = false}).first;
+            } else if (!stop) {
+                stop = FULL_REASON;
+            }
+        } else if (!stop) {
+            // A holder of the key that is gone (its wallet unloaded): this state is the same file
+            // at or past the one-time keys that holder gave out, or it stops.
+            if (seen->second.stopped) {
+                stop = STOPPED_REASON;
+            } else if (seen->second.file != file) {
+                stop = OTHER_FILE_REASON;
+            } else if (key_next < seen->second.next) {
+                stop = BEHIND_REASON;
+            }
+        }
+        if (!stateful && !stop) stop = STATELESS_COPY_REASON;
+        if (stop && !reason) reason = stop;
+        if (!stop && seen != registry.seen.end()) seen->second.next = static_cast<uint16_t>(std::max<uint64_t>(seen->second.next, key_next));
+        if (stateful) registry.signers[pubkey].insert(this);
+    }
+    conflict = reason.has_value();
+    if (conflict) {
+        // Every key of a state that stops is stopped for the life of the process.
+        for (const ShrincsPubKey& pubkey : pubkeys) {
+            if (const auto seen{registry.seen.find(pubkey)}; seen != registry.seen.end()) seen->second.stopped = true;
+        }
     }
     for (ShrincsState* state : others) {
-        // Which of the two is the copy cannot be told, and a second copy in this process means the
-        // directory or the keys were copied: a third copy may exist elsewhere. Both stop, in
-        // memory first, here: from this point neither gives out a one-time key. Another holder
-        // that is stateless-only already (as after an earlier conflict) is a conflict too: it may
-        // have used the one-time keys that this state would give.
-        conflict = true;
-        if (!state->SwitchStatelessOnly(SAME_PROCESS_REASON)) continue;
+        if (!state->SwitchStatelessOnly(stateful ? SAME_PROCESS_REASON : STATELESS_COPY_REASON)) continue;
         ++registry.pinned[state];
         switched.push_back(state);
     }
-    if (conflict) SwitchStatelessOnly(SAME_PROCESS_REASON);
+    if (conflict) SwitchStatelessOnly(*reason);
     }
     // Then the writes, without the registry's mutex: each records the switch in a wallet
     // database, which can wait for that database, and no other state of the process waits for

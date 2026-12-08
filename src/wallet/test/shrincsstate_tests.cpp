@@ -109,7 +109,12 @@ struct ShrincsStateSetup : public BasicTestingSetup {
     fs::path dir{m_path_root / "shrincs"};
     fs::path file{ShrincsState::FileFor(dir / "wallet.dat")};
     uint256 id{m_rng.rand256()};
-    ShrincsStateSetup() { fs::create_directories(dir); }
+    // The process remembers every SHRINCS key it has seen; the cases of this suite reuse keys.
+    ShrincsStateSetup()
+    {
+        fs::create_directories(dir);
+        ShrincsState::ForgetKeysForTesting();
+    }
 
     std::unique_ptr<ShrincsState> Fresh()
     {
@@ -492,23 +497,183 @@ BOOST_AUTO_TEST_CASE(two_signers_in_one_process)
     f->Claim({Key(3)});
     BOOST_CHECK(!stateful(*f));
 
-    // A state that is gone (its wallet unloaded) signs for nothing any more.
+    // A state that is gone (its wallet unloaded) holds nothing any more: the same file loaded
+    // again stays stateful. (Another file with its keys would not: Claim().)
     auto g{make("g", m_rng.rand256())};
     const uint256 g_id{g->InstanceId()};
+    const fs::path g_file{ShrincsState::FileFor(dir / "g" / "wallet.dat")};
     g->Claim({Key(4)});
     g.reset();
-    auto h{make("h", g_id)};
+    auto h{std::move(ShrincsState::Load(g_file, g_id).value())};
     h->Claim({Key(4)});
     BOOST_CHECK(stateful(*h));
-    // The same, with the later state made before the earlier one is gone, so that it cannot take
+    // The same, with the later state loaded before the earlier one is gone, so that it cannot take
     // the earlier one's address: a state that stayed in the registry would be found.
     const uint256 i_id{m_rng.rand256()};
     auto i1{make("i1", i_id)};
-    auto i2{make("i2", i_id)};
+    auto i2{std::move(ShrincsState::Load(ShrincsState::FileFor(dir / "i1" / "wallet.dat"), i_id).value())};
     i1->Claim({Key(5)});
     i1.reset();
     i2->Claim({Key(5)});
     BOOST_CHECK(stateful(*i2));
+}
+
+namespace {
+//! A copy of the state file `from` in a directory `name` of its own: the state file of a copy of
+//! the wallet's directory.
+fs::path CopyStateFile(const fs::path& root, const fs::path& from, const std::string& name)
+{
+    fs::create_directories(root / fs::u8path(name));
+    const fs::path to{ShrincsState::FileFor(root / fs::u8path(name) / "wallet.dat")};
+    fs::copy_file(from, to, fs::copy_options::overwrite_existing);
+    return to;
+}
+
+std::unique_ptr<ShrincsState> LoadAndClaim(const fs::path& file, const uint256& id, const ShrincsPubKey& key)
+{
+    auto state{std::move(ShrincsState::Load(file, id).value())};
+    state->Claim({key});
+    return state;
+}
+
+bool IsStateful(const ShrincsState& state) { return state.GetMode() == ShrincsState::Mode::STATEFUL; }
+
+//! The one-time key `state` gives for a new message of `key`: STATELESS for the stateless path.
+constexpr int64_t STATELESS{-1};
+int64_t Sign(ShrincsState& state, const ShrincsPubKey& key, uint32_t message)
+{
+    std::optional<uint64_t> index;
+    BOOST_REQUIRE(state.Reserve(key, Message(message), std::nullopt, index));
+    return index ? int64_t(*index) : STATELESS;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(copies_after_their_holders_unloaded)
+{
+    // A signs with one-time key 0 (the signature is handed out, nowhere on the chain). Copies of
+    // its directory: C2 and C3 taken before that signature, B after it. A and B loaded together
+    // both stop. The process keeps the key stopped after both are unloaded.
+    const ShrincsPubKey key{Key(0x41)};
+    auto a{Fresh()};
+    a->Claim({key});
+    const fs::path file_c2{CopyStateFile(m_path_root, file, "c2")}, file_c3{CopyStateFile(m_path_root, file, "c3")};
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    const fs::path file_b{CopyStateFile(m_path_root, file, "b")};
+    auto b{LoadAndClaim(file_b, id, key)};
+    BOOST_CHECK(!IsStateful(*a) && !IsStateful(*b));
+    a.reset();
+    b.reset();
+
+    // (i) C2 loaded after A and B are unloaded: one-time key 0 must not sign a second message.
+    auto c2{LoadAndClaim(file_c2, id, key)};
+    BOOST_CHECK_EQUAL(Sign(*c2, key, 2), STATELESS);
+    BOOST_CHECK(!IsStateful(*c2));
+    c2.reset();
+    // The stop is on the disk: a reload, and a process that never saw A, load C2 stateless-only.
+    BOOST_CHECK(!IsStateful(*ShrincsState::Load(file_c2, id).value()));
+
+    // (ii) A loaded again, stateless-only from its own file, and C3 beside it.
+    a = LoadAndClaim(file, id, key);
+    BOOST_CHECK(!IsStateful(*a));
+    auto c3{LoadAndClaim(file_c3, id, key)};
+    BOOST_CHECK_EQUAL(Sign(*c3, key, 3), STATELESS);
+    BOOST_CHECK(!IsStateful(*c3));
+    BOOST_CHECK(!IsStateful(*ShrincsState::Load(file_c3, id).value()));
+}
+
+BOOST_AUTO_TEST_CASE(stateless_only_copy_stops_a_loaded_holder)
+{
+    // The order of (ii) reversed: the copy from before is loaded first and holds the key
+    // statefully; A, which used one-time key 0 and is stateless-only, is loaded beside it.
+    const ShrincsPubKey key{Key(0x42)};
+    auto a{Fresh()};
+    a->Claim({key});
+    const fs::path file_c{CopyStateFile(m_path_root, file, "c")};
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    BOOST_CHECK(a->SetStatelessOnly("imported"));
+    a.reset();
+    // A new process, which never saw A.
+    ShrincsState::ForgetKeysForTesting();
+    auto c{std::move(ShrincsState::Load(file_c, id).value())};
+    c->Claim({key});
+    BOOST_CHECK(IsStateful(*c));
+    a = LoadAndClaim(file, id, key);
+    BOOST_CHECK(!IsStateful(*c));
+    BOOST_CHECK_EQUAL(Sign(*c, key, 2), STATELESS);
+    BOOST_CHECK(!IsStateful(*ShrincsState::Load(file_c, id).value()));
+}
+
+BOOST_AUTO_TEST_CASE(same_file_loaded_again_stays_stateful)
+{
+    // The same wallet unloaded and loaded again from the same path, nothing else loaded: it stays
+    // stateful and goes on at its next one-time key.
+    const ShrincsPubKey key{Key(0x43)};
+    auto a{Fresh()};
+    a->Claim({key});
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    BOOST_CHECK_EQUAL(Sign(*a, key, 2), 1);
+    a.reset();
+    a = LoadAndClaim(file, id, key);
+    BOOST_CHECK(IsStateful(*a));
+    BOOST_CHECK_EQUAL(Sign(*a, key, 3), 2);
+    a.reset();
+    a = LoadAndClaim(file, id, key);
+    BOOST_CHECK_EQUAL(Sign(*a, key, 4), 3);
+    BOOST_CHECK(IsStateful(*a));
+}
+
+BOOST_AUTO_TEST_CASE(rolled_back_file_loaded_again_stops)
+{
+    // The state file put back to an earlier one-time key (with a database that does not tell, as
+    // when the whole directory is put back) and loaded again in the same process: stateless-only.
+    const ShrincsPubKey key{Key(0x44)};
+    auto a{Fresh()};
+    a->Claim({key});
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    const std::vector<char> earlier{ReadAll(file)};
+    BOOST_CHECK_EQUAL(Sign(*a, key, 2), 1);
+    a.reset();
+    WriteAll(file, earlier);
+    a = LoadAndClaim(file, id, key);
+    BOOST_CHECK_EQUAL(Sign(*a, key, 3), STATELESS);
+    BOOST_CHECK(!IsStateful(*a));
+    a.reset();
+    BOOST_CHECK(!IsStateful(*ShrincsState::Load(file, id).value()));
+}
+
+BOOST_AUTO_TEST_CASE(moved_file_loaded_again_stops)
+{
+    // The wallet moved to another directory and loaded again in the same process: the process
+    // cannot tell it from a copy, and it turns stateless-only.
+    const ShrincsPubKey key{Key(0x45)};
+    auto a{Fresh()};
+    a->Claim({key});
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    a.reset();
+    fs::create_directories(m_path_root / "moved");
+    const fs::path moved{ShrincsState::FileFor(m_path_root / "moved" / "wallet.dat")};
+    fs::rename(file, moved);
+    a = LoadAndClaim(moved, id, key);
+    BOOST_CHECK_EQUAL(Sign(*a, key, 2), STATELESS);
+    BOOST_CHECK(!IsStateful(*a));
+    a.reset();
+    BOOST_CHECK(!IsStateful(*ShrincsState::Load(moved, id).value()));
+}
+
+BOOST_AUTO_TEST_CASE(key_the_process_cannot_remember_is_stopped)
+{
+    // A process that remembers as many keys as it can treats a further key as stopped: the state
+    // that claims it signs statelessly from then on.
+    ShrincsState::ForgetKeysForTesting(2);
+    auto a{Fresh()};
+    a->Claim({Key(0x51), Key(0x52)});
+    BOOST_CHECK(IsStateful(*a));
+    BOOST_CHECK_EQUAL(Sign(*a, Key(0x51), 1), 0);
+    BOOST_CHECK_EQUAL(Sign(*a, Key(0x53), 2), STATELESS);
+    BOOST_CHECK(!IsStateful(*a));
+    BOOST_CHECK_EQUAL(a->StatelessReason(), "this process remembers no further SHRINCS keys");
+    a.reset();
+    BOOST_CHECK(!IsStateful(*Reload(id)));
 }
 
 BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
@@ -570,14 +735,15 @@ BOOST_AUTO_TEST_CASE(file_size_bound)
     }
     BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     BOOST_CHECK_LE(fs::file_size(file), ShrincsState::MAX_FILE_SIZE);
-    // One key fewer: the write that adds a key is done, and the file is read again.
+    // One key fewer: the write that adds a key is done, and the file is read again. (Another key:
+    // the process stopped Key(1) with the state above.)
     WriteStateFile(file, id, 5, ShrincsState::Mode::STATEFUL, "", MOST_KEYS - 1);
     {
         auto state{Reload(id)};
-        BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+        BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(2), 1), 0U);
     }
     BOOST_CHECK_EQUAL(fs::file_size(file), full);
-    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(2)) == 1U);
 }
 
 BOOST_AUTO_TEST_CASE(largest_generation_is_terminal)
@@ -822,6 +988,8 @@ BOOST_AUTO_TEST_CASE(failed_stateless_switch_is_retried)
     const auto failed_switch{[&]() {
         if (fs::exists(file)) fs::remove(file);
         record_ok = true;
+        // Each run as in a process of its own: this process stopped the key in the run before.
+        ShrincsState::ForgetKeysForTesting();
         auto state{Fresh()};
         state->SetGenerationRecord([&](uint64_t generation) {
             if (record_ok) database_generation = generation;
@@ -931,6 +1099,7 @@ struct ShrincsWalletSetup : public TestingSetup {
         m_args.ForceSetArg("-unsafesqlitesync", "1");
         context.args = &m_args;
         context.chain = m_node.chain.get();
+        ShrincsState::ForgetKeysForTesting();
     }
 
     WalletContext context;
@@ -961,6 +1130,9 @@ struct ShrincsWalletSetup : public TestingSetup {
         BOOST_REQUIRE(wallet);
         return wallet;
     }
+    //! The SHRINCS key that CreateStatefulWallet() reserves with: each wallet its own, as the
+    //! process stops a key that two wallets hold.
+    uint8_t m_reserved_key{0x80};
     //! A new wallet that signs statefully, and has reserved one one-time key.
     std::shared_ptr<CWallet> CreateStatefulWallet(const std::string& name)
     {
@@ -970,7 +1142,7 @@ struct ShrincsWalletSetup : public TestingSetup {
             BOOST_REQUIRE(wallet->MakeShrincsStateful());
         }
         BOOST_REQUIRE(wallet->GetShrincsState());
-        BOOST_CHECK_EQUAL(ReserveIndex(*wallet->GetShrincsState(), Key(1), 1), 0U);
+        BOOST_CHECK_EQUAL(ReserveIndex(*wallet->GetShrincsState(), Key(m_reserved_key++), 1), 0U);
         return wallet;
     }
     static bool Stateful(const CWallet& wallet)

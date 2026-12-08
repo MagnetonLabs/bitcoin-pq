@@ -1782,16 +1782,18 @@ state file beside `wallet.dat`.
   This includes every wallet restored, migrated or made from a dump, and every wallet that
   imported a private key, on main, testnet3, testnet4 or signet, or on regtest where `pqshrincs`
   is never active: it carries no mark, and if `pqshrincs` later becomes active on that chain it
-  can opt in as if it were the only copy. The same holds for the
-  wallet directory loaded in this node after the original was unloaded; for `wallet.dat` and its
-  state file put back to older copies (together, by a file-system or VM snapshot, or one after the
-  other with no load in between); and for the same keys imported with `shrincs_stateful` into a
-  wallet that is not loaded beside this one. An import with `shrincs_stateful` marks nothing for
+  can opt in as if it were the only copy. The same holds for a copy of the wallet directory
+  loaded after a restart of the node, when no wallet of the node run since then held its keys (in
+  one node run it stops: event 4 of What the wallet guarantees, detects and cannot detect); for
+  `wallet.dat` and its state file put back to older copies (together, by a file-system or VM
+  snapshot, or one after the other with no load in between) and loaded after a restart; and for
+  the same keys imported with `shrincs_stateful` into a wallet loaded only in another node run
+  than this one. An import with `shrincs_stateful` marks nothing for
   the other private keys of the same descriptor: if one of them is the master key of another
   wallet, `createwalletdescriptor "p2mr" {"hdkey": ...}` on this wallet makes that wallet's SHRINCS
   keys and signs them statefully. If two of them sign statefully, a one-time key can sign two
   messages, and then anyone who sees both signatures can forge a spend of that key. The wallet
-  notices only another stateful wallet of the same keys loaded in the same process (both turn
+  notices only another wallet of the same keys in the same node run (event 4; both turn
   stateless-only; an opt-in by `createwalletdescriptor` or `importdescriptors` that ends so
   returns a warning, "shrincs_stateful was accepted, but the wallet signs with the stateless path
   only from now on: REASON", `wallet_shrincs_create.py` `test_opt_in_that_ends_stateless`) and the
@@ -1971,12 +1973,13 @@ sign two messages.
 | `wallet.dat` put back, and later the state file put back, with a load in between | **Detected** at the second load | the first load records the state file's generation | `wallet_shrincs.py` `test_database_then_state_file_rolled_back` |
 | The same keys stateful in two wallets loaded at the same time in one process (imported twice, or a directory copied to a second name) | **Detected** at load or import: both wallets stateless for good | the registry of stateful keys of the process | `wallet_shrincs.py` `test_two_copies_one_node`, `wallet_shrincs_spend.py` `test_state_not_trusted`, `shrincsstate_tests/two_signers_in_one_process` |
 | The same, when one wallet derives the key only later | **Detected** when the input is sized | the registry is checked when an input is sized and when a key is used | `wallet_shrincs.py` `test_overlap_found_when_sizing` |
+| In one node run: a copy loaded after the wallets that held its keys were unloaded, or beside one of them loaded stateless-only (in either order); a wallet moved to another directory, or its whole directory put back to a copy from before a signature, and loaded again | **Detected** at load: stateless for good | the registry remembers every SHRINCS key of the node run (event 4) | `wallet_shrincs.py` `test_copies_after_a_conflict`; `shrincsstate_tests/copies_after_their_holders_unloaded`, `stateless_only_copy_stops_a_loaded_holder`, `rolled_back_file_loaded_again_stops`, `moved_file_loaded_again_stops` |
 | Another holder's transaction reached this node before the signing call | **Detected**, within the scope of Known limits: stateless | every RPC that can sign statefully (`sendtoaddress`, `sendmany`, `send`, `sendall`, `bumpfee`, `psbtbumpfee`, `migratetop2mr`, `signrawtransactionwithwallet`, `walletprocesspsbt`) waits for the whole queue of wallet notifications while the wallet signs statefully; every other RPC waits only as in v32.1 | `wallet_shrincs.py` `test_signature_seen_just_before_signing` (`sendall`), `test_signature_seen_before_each_signing_call` (`sendtoaddress`, `sendmany`, `send`, `walletprocesspsbt`, `signrawtransactionwithwallet`) and `test_w8_cloned_signer` (b'); `bumpfee`, `psbtbumpfee` and `migratetop2mr` by reading the code |
 | Another holder's spend of a coin whose funding transaction this wallet never stored (an address that the copy handed out and this wallet has not yet seen paid) | **Not detected** when the spend arrives: only a spend of a coin the wallet has counts as a sighting; a rescan over the funding block and the spending block counts it (every transaction it scans is checked, after the funding transaction is stored) | the coin must be the wallet's | by reading the code, not tested |
 | The whole wallet directory rolled back; the later signatures were mined or in the mempool before it signs | **Detected** at load | the rescan from the old position | `wallet_shrincs.py` `test_w3_stale_backup` (c1) |
 | **The whole wallet directory copied to another node; both sign before either sees the other's transaction, or a PSBT is handed over** | **Not detectable** | one holder only | `wallet_shrincs.py` `test_w8_cloned_signer` (b): the test finds the reuse of one-time key 0 |
-| **The whole wallet directory rolled back (also by a file-system or VM snapshot); the later signatures never reached this wallet** | **Not detectable**; seen later only when a signature at or above its next one-time key appears | both files never go back | `wallet_shrincs.py` `test_w3_stale_backup` (c2): the reuse of key 0; snapshots not tested |
-| **A copy loaded in this node after the original was unloaded; both files put back one after the other with no load in between; the same keys imported with `shrincs_stateful` into a wallet that is not loaded beside this one** | **Not detectable** | one holder only | not tested |
+| **The whole wallet directory rolled back (also by a file-system or VM snapshot) and loaded after a restart of the node (in the same node run: detected, above); the later signatures never reached this wallet** | **Not detectable**; seen later only when a signature at or above its next one-time key appears | both files never go back | `wallet_shrincs.py` `test_w3_stale_backup` (c2, with a restart): the reuse of key 0; snapshots not tested |
+| **A copy loaded after a restart of the node, when no wallet of the node run since then held its keys: a copy that was not loaded when a conflict happened is not marked on disk, and after a restart nothing stops it until a signature of the key is seen on the chain or in the mempool; both files put back one after the other with no load in between; the same keys imported with `shrincs_stateful` into a wallet loaded only in another node run than this one** | **Not detectable** | one holder only | not tested |
 | **A copy, a restore, a migration, a dump or an import of private keys that nothing recorded (v32.1, a version of this program from before SHRINCS, or this program where `pqshrincs` cannot be active), or another wallet made from the same seed, that opts in** | **Not detectable** | the Limit of Wallet: SHRINCS keys | not tested by a test; reproduced by hand on regtest for an import (Known limits) |
 | The process stopped by `restorewallet` at any point, or two calls of `restorewallet`, `createwallet` or `loadwallet` of one name at once | **Detected**: the restored database is marked before any call can load it; the wallet signs statelessly and refuses the opt-in, whatever lies beside it | the mark is written into a copy under a name of its own, whose application id is zeroed until then (no call takes it for a wallet), and the copy gets the wallet's name by a hard link that fails if a database is there | `wallet_shrincs_create.py` `test_restore_killed_between_its_writes` (`-testshrincscrash=restore:1`, after the copy has the wallet's name) and `test_concurrent_restores` (60 races of two `restorewallet` calls; `createwallet` and `loadwallet` at once by reading the code); `shrincsstate_tests_wallet/restore_mark_is_in_the_copied_database` |
 | Two `restorewallet` calls of one name at once, before this rule (the mark was in the state file, which the failing call removed) | Was **not prevented**: about one race in three left a restored wallet that accepted the opt-in and signed with the one-time key that the original used | now closed (row above) | `test_concurrent_restores` fails without the change (127, 136 and 147 of 400 races in three runs) |
@@ -2022,12 +2025,39 @@ Every event that makes a wallet stateless-only:
    gives out a one-time key from then on; the writes of the switch (each wallet's database record
    and state file) follow after the registry is released, so that a wallet of the process that
    signs for other keys never waits for another wallet's database
-   (`shrincsstate_tests/claim_writes_without_the_registry`). A wallet of the process that held
-   that instance or key while it was stateful counts also once it is stateless-only (after an
-   earlier conflict, or for any other reason): it may have used the one-time keys that the later
-   wallet would give, so the later wallet turns stateless-only too; a third copy loaded after two
-   others stopped stops as well (`shrincsstate_tests/third_copy_after_a_conflict`). A wallet that
-   was never stateful in the process does not count.
+   (`shrincsstate_tests/claim_writes_without_the_registry`). A loaded wallet that held that
+   instance or key while it was stateful counts also once it is stateless-only (after an earlier
+   conflict, or for any other reason): it may have used the one-time keys that the later wallet
+   would give, so the later wallet turns stateless-only too
+   (`shrincsstate_tests/third_copy_after_a_conflict`).
+   For the life of the process the registry never forgets a SHRINCS key it has seen, also after
+   every wallet that held it is unloaded. Per key it remembers whether the key is stopped (a
+   wallet that held it was switched to stateless-only in this process, or was loaded
+   stateless-only), the path of the state file that last held it statefully, and the next
+   one-time key after the highest that a wallet of the process gave out for it. A wallet that
+   claims a key turns stateless-only before it can sign if the key is stopped ("another wallet of
+   this process with the same SHRINCS keys signs, or signed, with the stateless path only"), if
+   another loaded wallet holds it (the reason above), if its state file is at another path ("the
+   same SHRINCS keys signed statefully in this process from a state file at another path (a copy,
+   or this wallet moved)"), or if its next one-time key of that key is below the remembered one
+   ("this process gave out later one-time keys of the same SHRINCS keys than this state file has
+   (a copy, or this file put back)"). The key is then stopped, and every loaded wallet that holds
+   it turns stateless-only too. A wallet that loads stateless-only reports its keys: they are
+   stopped, and every loaded wallet that holds one of them statefully turns stateless-only
+   ("another wallet loaded in this process holds the same SHRINCS keys and signs with the
+   stateless path only"). So a copy loaded after the wallets of a conflict were unloaded stops,
+   and so does one loaded beside one of them that is loaded again, in either order
+   (`copies_after_their_holders_unloaded`, `stateless_only_copy_stops_a_loaded_holder`;
+   `wallet_shrincs.py` `test_copies_after_a_conflict`). The same directory unloaded and loaded
+   again, with nothing else, stays stateful and goes on at its next one-time key
+   (`same_file_loaded_again_stays_stateful`). The cost: a wallet moved to another directory and
+   loaded again in the same node run, and a stateful wallet loaded in the same node run as a
+   stateless-only copy of itself (or another wallet with its keys), sign statelessly for good
+   (`moved_file_loaded_again_stops`). The process remembers at most 2^20 keys, about 128 bytes
+   each (128 MiB in all; about 500 wallets with two SHRINCS descriptors at the default keypool of
+   1,000); a key it cannot remember counts as stopped ("this process remembers no further SHRINCS
+   keys", `key_the_process_cannot_remember_is_stopped`). Nothing of this survives a restart: a
+   copy that was not loaded when the conflict happened is not marked on disk.
 5. A transaction on the chain or in the mempool has a stateful signature of one of the wallet's
    keys at or above that key's next one-time key ("a signature with one-time key <i> of the
    SHRINCS key <key> is on the chain or in the mempool, and this wallet did not make it (its next
