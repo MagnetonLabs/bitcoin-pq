@@ -15,6 +15,7 @@
 #include <coins.h>
 #include <interfaces/chain.h>
 #include <interfaces/wallet.h>
+#include <key.h>
 #include <key_io.h>
 #include <random.h>
 #include <script/descriptor.h>
@@ -129,6 +130,37 @@ BOOST_AUTO_TEST_CASE(same_message_same_one_time_key)
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 8), 1U);
     // Another key, the same message: its own one-time key.
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(2), 7), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(same_message_same_signature)
+{
+    // Signing is deterministic for a key, a one-time key and a message: the same message signed
+    // again with the memo's one-time key gives the same bytes, so no second message is signed.
+    const ShrincsKey key{ShrincsKey::FromBIP32Child(GenerateRandomKey())};
+    BOOST_REQUIRE(key.IsValid());
+    auto state{Fresh()};
+    const uint64_t first{ReserveIndex(*state, key.GetPubKey(), 7)};
+    const uint64_t again{ReserveIndex(*state, key.GetPubKey(), 7)};
+    BOOST_CHECK_EQUAL(first, again);
+    std::vector<unsigned char> sig1, sig2;
+    BOOST_REQUIRE(key.SignWithIndex(Message(7), first, sig1));
+    BOOST_REQUIRE(key.SignWithIndex(Message(7), again, sig2));
+    BOOST_CHECK(sig1 == sig2);
+    BOOST_CHECK(ShrincsOneTimeIndex(sig1) == first);
+}
+
+BOOST_AUTO_TEST_CASE(stateless_only_before_the_memo)
+{
+    // Once stateless-only, every signature is stateless, also of a message signed before.
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 7), 0U);
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
+    std::optional<uint64_t> index{0};
+    BOOST_CHECK(state->Reserve(Key(1), Message(7), std::nullopt, index));
+    BOOST_CHECK(!index);
+    // A limit refuses the stateless path, as for any other message.
+    BOOST_CHECK(!state->Reserve(Key(1), Message(7), uint64_t{10}, index));
+    BOOST_CHECK(!index);
 }
 
 BOOST_AUTO_TEST_CASE(last_one_time_key)

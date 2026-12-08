@@ -424,7 +424,14 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     Claim({pubkey});
     LOCK(m_mutex);
     index.reset();
-    // The same message again: the same one-time key gives the same signature.
+    // A stateless-only state signs statelessly, also a message that it signed before with a
+    // one-time key. The stateless path is larger than any one-time key that a limit can name.
+    if (m_mode != Mode::STATEFUL) {
+        PersistStatelessOnlyLocked();
+        return !limit;
+    }
+    // The same message again: the same one-time key gives the same signature (signing is
+    // deterministic for a key, a one-time key and a message).
     if (const auto it{m_signed.find({pubkey, sighash})}; it != m_signed.end()) {
         if (limit && it->second > *limit) return false;
         index = it->second;
@@ -432,11 +439,7 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     }
     const auto it{m_next.find(pubkey)};
     const uint64_t next{it == m_next.end() ? 0 : it->second};
-    if (m_mode != Mode::STATEFUL) PersistStatelessOnlyLocked();
-    if (m_mode != Mode::STATEFUL || next >= SHRINCS_ONE_TIME_KEYS) {
-        // The stateless path is larger than any one-time key that a limit can name.
-        return !limit;
-    }
+    if (next >= SHRINCS_ONE_TIME_KEYS) return !limit;
     if (limit && next > *limit) return false;
 
     MaybeCrash(ShrincsCrashPoint::BEFORE_WRITE);
