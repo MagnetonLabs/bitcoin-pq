@@ -1491,6 +1491,8 @@ witness is not valid, and a PSBT's SHRINCS signature field (subtype `0x04`) is n
 these commands answer as they did before this part for the same bytes. The signer and the finalizer of
 `walletprocesspsbt` and `descriptorprocesspsbt` judge an input with the same rules; should they
 ever differ, the PSBT is returned with the signatures made, as not complete, and no error.
+With `pqshrincs` off one answer differs from before this part: while `pq` is active, `joinpsbts`
+removes the SLH-DSA signature fields of each input (Part 3), as it removes its other signatures.
 
 ### Where the opcode is defined
 
