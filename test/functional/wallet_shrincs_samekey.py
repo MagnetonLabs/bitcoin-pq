@@ -149,6 +149,23 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         res = w.send({self.dest: Decimal("0.015")}, fee_rate=FEE_RATE, inputs=[coins[1], {"txid": txid, "vout": vout, "weight": 272}], add_inputs=False)
         assert not res["complete"]
 
+    def test_preset_order(self, input_weight):
+        self.log.info("send: preset coins of one key are sized in the order given, not in the order of their outpoints")
+        for count in (2, 3):
+            w = self.stateful_wallet(f"order{count}")
+            coins = self.coins_at(w.getnewaddress("", "p2mr"), count)
+            self.generate(self.nodes[0], 1)
+            # The coin with the highest outpoint (txid compared as the node compares it) goes first,
+            # with the exact weight of an input signed with the first one-time key.
+            coins.sort(key=lambda c: (bytes.fromhex(c["txid"])[::-1], c["vout"]), reverse=True)
+            inputs = [dict(coins[0], weight=input_weight)] + coins[1:]
+            res = w.send({self.dest: Decimal("0.005") * (2 * count - 1)}, fee_rate=FEE_RATE, inputs=inputs, add_inputs=False)
+            tx_hex, fee = self.wallet_tx(w, res["txid"])
+            tx = tx_from_hex(tx_hex)
+            assert_equal([(c.prevout.hash, c.prevout.n) for c in tx.vin], [(int(c["txid"], 16), c["vout"]) for c in coins])
+            assert_equal([wallet_one_time_index(wit.scriptWitness.stack[0]) for wit in tx.wit.vtxinwit], list(range(count)))
+            self.check_keys(tx_hex, fee, FEE_RATE, [list(range(count))])
+
     def test_walletcreatefundedpsbt(self):
         # This case guards the sizing; it never failed, because walletcreatefundedpsbt sizes every
         # SHRINCS input for the stateless signature, not from the state.
@@ -180,6 +197,7 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         input_weight = 4 * (32 + 4 + 4 + 1) + len(tx.wit.vtxinwit[first].serialize())
         self.test_send_with_input_weight(input_weight)
         self.test_send_with_too_small_weight(input_weight)
+        self.test_preset_order(input_weight)
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
         self.test_three_coins_and_two_keys()

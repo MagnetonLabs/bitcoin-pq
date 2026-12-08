@@ -1822,7 +1822,8 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    (`sendtoaddress`, `sendmany`, `bumpfee`, `sendall`, and `send`, also with `psbt: true` or
    `add_to_wallet: false`, which return it signed) is sized from the state under the same hold of
    the wallet lock that signs it. The inputs of one SHRINCS key are sized at one one-time key after
-   the other, counted once for the whole transaction: its preset inputs first, then the coins that
+   the other, counted once for the whole transaction: its preset inputs first, in the order in
+   which they are given (the order of the inputs of the transaction), then the coins that
    coin selection may add (`wallet_shrincs_samekey.py`). An input whose weight the caller gives
    (`inputs` with `weight`, `input_weights`) is sized at that weight and still counts: the next
    input of its key is sized at the one-time key after it. `send` refuses, before anything is
