@@ -30,9 +30,10 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
-#include <limits>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 namespace wallet {
@@ -381,6 +382,39 @@ BOOST_AUTO_TEST_CASE(signature_seen_on_chain)
     auto other{Fresh()};
     BOOST_CHECK(other->SignatureSeen(Key(9), 0));
     BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
+BOOST_AUTO_TEST_CASE(claim_writes_without_the_registry)
+{
+    // A claim that turns another state stateless-only writes that state's generation record (a
+    // database write that can wait) without holding the registry: an unrelated state of the
+    // process can claim its own keys meanwhile.
+    const auto make{[&](const std::string& name, std::function<bool(uint64_t)> record = {}) {
+        fs::create_directories(dir / fs::u8path(name));
+        auto state{ShrincsState::Create(ShrincsState::FileFor(dir / fs::u8path(name) / "wallet.dat"), m_rng.rand256(), std::move(record))};
+        BOOST_REQUIRE(state);
+        return std::move(*state);
+    }};
+    auto unrelated{make("unrelated")};
+    std::future<void> other_claim;
+    bool claimed_meanwhile{false};
+    bool recording{false};
+    auto b{make("b", [&](uint64_t) {
+        if (!recording) return true;
+        other_claim = std::async(std::launch::async, [&] { unrelated->Claim({Key(9)}); });
+        claimed_meanwhile = other_claim.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+        return true;
+    })};
+    b->Claim({Key(1)});
+    auto a{make("a")};
+    recording = true;
+    a->Claim({Key(1)});
+    recording = false;
+    other_claim.wait();
+    BOOST_CHECK(claimed_meanwhile);
+    BOOST_CHECK(a->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(b->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(unrelated->GetMode() == ShrincsState::Mode::STATEFUL);
 }
 
 BOOST_AUTO_TEST_CASE(two_signers_in_one_process)

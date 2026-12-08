@@ -160,6 +160,9 @@ private:
      *  database record, then the file. False if neither of the two could be written. */
     bool PersistStatelessOnlyLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void MaybeCrash(ShrincsCrashPoint point) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    /** Make the state stateless-only in memory, its write pending (PersistStatelessOnlyLocked()).
+     *  True if it was stateful. */
+    bool SwitchStatelessOnly(std::string_view reason) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /**
      * Lock order: the registry's mutex of shrincsstate.cpp (process-wide), then one state's
@@ -170,7 +173,8 @@ private:
      * must not be called while a transaction of a wallet database is open (WalletBatch::TxnBegin).
      * The generation record writes through a batch of its own, and a write waits until an open
      * transaction of that database ends; Claim() also writes to the database of another wallet
-     * whose state it turns stateless-only.
+     * whose state it turns stateless-only. It makes such states stateless-only in memory under the
+     * registry's mutex, and writes them after it has released it.
      */
     mutable Mutex m_mutex;
     //! Whether Claim() entered this state in the registry; set under the registry's mutex.

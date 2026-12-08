@@ -1997,6 +1997,11 @@ Every event that makes a wallet stateless-only:
    SHRINCS keys, found when a wallet is loaded or opts in, when an input is sized or when a key is
    used: both turn stateless-only ("another wallet loaded in this process signs statefully for the
    same wallet instance or the same SHRINCS keys").
+   Both turn stateless-only in memory while the process-wide registry is held, so that neither
+   gives out a one-time key from then on; the writes of the switch (each wallet's database record
+   and state file) follow after the registry is released, so that a wallet of the process that
+   signs for other keys never waits for another wallet's database
+   (`shrincsstate_tests/claim_writes_without_the_registry`).
 5. A transaction on the chain or in the mempool has a stateful signature of one of the wallet's
    keys at or above that key's next one-time key ("a signature with one-time key <i> of the
    SHRINCS key <key> is on the chain or in the mempool, and this wallet did not make it (its next

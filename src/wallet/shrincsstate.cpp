@@ -16,6 +16,7 @@
 #include <util/string.h>
 #include <util/translation.h>
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -220,6 +221,10 @@ struct Registry {
     Mutex mutex;
     std::map<ShrincsState*, uint256> instances GUARDED_BY(mutex);
     std::map<ShrincsPubKey, std::set<ShrincsState*>> signers GUARDED_BY(mutex);
+    //! The states that a Claim() is writing after it released the mutex, each with the number of
+    //! such Claim() calls: a state is not destroyed while it is here.
+    std::map<const ShrincsState*, int> pinned GUARDED_BY(mutex);
+    std::condition_variable unpinned;
 };
 
 Registry& GetRegistry()
@@ -244,7 +249,9 @@ ShrincsState::~ShrincsState()
     // to be read) may be destroyed while another state's m_mutex is held.
     if (!m_registered) return;
     Registry& registry{GetRegistry()};
-    LOCK(registry.mutex);
+    WAIT_LOCK(registry.mutex, lock);
+    // A Claim() of another state that turned this one stateless-only may still be writing it.
+    registry.unpinned.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(registry.mutex) { return !registry.pinned.contains(this); });
     registry.instances.erase(this);
     for (auto it{registry.signers.begin()}; it != registry.signers.end();) {
         it->second.erase(this);
@@ -258,6 +265,9 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
 {
     AssertLockNotHeld(m_mutex);
     Registry& registry{GetRegistry()};
+    std::vector<ShrincsState*> switched;
+    bool conflict{false};
+    {
     LOCK(registry.mutex);
     if (GetMode() != Mode::STATEFUL) return;
     std::set<ShrincsState*> others;
@@ -273,15 +283,47 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
         }
         signers.insert(this);
     }
-    bool conflict{false};
     for (ShrincsState* state : others) {
-        if (state->GetMode() != Mode::STATEFUL) continue;
         // Which of the two is the copy cannot be told, and a second copy in this process means the
-        // directory or the keys were copied: a third copy may exist elsewhere. Both stop.
-        state->SetStatelessOnly(std::string{SAME_PROCESS_REASON});
+        // directory or the keys were copied: a third copy may exist elsewhere. Both stop, in
+        // memory first, here: from this point neither gives out a one-time key.
+        if (!state->SwitchStatelessOnly(SAME_PROCESS_REASON)) continue;
+        ++registry.pinned[state];
+        switched.push_back(state);
         conflict = true;
     }
-    if (conflict) SetStatelessOnly(std::string{SAME_PROCESS_REASON});
+    if (conflict) SwitchStatelessOnly(SAME_PROCESS_REASON);
+    }
+    // Then the writes, without the registry's mutex: each records the switch in a wallet
+    // database, which can wait for that database, and no other state of the process waits for
+    // it. A state pinned here is not destroyed meanwhile.
+    for (ShrincsState* state : switched) {
+        LOCK(state->m_mutex);
+        state->PersistStatelessOnlyLocked();
+    }
+    if (conflict) {
+        LOCK(m_mutex);
+        PersistStatelessOnlyLocked();
+    }
+    if (switched.empty()) return;
+    {
+        LOCK(registry.mutex);
+        for (ShrincsState* state : switched) {
+            if (--registry.pinned[state] == 0) registry.pinned.erase(state);
+        }
+    }
+    registry.unpinned.notify_all();
+}
+
+bool ShrincsState::SwitchStatelessOnly(std::string_view reason)
+{
+    LOCK(m_mutex);
+    if (m_mode != Mode::STATEFUL) return false;
+    LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
+    m_mode = Mode::STATELESS_ONLY;
+    m_reason = std::string{reason};
+    m_stateless_pending = true;
+    return true;
 }
 
 fs::path ShrincsState::FileFor(const fs::path& database_file)
