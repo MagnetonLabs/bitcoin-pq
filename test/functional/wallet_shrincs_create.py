@@ -176,6 +176,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
             self.test_wallet_from_dump()
         self.test_restore_where_shrincs_cannot_be_active()
         self.test_import_without_shrincs_private_key()
+        self.test_failed_multipath_import()
 
     def test_three_leaves(self):
         self.log.info("With pqshrincs active, createwalletdescriptor \"p2mr\" makes the tree of three leaves")
@@ -769,6 +770,49 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         assert_equal(watch_only.importdescriptors([{"desc": public, "timestamp": "now", "active": True, "range": [0, 2]}]), [{"success": True}])
         for name in ("shrincs_public", "shrincs_public_flagged", "shrincs_watch_only"):
             node.unloadwallet(name)
+
+    def test_failed_multipath_import(self):
+        # Bitcoin Core v32.1 (and f55994aac8) adds the descriptors of a multipath request one after
+        # the other: the update of the external one to [0,5] is kept when the internal one, which
+        # covers [0,9], refuses [0,5]. The request fails. A request that can change the SHRINCS
+        # mode is checked as a whole first and changes nothing when it fails.
+        master = ExtendedPrivateKey.from_seed(bytes(range(1, 33)))
+        changed = {"external": [0, 5], "internal": [0, 9]}
+        unchanged = {"external": [0, 2], "internal": [0, 9]}
+
+        def ranges(wallet):
+            return {("internal" if d["internal"] else "external"): d["range"] for d in wallet.listdescriptors()["descriptors"]}
+
+        def failed_update(node, name, key, expected):
+            wallet = node.get_wallet_rpc(name)
+            multipath = descsum_create(f"wpkh({key}/<0;1>/*)")
+            assert_equal(wallet.importdescriptors([{"desc": multipath, "active": True, "timestamp": "now", "range": [0, 2]}])[0]["success"], True)
+            assert_equal(wallet.importdescriptors([{"desc": descsum_create(f"wpkh({key}/1/*)"), "active": True, "internal": True, "timestamp": "now", "range": [0, 9]}])[0]["success"], True)
+            assert_equal(ranges(wallet), unchanged)
+            (res,) = wallet.importdescriptors([{"desc": multipath, "active": True, "timestamp": "now", "range": [0, 5]}])
+            assert_equal(res["success"], False)
+            assert "new range must include current range = [0,9]" in res["error"]["message"], res
+            assert_equal(ranges(wallet), expected)
+            return wallet
+
+        self.log.info("A failed multipath import that cannot change the SHRINCS mode leaves what v32.1 leaves: pqshrincs off")
+        node = self.nodes[2]
+        node.createwallet("multipath_off", blank=True)
+        wallet = failed_update(node, "multipath_off", master.to_string(), changed)
+        assert "shrincs_signing" not in wallet.getwalletinfo()
+        node.unloadwallet("multipath_off")
+
+        self.log.info("The same in a watch-only wallet where pqshrincs is active")
+        node = self.nodes[0]
+        node.createwallet("multipath_watch_only", disable_private_keys=True, blank=True)
+        wallet = failed_update(node, "multipath_watch_only", master.pubkey().to_string(), changed)
+        assert "shrincs_signing" not in wallet.getwalletinfo()
+        node.unloadwallet("multipath_watch_only")
+
+        self.log.info("With private keys where pqshrincs is active the import would mark the wallet: it changes nothing")
+        node.createwallet("multipath_private", blank=True)
+        failed_update(node, "multipath_private", master.to_string(), unchanged)
+        node.unloadwallet("multipath_private")
 
 
 if __name__ == '__main__':
