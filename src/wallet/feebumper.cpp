@@ -352,7 +352,9 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optio
         wallet.FillPSBT(psbtx, {.sign = false, .bip32_derivs = true}, complete, /*n_signed=*/nullptr, rules, shrincs_stateless);
         auto err{wallet.FillPSBT(psbtx, {.sign = true, .bip32_derivs = false}, complete, /*n_signed=*/nullptr, rules, shrincs_stateless)};
         if (err) return false;
-        if (!FinalizeAndExtractPSBT(psbtx, mtx)) return false;
+        // Finalized with the rules that FillPSBT signed and judged with.
+        const PQRules finalize_rules{rules ? *rules : wallet.GetPQRules()};
+        if (!FinalizeAndExtractPSBT(psbtx, mtx, finalize_rules.p2mr_active, finalize_rules.shrincs_active)) return false;
     } else {
         if (!wallet.SignTransaction(mtx, rules, shrincs_stateless)) return false;
     }

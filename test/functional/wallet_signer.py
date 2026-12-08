@@ -10,6 +10,7 @@ See also rpc_signer.py for tests without wallet context.
 import os
 import sys
 
+from test_framework.descriptors import descsum_create
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_equal,
@@ -56,6 +57,7 @@ class WalletSignerTest(BitcoinTestFramework):
 
     def run_test(self):
         self.test_valid_signer()
+        self.test_bumpfee_p2mr()
         self.test_disconnected_signer()
         self.restart_node(1, [f"-signer={self.mock_invalid_signer_path()}", "-keypool=10"])
         self.test_invalid_signer()
@@ -220,6 +222,43 @@ class WalletSignerTest(BitcoinTestFramework):
         assert_greater_than(res["fee"], res["origfee"])
         assert_equal(res["errors"], [])
 
+
+    def test_bumpfee_p2mr(self):
+        self.log.info('Test bumpfee of a P2MR spend using an external signer')
+        tprv = "tprv8ZgxMBicQKsPd7Uf69XL1XwhmjHopUGep8GuEiJDZmbQz6o58LninorQAfcKZWARbtRtfnLcJ5MQ2AtHcQJCCRUcMRvmDUjyEmNUWwx8UbK"
+        node = self.nodes[1]
+        tpub = node.getdescriptorinfo(f"pk({tprv})")["descriptor"].split("(")[1].split(")")[0]
+
+        def descriptors(key):
+            return [{"desc": descsum_create(f"mr({{pk([00000001/86h/1h/0h]{key}/{2 * internal}/*),pk([00000001/86h/1h/0h]{key}/{2 * internal + 1}/*)}})"),
+                     "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 5]} for internal in (0, 1)]
+
+        node.createwallet(wallet_name="mock_p2mr", blank=True)
+        mock_wallet = node.get_wallet_rpc("mock_p2mr")
+        assert all(r["success"] for r in mock_wallet.importdescriptors(descriptors(tprv)))
+        node.createwallet(wallet_name="hww_p2mr", disable_private_keys=True, external_signer=True, blank=True)
+        hww = node.get_wallet_rpc("hww_p2mr")
+        assert all(r["success"] for r in hww.importdescriptors(descriptors(tpub)))
+        address = mock_wallet.getnewaddress("", "p2mr")
+        assert_equal(hww.getnewaddress("", "p2mr"), address)
+        self.nodes[0].sendtoaddress(address, 1)
+        self.generate(self.nodes[0], 1)
+
+        orig_tx_id = mock_wallet.send({self.nodes[0].getnewaddress(): 0.5}, options={"replaceable": True, "fee_rate": 2})["txid"]
+        # The bump of the signer is the same transaction as that of hww: it takes the same change address.
+        hww.getrawchangeaddress()
+        mock_psbt_bumped = mock_wallet.psbtbumpfee(orig_tx_id, {"fee_rate": 5})["psbt"]
+        mock_psbt_bumped_signed = mock_wallet.walletprocesspsbt(mock_psbt_bumped)
+        assert mock_psbt_bumped_signed["complete"]
+        with open(os.path.join(node.cwd, "mock_psbt"), "w") as f:
+            f.write(mock_psbt_bumped_signed["psbt"])
+
+        # Finalized with the P2MR rules that the external signer's PSBT was filled with.
+        res = hww.bumpfee(orig_tx_id, {"fee_rate": 5})
+        assert_greater_than(res["fee"], res["origfee"])
+        assert_equal(res["errors"], [])
+        assert_equal(res["txid"], node.decoderawtransaction(mock_psbt_bumped_signed["hex"])["txid"])
+        os.remove(os.path.join(node.cwd, "mock_psbt"))
 
     def test_disconnected_signer(self):
         self.log.info('Test disconnected external signer')

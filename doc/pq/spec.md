@@ -706,7 +706,9 @@ transaction, in a dry run too; lock it to leave it out.
 ### Not provided
 
 * External signers and hardware wallets: they do not pass the state of the deployment and treat
-  P2MR inputs as v32.1 does.
+  P2MR inputs as v32.1 does. The wallet finalizes what such a signer returns with the state of the
+  deployment, also in `bumpfee` (`wallet_signer.py`, `test_bumpfee_p2mr`, with the repository's
+  mock signer).
 * The graphical interface signs and sizes P2MR inputs through the wallet, with the wallet's own
   state of the deployment and `-p2mrspend`, as the RPCs do (it passes no rules, and the wallet
   reads its own). It signs a SHRINCS leaf only statelessly (Part 6, Wallet: spending through
