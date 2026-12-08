@@ -1898,6 +1898,8 @@ that file. Before each stateful signature it writes the new state file to a temp
 flushes it, renames it over the state file and flushes the directory, then records the generation
 in `wallet.dat`, and only then signs; every other write of the state file is recorded in
 `wallet.dat` the same way, a switch to stateless-only before the file is written (item 7 above).
+The first write, at the opt-in, is recorded too (generation 1) before the opt-in succeeds
+(`shrincsstate_tests_wallet/opt_in_records_generation_one`).
 A state file older than the recorded generation, or one it cannot trust, makes the wallet sign
 statelessly for good. Crashes were tested as a killed process only.
 

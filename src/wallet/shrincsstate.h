@@ -69,9 +69,11 @@ public:
     //! The state file of the wallet whose database file is `database_file`.
     static fs::path FileFor(const fs::path& database_file);
 
-    /** A new state for a new wallet instance, written to `file`. Fails if a file is there already
-     *  or the file cannot be written. */
-    static util::Result<std::unique_ptr<ShrincsState>> Create(const fs::path& file, const uint256& instance_id);
+    /** A new state for a new wallet instance, written to `file`, at generation 1. With `record`,
+     *  the generation record of the wallet database (SetGenerationRecord()), generation 1 is
+     *  recorded once the file is on the disk. Fails if a file is there already, or the file cannot
+     *  be written, or the generation cannot be recorded. */
+    static util::Result<std::unique_ptr<ShrincsState>> Create(const fs::path& file, const uint256& instance_id, std::function<bool(uint64_t)> record = {});
 
     /**
      * The state in `file`, of the wallet instance whose database holds `instance_id` (nothing if
@@ -134,8 +136,8 @@ public:
     ~ShrincsState();
 
 private:
-    ShrincsState(fs::path file, const uint256& instance_id, uint64_t generation, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)
-        : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
+    ShrincsState(fs::path file, const uint256& instance_id, uint64_t generation, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next, std::function<bool(uint64_t)> record = {})
+        : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_record_generation{std::move(record)}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
 
     //! Write the state for a one-time key: the file, then the generation record.
     bool WriteLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);

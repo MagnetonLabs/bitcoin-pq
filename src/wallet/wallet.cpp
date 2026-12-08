@@ -2372,11 +2372,16 @@ void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state, bool record
     // A generation record of the database that cannot be read is left alone: nothing is recorded.
     // Such a state is made stateless-only before anything can sign, and never signs statefully.
     if (!record_generation) return;
+    m_shrincs_state->SetGenerationRecord(ShrincsGenerationRecord());
+}
+
+std::function<bool(uint64_t)> CWallet::ShrincsGenerationRecord()
+{
     // Each signature's generation is committed to the database (synchronously, like every wallet
     // database write) after the state file is on the disk and before the one-time key is used.
-    m_shrincs_state->SetGenerationRecord([this](uint64_t generation) {
+    return [this](uint64_t generation) {
         return WalletBatch(GetDatabase()).WriteShrincsGeneration(generation);
-    });
+    };
 }
 
 std::string ShrincsStatefulRefusal(const std::string& reason)
@@ -2404,7 +2409,8 @@ util::Result<void> CWallet::MakeShrincsStateful()
     // leaves an id without a file: stateless-only at the next load, which is safe.
     const uint256 id{GetRandHash()};
     if (!WalletBatch(GetDatabase()).WriteShrincsInstance(id)) return util::Error{Untranslated("Cannot write the SHRINCS instance id")};
-    auto state{ShrincsState::Create(file, id)};
+    // The database records generation 1 before the opt-in succeeds.
+    auto state{ShrincsState::Create(file, id, ShrincsGenerationRecord())};
     if (!state) return util::Error{util::ErrorString(state)};
     SetUpShrincsState(std::move(*state));
     ClaimShrincsKeys();

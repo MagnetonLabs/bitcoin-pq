@@ -731,6 +731,8 @@ public:
     util::Result<void> LoadShrincsState();
     //! Make `state` this wallet's state, with its crash point and the database record of its generation.
     void SetUpShrincsState(std::unique_ptr<ShrincsState> state, bool record_generation = true);
+    //! How a state of this wallet records its generation in the wallet database.
+    std::function<bool(uint64_t)> ShrincsGenerationRecord();
     /** Let this wallet sign statefully with its SHRINCS keys: write a new instance id to the
      *  database and make the state file for it, unless the wallet has a state already (which may
      *  be stateless-only: the caller checks the mode if it matters). Refused, with nothing

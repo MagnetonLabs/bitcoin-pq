@@ -416,16 +416,22 @@ BOOST_AUTO_TEST_CASE(every_write_is_recorded)
 {
     std::vector<uint64_t> recorded;
     bool record_ok{true};
-    auto state{Fresh()};
-    state->SetGenerationRecord([&](uint64_t generation) {
+    const auto record{[&](uint64_t generation) {
+        // The new file is on the disk before the database is asked to record its generation.
+        if (generation == 1) BOOST_CHECK_EQUAL(Reload(id)->Generation(), 1U);
         recorded.push_back(generation);
         return record_ok;
-    });
+    }};
+    // The creation is recorded.
+    auto created{ShrincsState::Create(file, id, record)};
+    BOOST_REQUIRE(created);
+    auto state{std::move(*created)};
+    BOOST_CHECK(recorded == std::vector<uint64_t>({1}));
     ReserveIndex(*state, Key(1), 1);
     const std::vector<char> before_switch{ReadAll(file)};
     // A switch to stateless-only that no signature follows is recorded too.
     BOOST_CHECK(state->SetStatelessOnly("imported"));
-    BOOST_CHECK(recorded == std::vector<uint64_t>({2, 3}));
+    BOOST_CHECK(recorded == std::vector<uint64_t>({1, 2, 3}));
     WriteAll(file, before_switch);
     BOOST_CHECK(ShrincsState::Load(file, id, recorded.back()).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 
@@ -700,6 +706,20 @@ struct SecondCopy final : public ShrincsStateKeeper {
     }
 };
 } // namespace
+
+BOOST_AUTO_TEST_CASE(opt_in_records_generation_one)
+{
+    // The database has the generation of the new state file before the opt-in reports success.
+    auto wallet{CreateSQLiteWallet("opt_in")};
+    {
+        LOCK(wallet->cs_wallet);
+        BOOST_REQUIRE(wallet->MakeShrincsStateful());
+    }
+    BOOST_CHECK(Stateful(*wallet));
+    BOOST_CHECK_EQUAL(wallet->GetShrincsState()->Generation(), 1U);
+    BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsGeneration().value() == uint64_t{1});
+    TestUnloadWallet(std::move(wallet));
+}
 
 BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
 {

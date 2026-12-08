@@ -264,7 +264,7 @@ fs::path ShrincsState::FileFor(const fs::path& database_file)
     return file;
 }
 
-util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path& file, const uint256& instance_id)
+util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path& file, const uint256& instance_id, std::function<bool(uint64_t)> record)
 {
     if (fs::exists(file)) {
         return util::Error{Untranslated(strprintf("The SHRINCS state file %s exists already", fs::PathToString(file)))};
@@ -273,7 +273,12 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path&
     if (!WriteTemp(file, contents) || !CommitTemp(file)) {
         return util::Error{Untranslated(strprintf("Cannot write the SHRINCS state file %s", fs::PathToString(file)))};
     }
-    return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, contents.generation, Mode::STATEFUL, "", {})};
+    // Like every later write, the creation is recorded after the file is on the disk. A file that
+    // is left without its record is ahead of the database, and has given out no one-time key.
+    if (record && !record(contents.generation)) {
+        return util::Error{Untranslated("Cannot record the generation of the new SHRINCS state file in the wallet database")};
+    }
+    return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, contents.generation, Mode::STATEFUL, "", {}, std::move(record))};
 }
 
 util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation, const std::optional<std::string>& distrust)
