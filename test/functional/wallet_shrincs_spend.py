@@ -187,6 +187,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         assert 0 <= estimate - vsize <= 1, (estimate, vsize)
         self.log.info(f"  {label}: {vsize} vB, weight {tx.get_weight()} WU, signature {len(sig)} bytes, fee {fee} sat (estimate {estimate} vB)")
         self.vsizes[label] = vsize
+        self.weights[label] = tx.get_weight()
         return tx, vsize
 
     # Tests
@@ -203,7 +204,8 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.pay_one(stateless, dest, "shrincs", STATELESS, "shrincs_stateless")
         tx, _ = self.pay_one(stateful, dest, "shrincs", wallet_signature_size(0), "shrincs_stateful_first_key")
         assert_equal(wallet_one_time_index(spends(tx)[0][2]), 0)
-        # The sizes that doc/pq/spec.md states.
+        # The sizes that doc/pq/spec.md states, in weight units and in virtual bytes.
+        assert_equal(self.weights, {"schnorr": 513, "slhdsa": 8339, "shrincs_stateless": 6276, "shrincs_stateful_first_key": 1047})
         assert_equal(self.vsizes, {"schnorr": 129, "slhdsa": 2085, "shrincs_stateless": 1569, "shrincs_stateful_first_key": 262})
 
     def test_sendtoaddress(self):
@@ -634,6 +636,7 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
 
     def run_test(self):
         self.vsizes = {}
+        self.weights = {}
         self.signed = []
         node = self.nodes[0]
         node.createwallet("miner")

@@ -26,6 +26,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <set>
@@ -430,6 +431,27 @@ BOOST_AUTO_TEST_CASE(psbt_carries_a_shrincs_signature_to_the_finalizer)
     BOOST_REQUIRE_EQUAL(fields.shrincs_derivations.size(), 1U);
     BOOST_CHECK(fields.shrincs_derivations.begin()->first == pubkey);
     BOOST_CHECK(fields.shrincs_derivations.begin()->second.first == std::set<uint256>{sig_key.second});
+    // The key origin field, byte for byte: one leaf hash, the fingerprint 3442193e and the path
+    // m/360h/1h/3h/0h/0h, each element 4 bytes little-endian (as PSBT_IN_TAP_BIP32_DERIVATION).
+    const std::string origin_hex{"01" + HexStr(sig_key.second) + "3442193e" + "68010080" "01000080" "03000080" "00000080" "00000080"};
+    const auto origin_field{std::ranges::find_if(psbt.inputs[0].m_proprietary, [](const PSBTProprietary& field) { return field.subtype == PSBT_IN_PQ_SHRINCS_DERIVATION; })};
+    BOOST_REQUIRE(origin_field != psbt.inputs[0].m_proprietary.end());
+    BOOST_CHECK_EQUAL(HexStr(origin_field->key), "fc0a626974636f696e2d7071" "05" + HexStr(pubkey.Bytes()));
+    BOOST_CHECK_EQUAL(HexStr(origin_field->value), origin_hex);
+    // A field written elsewhere, from its bytes alone, for another key: decoded to the same origin.
+    {
+        PSBTInput literal{psbt.inputs[0]};
+        literal.m_proprietary.clear();
+        const auto key{ParseHex("fc0a626974636f696e2d7071" "05" + std::string(96, '4'))};
+        literal.m_proprietary.insert(PSBTProprietary{.subtype = PSBT_IN_PQ_SHRINCS_DERIVATION, .identifier = ParseHex("626974636f696e2d7071"), .key = key, .value = ParseHex(origin_hex)});
+        const auto decoded{literal.GetP2MRFields().shrincs_derivations};
+        BOOST_REQUIRE_EQUAL(decoded.size(), 1U);
+        BOOST_CHECK(decoded.begin()->first == ShrincsPubKey{std::span{key}.last<ShrincsPubKey::SIZE>()});
+        BOOST_CHECK(decoded.begin()->second.first == std::set<uint256>{sig_key.second});
+        const KeyOriginInfo& origin{decoded.begin()->second.second};
+        BOOST_CHECK_EQUAL(HexStr(origin.fingerprint), "3442193e");
+        BOOST_CHECK(origin.path == (std::vector<uint32_t>{360 | H, 1 | H, 3 | H, 0 | H, 0 | H}));
+    }
 
     // Through serialization, signed again: the signature in the PSBT is used, no one-time key.
     DataStream stream;
