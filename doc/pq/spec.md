@@ -1780,6 +1780,9 @@ through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
    through it; a coin whose tree has none (the two-leaf tree `{Schnorr, SLH-DSA}`) through its
    SLH-DSA leaf, and so is a coin whose descriptor gives the wallet the private key of its SLH-DSA
    leaf and not that of its SHRINCS leaf (an import of `mr(pk(XPRV/...),{shrincs(HEX),slh(XPRV/...)})`).
+   In a tree with several leaves of one kind, the private key of one of them is enough, for the
+   choice, for the private keys given to the signer and for the signature; the input is sized for
+   the deepest leaf of the kind.
    A wallet that holds neither key (watch-only) sizes the SHRINCS leaf. One transaction can spend
    both kinds of coin.
 2. **Stateful or stateless.** A wallet that opted in with `shrincs_stateful` (Wallet: SHRINCS keys

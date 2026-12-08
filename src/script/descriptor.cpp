@@ -2128,13 +2128,11 @@ public:
 
     bool HaveP2MRLeafPrivateKeys(common::P2MRLeaf kind, const SigningProvider& provider) const override
     {
-        bool any{false};
+        // A signer needs one leaf of the kind that it can satisfy (SignP2MR).
         for (size_t pos = 0; pos < m_depths.size(); ++pos) {
-            if (LeafKind(pos) != kind) continue;
-            if (!m_subdescriptor_args[pos]->HavePrivateKeys(provider)) return false;
-            any = true;
+            if (LeafKind(pos) == kind && m_subdescriptor_args[pos]->HavePrivateKeys(provider)) return true;
         }
-        return any;
+        return false;
     }
 
     std::optional<int64_t> P2MRShrincsSatisfactionWeight(const std::function<size_t(const ShrincsPubKey&)>& sig_size) const override

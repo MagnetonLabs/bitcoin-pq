@@ -23,6 +23,7 @@
 #include <script/solver.h>
 #include <shrincskey.h>
 #include <wallet/scriptpubkeyman.h>
+#include <wallet/spend.h>
 #include <wallet/wallet.h>
 #include <wallet/walletutil.h>
 #include <wallet/test/util.h>
@@ -69,6 +70,8 @@ public:
     std::optional<int64_t> MaxSatisfactionWeight(bool use_max_sig) const override { return m_desc->MaxSatisfactionWeight(use_max_sig); }
     std::optional<int64_t> MaxSatisfactionElems() const override { return m_desc->MaxSatisfactionElems(); }
     std::optional<int64_t> MaxP2MRSatisfactionWeight(common::P2MRLeaf leaf) const override { return m_desc->MaxP2MRSatisfactionWeight(leaf); }
+    bool HaveP2MRLeafPrivateKeys(common::P2MRLeaf leaf, const SigningProvider& provider) const override { return m_desc->HaveP2MRLeafPrivateKeys(leaf, provider); }
+    std::optional<int64_t> P2MRShrincsSatisfactionWeight(const std::function<size_t(const ShrincsPubKey&)>& sig_size) const override { return m_desc->P2MRShrincsSatisfactionWeight(sig_size); }
     void GetPubKeys(std::set<CPubKey>& pubkeys, std::set<CExtPubKey>& ext_pubs) const override { m_desc->GetPubKeys(pubkeys, ext_pubs); }
     bool HasScripts() const override { return m_desc->HasScripts(); }
     std::vector<std::string> Warnings() const override { return m_desc->Warnings(); }
@@ -417,6 +420,64 @@ BOOST_AUTO_TEST_CASE(p2mr_signing_makes_slhdsa_key_for_its_leaf_only)
         BOOST_CHECK(valid_through(psbt_tx, kind.opcode));
         BOOST_CHECK_EQUAL_COLLECTIONS(recording->m_slh_keys.begin(), recording->m_slh_keys.end(), expected.begin(), expected.end());
     }
+}
+
+BOOST_AUTO_TEST_CASE(p2mr_shrincs_asked_signs_through_any_slhdsa_leaf_it_holds)
+{
+    // A tree with the public key only of its SHRINCS leaf and two SLH-DSA leaves, of which the
+    // wallet holds the private key of one. Asked for the SHRINCS leaf, it sizes and signs through
+    // the SLH-DSA leaf whose key it holds, as the signer does with one leaf it can satisfy.
+    CExtKey master;
+    master.SetSeed(std::array<std::byte, 32>{});
+    CExtKey shrincs_child;
+    BOOST_REQUIRE(master.Derive(shrincs_child, 9 | 0x80000000U));
+    const ShrincsPubKey shrincs_pubkey{ShrincsKey::FromBIP32Child(shrincs_child.key).GetPubKey()};
+    const std::string slh_public{"1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"};
+    const XOnlyPubKey xonly{GenerateRandomKey().GetPubKey()};
+
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    wallet.m_keypool_size = 1;
+    LOCK(wallet.cs_wallet);
+
+    FlatSigningProvider keys;
+    std::string error;
+    auto parsed{Parse("mr({pk(" + HexStr(xonly) + "),{shrincs(" + HexStr(shrincs_pubkey.Bytes()) + "),{slh(" + EncodeExtKey(master) + "/7h/*h),slh(" + slh_public + ")}}})",
+                      keys, error, /*require_checksum=*/false, /*allow_p2mr=*/true)};
+    BOOST_REQUIRE_MESSAGE(parsed.size() == 1, error);
+    auto recording{std::make_shared<RecordingDescriptor>(std::move(parsed.at(0)))};
+    WalletDescriptor w_desc{recording, /*creation_time=*/0, /*range_start=*/0, /*range_end=*/1, /*next_index=*/0};
+    auto added{wallet.AddWalletDescriptor(w_desc, keys, /*label=*/"", /*internal=*/false)};
+    BOOST_REQUIRE(added);
+    const DescriptorScriptPubKeyMan& spkm{added->get()};
+    const auto scripts{spkm.GetScriptPubKeys()};
+    BOOST_REQUIRE_EQUAL(scripts.size(), 1U);
+    const CScript script{*scripts.begin()};
+
+    BOOST_CHECK(spkm.SignsThroughSLHDSA(common::P2MRLeaf::SHRINCS));
+    BOOST_CHECK(wallet.P2MRSpendLeafFor(script, common::P2MRLeaf::SHRINCS) == common::P2MRLeaf::SLHDSA);
+
+    const CTxOut utxo{COIN, script};
+    CMutableTransaction tx;
+    tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    tx.vout.emplace_back(CAmount{0}, CScript{} << OP_RETURN);
+    const std::map<COutPoint, Coin> coins{{tx.vin[0].prevout, Coin{utxo, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}}};
+    recording->m_slh_keys.clear();
+    std::map<int, bilingual_str> input_errors;
+    BOOST_CHECK(spkm.SignTransaction(tx, coins, SignOptions{.p2mr_active = true, .p2mr_leaf = common::P2MRLeaf::SHRINCS}, input_errors));
+    // The private key of the one SLH-DSA leaf it holds went to the signer.
+    const std::vector<size_t> expected{1};
+    BOOST_CHECK_EQUAL_COLLECTIONS(recording->m_slh_keys.begin(), recording->m_slh_keys.end(), expected.begin(), expected.end());
+    const auto& witness{tx.vin[0].scriptWitness.stack};
+    BOOST_REQUIRE_EQUAL(witness.size(), 3U);
+    BOOST_CHECK_EQUAL(witness[1].back(), OP_CHECKSLHDSA);
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, {utxo}, /*force=*/true);
+    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, script, &tx.vin[0].scriptWitness, StandardScriptVerifyFlags(/*p2mr_active=*/true), MutableTransactionSignatureChecker(&tx, 0, utxo.nValue, txdata, MissingDataBehavior::FAIL)));
+
+    // It was sized for at least what it is: outpoint, sequence, empty script and the witness.
+    const int64_t weight{(32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR + static_cast<int64_t>(::GetSerializeSize(tx.vin[0].scriptWitness.stack))};
+    BOOST_CHECK_GE(CalculateMaximumSignedInputSize(utxo, &wallet, /*coin_control=*/nullptr, common::P2MRLeaf::SHRINCS), GetVirtualTransactionSize(weight, 0, 0));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
