@@ -101,7 +101,8 @@ BOOST_AUTO_TEST_CASE(sign_with_index)
         BOOST_CHECK(!shrincs::Verify(uint256::ONE, sig, pubkey.Bytes()));
         // The index read back from the signature, with and without a hash type byte: the
         // one-time key of a stateful signature, none for a stateless one.
-        const uint64_t expected{index.value_or(SHRINCS_ONE_TIME_KEYS)};
+        // An index past the last one-time key signs statelessly, as no index does.
+        const uint64_t expected{index && *index < SHRINCS_ONE_TIME_KEYS ? *index : SHRINCS_ONE_TIME_KEYS};
         const bool stateful{expected < SHRINCS_ONE_TIME_KEYS};
         const std::optional<uint64_t> read{ShrincsOneTimeIndex(sig)};
         BOOST_CHECK_EQUAL(read.has_value(), stateful);

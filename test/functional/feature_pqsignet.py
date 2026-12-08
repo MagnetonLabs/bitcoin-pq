@@ -12,6 +12,7 @@ them is spent through the SLH-DSA leaf.
 
 import hashlib
 import json
+import random
 import re
 import shlex
 import shutil
@@ -22,6 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from test_framework.descriptors import descsum_create
+from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.key import ECKey
 from test_framework.messages import MAGIC_BYTES, CTransaction, from_binary, hash256, ser_string, tx_from_hex
 from test_framework.psbt import PSBT, PSBT_GLOBAL_UNSIGNED_TX, PSBT_IN_FINAL_SCRIPTSIG
@@ -307,6 +309,31 @@ class PQSignetTest(BitcoinTestFramework):
             # pqshrincs is active on pqsignet, so the wallet's addresses have three leaves: the
             # SLH-DSA leaf is at depth 2, with a control block of two hashes.
             assert_equal(len(bytes.fromhex(vin["txinwitness"][2])), 65)
+
+        self.log.info("A two-leaf coin, from an import of mr({pk,slh}), is tracked and spent through its SLH-DSA leaf")
+        # pqshrincs cannot be switched off on pqsignet: only an import makes a two-leaf address.
+        node1.createwallet("two_leaf", blank=True)
+        two_leaf = node1.get_wallet_rpc("two_leaf")
+        master = ExtendedPrivateKey.from_seed(random.randbytes(32))
+        fp, account = master._fingerprint().hex(), master.derive_path("360h/1h/0h").to_string()
+        request = [{"desc": descsum_create(f"mr({{pk([{fp}/360h/1h/0h]{account}/{internal}/*),slh({master.to_string()}/360h/1h/1h/{internal}h/*h)}})"),
+                    "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]} for internal in (0, 1)]
+        assert_equal([r["success"] for r in two_leaf.importdescriptors(request)], [True, True])
+        address = two_leaf.getnewaddress("", "p2mr")
+        assert address.startswith("tb1z"), address
+        node0.get_wallet_rpc(self.default_wallet_name).sendtoaddress(address, 1)
+        self.sync_mempools(self.nodes[0:2])
+        self.mine(1)
+        assert_equal(two_leaf.getbalances()["mine"]["trusted"], 1)
+        txid = two_leaf.sendall([node0.get_wallet_rpc(self.default_wallet_name).getnewaddress()])["txid"]
+        self.sync_mempools(self.nodes[0:2])
+        self.mine(1)
+        blockhash = node0.getbestblockhash()
+        assert txid in node0.getblock(blockhash)["tx"]
+        (vin,) = node0.getrawtransaction(txid, True, blockhash)["vin"]
+        # Signature, leaf script (a 32-byte key and OP_CHECKSLHDSA), control block of one hash.
+        assert_equal([len(bytes.fromhex(item)) for item in vin["txinwitness"]], [SLHDSA_SIGNATURE_SIZE, 34, 33])
+        node1.unloadwallet("two_leaf")
 
     def signed_block(self, transactions):
         """A block on node 0's tip with these transactions, signed by key 1, through the miner's PSBT path."""

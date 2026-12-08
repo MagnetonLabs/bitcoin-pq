@@ -446,6 +446,31 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         self.mine()
         assert_equal(wallet.gettransaction(result["txid"])["confirmations"], 1)
 
+        self.log.info("walletprocesspsbt and bumpfee also map a two-leaf coin to its SLH-DSA leaf in Phase B")
+        node.createwallet("two_leaf", blank=True)
+        two_leaf = node.get_wallet_rpc("two_leaf")
+        master = ExtendedPrivateKey.from_seed(random.randbytes(32))
+        fp, account = master._fingerprint().hex(), master.derive_path("360h/1h/0h").to_string()
+        request = [{"desc": descsum_create(f"mr({{pk([{fp}/360h/1h/0h]{account}/{internal}/*),slh({master.to_string()}/360h/1h/1h/{internal}h/*h)}})"),
+                    "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]} for internal in (0, 1)]
+        assert all(r["success"] for r in two_leaf.importdescriptors(request))
+        self.mr.sendmany("", {two_leaf.getnewaddress("", "p2mr"): Decimal("1") for _ in range(2)})
+        self.mine()
+        psbt = two_leaf.walletcreatefundedpsbt([], [{self.destination: Decimal("0.5")}], 0, {"fee_rate": FEE_RATE})["psbt"]
+        processed = two_leaf.walletprocesspsbt(psbt)
+        assert processed["complete"]
+        self.check_two_leaf_spend(processed["hex"])
+        accepted = node.testmempoolaccept([processed["hex"]])[0]
+        assert accepted["allowed"], accepted
+        assert accepted["fees"]["base"] * COIN >= FEE_RATE * accepted["vsize"], (accepted["fees"]["base"], accepted["vsize"])
+        txid = two_leaf.sendtoaddress(address=self.destination, amount=Decimal("0.5"), fee_rate=FEE_RATE)
+        bumped = two_leaf.bumpfee(txid, {"fee_rate": 2 * FEE_RATE})["txid"]
+        self.check_two_leaf_spend(two_leaf.gettransaction(bumped)["hex"])
+        entry = node.getmempoolentry(bumped)
+        assert entry["fees"]["base"] * COIN >= 2 * FEE_RATE * entry["vsize"], (entry["fees"]["base"], entry["vsize"])
+        self.mine()
+        assert_equal(two_leaf.gettransaction(bumped)["confirmations"], 1)
+
         self.log.info("A three-leaf coin whose SHRINCS private key the wallet does not hold is spent in Phase B through its SLH-DSA leaf, whose key it holds")
         node.createwallet("shrincs_public", blank=True)
         public = node.get_wallet_rpc("shrincs_public")
@@ -487,6 +512,14 @@ class WalletPQSunsetTest(BitcoinTestFramework):
             assert r["success"], r
             assert any("Not all private keys provided" in w for w in r["warnings"]), r
         return wallet.getnewaddress("", "p2mr")
+
+    def check_two_leaf_spend(self, hex_tx):
+        """Every input of `hex_tx` is signed through the SLH-DSA leaf of a two-leaf tree, at depth 1."""
+        tx = tx_from_hex(hex_tx)
+        assert tx.vin
+        for wit in tx.wit.vtxinwit:
+            sig, leaf, control = wit.scriptWitness.stack
+            assert_equal((leaf[-1], len(sig), len(control)), (OP_CHECKSLHDSA, SLHDSA_SIGNATURE_SIZE, 33))
 
     def check_slhdsa_spend(self, node, wallet, txid):
         """The one input of `txid` is signed through the SLH-DSA leaf at depth 2, and its fee is at
