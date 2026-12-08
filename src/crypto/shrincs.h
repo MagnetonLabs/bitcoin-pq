@@ -122,7 +122,8 @@ constexpr bool IsSignatureSize(size_t size)
  * did not generate the key pair itself, or that cannot be sure its counter is current (a backup
  * was restored, the storage failed), has lost the state and signs through the stateless path only.
  *
- * The object cannot be copied: a copy would be a second counter for the same key.
+ * The object can be neither copied nor moved: a copy, or a moved-from object that still holds the
+ * counter, would be a second counter for the same key. The factories make it in place.
  */
 class SignerState
 {
@@ -140,8 +141,8 @@ public:
 
     SignerState(const SignerState&) = delete;
     SignerState& operator=(const SignerState&) = delete;
-    SignerState(SignerState&&) = default;
-    SignerState& operator=(SignerState&&) = default;
+    SignerState(SignerState&&) = delete;
+    SignerState& operator=(SignerState&&) = delete;
 
     /** The counter to store, or nullopt if only the stateless path is left. */
     std::optional<uint64_t> Counter() const { return m_counter; }

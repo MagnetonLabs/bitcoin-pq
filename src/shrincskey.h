@@ -106,6 +106,11 @@ public:
      * Nothing here prevents the reuse of a one-time key. The caller must have recorded durably
      * that `index` is used before it calls this. Returns false, and leaves sig as it is, if the
      * key is not valid.
+     *
+     * Hazard: any index is accepted. Two calls with one index and two messages give away the coins
+     * of the key. Pass an index only as a ShrincsStateKeeper::Reserve() gave it for this key and
+     * this message (as MutableTransactionSignatureCreator::CreateShrincsSig does), and nothing
+     * (the stateless path) otherwise.
      */
     [[nodiscard]] bool SignWithIndex(const uint256& sighash, std::optional<uint64_t> index, std::vector<unsigned char>& sig) const;
 

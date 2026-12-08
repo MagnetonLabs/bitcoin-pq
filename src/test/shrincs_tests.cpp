@@ -25,6 +25,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -535,6 +536,18 @@ BOOST_AUTO_TEST_CASE(signer_state)
         BOOST_CHECK(shrincs::Verify(MESSAGE, sig, balanced.pk));
     }
     BOOST_CHECK(balanced_state.IsLost());
+}
+
+BOOST_AUTO_TEST_CASE(signer_state_is_not_moved)
+{
+    // A copy, or a move that left the source engaged, would be a second counter for the same key.
+    BOOST_CHECK(!std::is_copy_constructible_v<shrincs::SignerState>);
+    BOOST_CHECK(!std::is_copy_assignable_v<shrincs::SignerState>);
+    BOOST_CHECK(!std::is_move_constructible_v<shrincs::SignerState>);
+    BOOST_CHECK(!std::is_move_assignable_v<shrincs::SignerState>);
+    // The factories still make a state in place.
+    const auto state{shrincs::SignerState::Fresh()};
+    BOOST_CHECK(state.Counter() == 0U);
 }
 
 BOOST_AUTO_TEST_CASE(one_time_key_reuse)
