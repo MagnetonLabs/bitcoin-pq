@@ -66,6 +66,7 @@ FROM_DUMP = "the wallet was made from a dump file"
 ONCE = "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS keys"
 STATELESS_AFTER_OPT_IN = "shrincs_stateful was accepted, but the wallet signs with the stateless path only from now on: "
 SAME_PROCESS = "another wallet loaded in this process signs statefully for the same wallet instance or the same SHRINCS keys"
+NO_SHRINCS_PRIVATE_KEY = "shrincs_stateful is only for an import that gives the wallet the private key of a shrincs() key"
 NOT_THREE_LEAF = "shrincs_stateful is only for P2MR descriptors with a SHRINCS leaf, which the wallet makes while pqshrincs is active for the next block"
 # The fields of getwalletinfo in Bitcoin Core v32.1 that a wallet with private keys and no scan has.
 V32_INFO_FIELDS = {"walletname", "walletversion", "format", "txcount", "keypoolsize", "keypoolsize_hd_internal",
@@ -174,6 +175,7 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         if self.is_wallet_tool_compiled():
             self.test_wallet_from_dump()
         self.test_restore_where_shrincs_cannot_be_active()
+        self.test_import_without_shrincs_private_key()
 
     def test_three_leaves(self):
         self.log.info("With pqshrincs active, createwalletdescriptor \"p2mr\" makes the tree of three leaves")
@@ -730,6 +732,43 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
         self.start_node(1)
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
+
+    def test_import_without_shrincs_private_key(self):
+        self.log.info("A descriptor with a fixed public SHRINCS key and a private Schnorr key: the import brings no SHRINCS private key")
+        node = self.nodes[0]
+        master = ExtendedPrivateKey.from_seed(bytes(range(32)))
+        shrincs_pubkey = shrincs_from_bip32_child(master.derive_path("9h").key.get_bytes())[1].hex()
+        desc = descsum_create(f"mr({{pk({master.to_string()}/0/*),shrincs({shrincs_pubkey})}})")
+        request = {"desc": desc, "timestamp": "now", "active": True, "range": [0, 2]}
+        node.createwallet("shrincs_public", blank=True)
+        wallet = node.get_wallet_rpc("shrincs_public")
+        res = wallet.importdescriptors([request])
+        assert_equal([(r["success"], r["warnings"]) for r in res], [(True, ["Not all private keys provided. Some wallet functionality may return unexpected errors"])])
+        # The generic mark of any imported private key, not that of SHRINCS private keys.
+        assert_equal(wallet.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": IMPORTED})
+
+        self.log.info("shrincs_stateful on an import that gives the wallet no SHRINCS private key is refused and changes nothing")
+        node.createwallet("shrincs_public_flagged", blank=True)
+        flagged = node.get_wallet_rpc("shrincs_public_flagged")
+        res = flagged.importdescriptors([{**request, "shrincs_stateful": True}])
+        assert_equal([(r["success"], r["error"]["code"], r["error"]["message"]) for r in res], [(False, RPC_INVALID_PARAMETER, NO_SHRINCS_PRIVATE_KEY)])
+        assert "shrincs_signing" not in flagged.getwalletinfo()
+        assert not state_file(node, "shrincs_public_flagged").exists()
+        assert_equal(flagged.listdescriptors()["descriptors"], [])
+
+        self.log.info("The same for a watch-only wallet")
+        node.createwallet("shrincs_watch_only", disable_private_keys=True, blank=True)
+        watch_only = node.get_wallet_rpc("shrincs_watch_only")
+        public = wallet.listdescriptors()["descriptors"][0]["desc"]
+        res = watch_only.importdescriptors([{"desc": public, "timestamp": "now", "active": True, "range": [0, 2], "shrincs_stateful": True}])
+        assert_equal([(r["success"], r["error"]["code"], r["error"]["message"]) for r in res], [(False, RPC_INVALID_PARAMETER, NO_SHRINCS_PRIVATE_KEY)])
+        assert "shrincs_signing" not in watch_only.getwalletinfo()
+        assert not state_file(node, "shrincs_watch_only").exists()
+        assert_equal(watch_only.listdescriptors()["descriptors"], [])
+        # Without the option the watch-only import is accepted, as before.
+        assert_equal(watch_only.importdescriptors([{"desc": public, "timestamp": "now", "active": True, "range": [0, 2]}]), [{"success": True}])
+        for name in ("shrincs_public", "shrincs_public_flagged", "shrincs_watch_only"):
+            node.unloadwallet(name)
 
 
 if __name__ == '__main__':

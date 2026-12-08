@@ -617,7 +617,10 @@ class WalletP2MRMigrateTest(BitcoinTestFramework):
                 slh = f"slh({master.to_string()}/360h/1h/1h/{internal}h/*h)"
                 pk = f"pk([{fp}/360h/1h/0h]{account}/{internal}/*)"
                 if three_leaf:
-                    request.append({"desc": descsum_create(f"mr({{{pk},{{{shrincs},{slh}}}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3], "shrincs_stateful": True})
+                    request.append({"desc": descsum_create(f"mr({{{pk},{{{shrincs},{slh}}}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]})
+                    # shrincs_stateful is refused for an import without a SHRINCS private key.
+                    if not (internal and foreign_shrincs_change):
+                        request[-1]["shrincs_stateful"] = True
                 else:
                     request.append({"desc": descsum_create(f"mr({{{pk},{slh}}})"), "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 3]})
             legacy = descsum_create(f"wpkh({master.to_string()}/84h/1h/0h/0/*)")

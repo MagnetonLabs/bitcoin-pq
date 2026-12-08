@@ -1695,7 +1695,10 @@ state file beside `wallet.dat`.
   refused: REASON. Another wallet may hold the same SHRINCS keys, and two stateful copies would
   sign two messages with one one-time key". The same refusal answers `importdescriptors` with
   `shrincs_stateful`, whose help carries the same warning. An import with `shrincs_stateful` is
-  itself the opt-in and sets no mark. It too is accepted only with the wallet's first SHRINCS
+  itself the opt-in and sets no mark. It must give the wallet the private key of a `shrincs()`
+  key (a private key of another leaf does not count, and neither does a watch-only import):
+  otherwise it fails with "shrincs_stateful is only for an import that gives the wallet the
+  private key of a shrincs() key" and changes nothing. It too is accepted only with the wallet's first SHRINCS
   keys, or by a wallet that signs statefully already (several such imports in one call into a
   blank wallet are accepted): a wallet that made or imported SHRINCS keys without it is refused
   with "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS
@@ -1707,8 +1710,8 @@ state file beside `wallet.dat`.
   |---|---|
   | `restorewallet` (it also writes the state file stateless-only, before it copies the backup) | the wallet was restored from a backup |
   | `migratewallet`: the legacy wallet, or its backup, can be migrated again, and each copy makes the same SHRINCS keys from the same seed | the wallet was migrated from a legacy wallet |
-  | `importdescriptors` of a descriptor with SHRINCS private keys, without `shrincs_stateful` | a descriptor with SHRINCS private keys was imported without shrincs_stateful |
-  | `importdescriptors` of any other descriptor with private keys: `createwalletdescriptor "p2mr" {"hdkey": ...}` can make SHRINCS keys from it | a descriptor with private keys was imported |
+  | `importdescriptors` of a descriptor with SHRINCS private keys (the private key of a `shrincs()` key itself), without `shrincs_stateful` | a descriptor with SHRINCS private keys was imported without shrincs_stateful |
+  | `importdescriptors` of any other descriptor with private keys, also one with a `shrincs()` key whose private key it does not give: `createwalletdescriptor "p2mr" {"hdkey": ...}` can make SHRINCS keys from it | a descriptor with private keys was imported |
   | `addhdkey` with an extended private key (not without one: the wallet then makes the key) | an extended private key was added with addhdkey |
   | `bitcoin-wallet createfromdump` | the wallet was made from a dump file |
 

@@ -183,7 +183,13 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         if (has_shrincs && !wallet.GetPQRules().shrincs_active) {
             throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_INACTIVE_ERROR});
         }
-        if (has_shrincs && !keys.keys.empty()) {
+        // Whether the import gives the wallet the private key of a shrincs() key: decided at the
+        // SHRINCS leaf, not from another private key of the descriptor.
+        const bool shrincs_private{has_shrincs && parsed_descs.at(0)->HaveP2MRLeafPrivateKeys(common::P2MRLeaf::SHRINCS, keys)};
+        if (shrincs_stateful && !shrincs_private) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "shrincs_stateful is only for an import that gives the wallet the private key of a shrincs() key");
+        }
+        if (shrincs_private) {
             // The opt-in comes once, with the wallet's first SHRINCS keys, as at createwalletdescriptor.
             if (shrincs_stateful && wallet.ShrincsOptInTooLate()) {
                 throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_OPT_IN_ONCE_ERROR});
@@ -317,7 +323,7 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             checked.emplace_back(std::move(w_desc), desc_internal);
         }
 
-        if (has_shrincs && !keys.keys.empty()) {
+        if (shrincs_private) {
             const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
             if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
         }
