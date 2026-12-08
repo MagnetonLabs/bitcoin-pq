@@ -961,6 +961,18 @@ BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
     other_leaf.vin[0].scriptWitness.stack[2].resize(1 + 32, 0x11);
     wallet->transactionAddedToMempool(MakeTransactionRef(other_leaf));
     BOOST_CHECK(unchanged());
+    // The same two, each beside an input that the wallet does not know: the signature cannot be
+    // checked, and the checks of the leaf alone refuse them.
+    const auto with_foreign_input{[&](CMutableTransaction tx) {
+        tx.vin.emplace_back(COutPoint{Txid::FromUint256(m_rng.rand256()), 0});
+        return MakeTransactionRef(tx);
+    }};
+    wallet->transactionAddedToMempool(with_foreign_input(other_leaf));
+    BOOST_CHECK(unchanged());
+    CMutableTransaction other_version{spend};
+    other_version.vin[0].scriptWitness.stack[2][0] = static_cast<unsigned char>(0xc2 | 1);
+    wallet->transactionAddedToMempool(with_foreign_input(other_version));
+    BOOST_CHECK(unchanged());
     // The wallet's coin and its leaf, with a signature that does not verify (every prevout is known).
     CMutableTransaction forged{spend};
     forged.vout[0].nValue = COIN / 3;
