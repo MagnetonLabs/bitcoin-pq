@@ -2544,6 +2544,13 @@ util::Result<void> CWallet::MakeShrincsStateful()
         // A state file that this wallet did not make: not one to trust.
         return LoadShrincsState();
     }
+    // A SHRINCS record that is there but cannot be read is left as it is: no opt-in overwrites it.
+    {
+        WalletBatch batch{GetDatabase()};
+        if (!batch.ReadShrincsInstance() || !batch.ReadShrincsGeneration() || !batch.ReadShrincsStatelessOnly()) {
+            return util::Error{Untranslated("A SHRINCS record of this wallet cannot be read; this wallet signs with the stateless path only")};
+        }
+    }
     // The id goes to the database first. A process that stops before the state file is written
     // leaves an id without a file: stateless-only at the next load, which is safe.
     const uint256 id{GetRandHash()};

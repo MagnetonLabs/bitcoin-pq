@@ -1163,6 +1163,17 @@ BOOST_AUTO_TEST_CASE(unreadable_record_without_shrincs_keys_writes_nothing)
     BOOST_CHECK(!fs::exists(file));
     BOOST_CHECK(wallet->GetShrincsState() == nullptr);
     BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsStatelessOnly().value() == std::nullopt);
+    // An opt-in is refused while the record cannot be read, which it would overwrite.
+    {
+        LOCK(wallet->cs_wallet);
+        const auto res{wallet->MakeShrincsStateful()};
+        BOOST_CHECK(!res);
+        if (!res) BOOST_CHECK_MESSAGE(util::ErrorString(res).original.find("cannot be read") != std::string::npos, util::ErrorString(res).original);
+    }
+    BOOST_CHECK(!WalletBatch{wallet->GetDatabase()}.ReadShrincsGeneration());
+    BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsInstance().value() == std::nullopt);
+    BOOST_CHECK(!fs::exists(file));
+    BOOST_CHECK(wallet->GetShrincsState() == nullptr);
     TestUnloadWallet(std::move(wallet));
 }
 
