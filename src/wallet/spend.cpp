@@ -128,7 +128,7 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, 
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control, wallet->P2MRSpendLeafFor(txout.scriptPubKey, p2mr_leaf), &sizer);
 }
 
-const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger than its fee was set for: a SHRINCS key of this wallet turned stateless-only while it was signed. Nothing was sent; make the transaction again"};
+const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger than its fee was set for (for example, a SHRINCS key of this wallet turned stateless-only between funding and signing). Nothing was sent; make the transaction again"};
 
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control)
 {

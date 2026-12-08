@@ -43,7 +43,7 @@ FEE_RATE = 10  # sat/vB
 STATELESS = 5777
 SLHDSA = 7856
 SCHNORR = 64
-SIGNED_TOO_LARGE = "The signed transaction is larger than its fee was set for: a SHRINCS key of this wallet turned stateless-only while it was signed. Nothing was sent; make the transaction again"
+SIGNED_TOO_LARGE = "The signed transaction is larger than its fee was set for (for example, a SHRINCS key of this wallet turned stateless-only between funding and signing). Nothing was sent; make the transaction again"
 LEAF_KIND = {OP_CHECKSIG: "schnorr", OP_CHECKSLHDSA: "slhdsa", OP_CHECKSHRINCS: "shrincs"}
 # The size of the control block of a leaf at depth 1 and at depth 2.
 DEPTH_1 = 33
@@ -272,9 +272,9 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
         self.connect_nodes(0, 2)
         calls = {
             "switch_sendto": lambda w: w.sendtoaddress(dest, 0.005, fee_rate=FEE_RATE),
-            "switch_send": lambda w: w.send({dest: 0.005}, fee_rate=FEE_RATE),
+            "switch_send": lambda w: w.send({dest: 0.005}, fee_rate=FEE_RATE, lock_unspents=True),
             "switch_bump": lambda w: w.bumpfee(bump_txid, fee_rate=2 * FEE_RATE),
-            "switch_sendall": lambda w: w.sendall([dest], fee_rate=FEE_RATE),
+            "switch_sendall": lambda w: w.sendall([dest], fee_rate=FEE_RATE, lock_unspents=True),
             "switch_send_external": lambda w: w.send({dest: 0.025}, fee_rate=FEE_RATE, inputs=[{"txid": external_txid, "vout": external_vout}],
                                                      add_inputs=True, solving_data={"descriptors": [external_desc]}),
         }
@@ -284,9 +284,11 @@ class WalletSHRINCSSpendTest(BitcoinTestFramework):
             mempool = node.getrawmempool()
             transactions = w.listtransactions()
             assert_raises_rpc_error(None, SIGNED_TOO_LARGE, calls[name], w)
-            # Nothing was sent or added to the wallet.
+            # Nothing was sent or added to the wallet, and no coin stays locked (send and sendall
+            # lock the coins they spend with lock_unspents).
             assert_equal(node.getrawmempool(), mempool)
             assert_equal(w.listtransactions(), transactions)
+            assert_equal(w.listlockunspent(), [])
             assert_equal(w.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": "-testshrincsswitch"})
         self.restart_node_0()
 

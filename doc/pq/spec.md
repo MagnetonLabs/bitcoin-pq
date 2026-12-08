@@ -1761,8 +1761,9 @@ through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`.
    the wallet lock that signs it. The wallet keeps the size that the fee was set for, computed
    when the fee was set, and refuses a signed transaction that is larger, by any amount (an input
    sized for a one-time key and signed statelessly, because the state changed in between), with
-   "The signed transaction is larger than its fee was set for: ...": nothing is sent or added to
-   the wallet. A signed transaction of that size or smaller is accepted. So its fee is at least the
+   "The signed transaction is larger than its fee was set for (for example, ...). Nothing was
+   sent; make the transaction again": nothing is sent or added to the wallet, and the coins that
+   `lock_unspents` locked for it are unlocked. A signed transaction of that size or smaller is accepted. So its fee is at least the
    fee rate times the size of the signed transaction. A `send` or `sendall` result that is not
    complete (an input that another wallet signs) cannot be measured whole: each input that it
    signed is checked against the weight that input was sized for, and the result is refused the

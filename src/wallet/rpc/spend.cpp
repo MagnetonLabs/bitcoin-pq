@@ -105,10 +105,18 @@ std::set<int> InterpretSubtractFeeFromOutputInstructions(const UniValue& sffo_in
 /** Sign, and send or return, rawTx. With `max_vsize`, a signed transaction larger than that is
  *  refused before it is sent or returned: its fee was set for that size. A transaction that is not
  *  complete is refused when an input it signed is heavier than `input_weights` (the weight of each
- *  input as it was sized for the fee): the inputs that others sign later were sized for them. */
+ *  input as it was sized for the fee): the inputs that others sign later were sized for them. The
+ *  coins in `locked_by_call` (locked by lock_unspents for this transaction) are unlocked before it
+ *  is refused, so that it can be made again. */
 static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const UniValue& options, CMutableTransaction& rawTx, const PQRules& rules,
-                                  std::optional<int64_t> max_vsize = std::nullopt, const std::vector<int64_t>& input_weights = {})
+                                  std::optional<int64_t> max_vsize = std::nullopt, const std::vector<int64_t>& input_weights = {},
+                                  const std::vector<COutPoint>& locked_by_call = {})
 {
+    const auto refuse_too_large{[&] {
+        LOCK(pwallet->cs_wallet);
+        for (const COutPoint& outpoint : locked_by_call) pwallet->UnlockCoin(outpoint);
+        return JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+    }};
     bool can_anti_fee_snipe = !options.exists("locktime");
 
     for (const CTxIn& tx_in : rawTx.vin) {
@@ -141,7 +149,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     complete = FinalizeAndExtractPSBT(psbtx, mtx, rules.p2mr_active);
     if (rules.sunset_phase == PQSunsetPhase::B) complete = complete && filled;
     if (max_vsize && complete && GetVirtualTransactionSize(CTransaction(mtx)) > *max_vsize) {
-        throw JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+        throw refuse_too_large();
     }
     if (max_vsize && !complete) {
         // Not the whole transaction can be measured: each input that is signed and finalized is
@@ -154,7 +162,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
             signed_in.scriptSig = input.final_script_sig;
             signed_in.scriptWitness = input.final_script_witness;
             if (GetTransactionInputWeight(signed_in) > input_weights[i]) {
-                throw JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+                throw refuse_too_large();
             }
         }
     }
@@ -1360,8 +1368,17 @@ RPCMethod send()
             // path.
             coin_control.m_shrincs_size_from_state = !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) &&
                                                      !pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) && !pwallet->IsLocked();
+            std::vector<COutPoint> locked_before;
+            pwallet->ListLockedCoins(locked_before);
             auto txr = FundTransaction(*pwallet, rawTx, recipients, options, coin_control, /*override_min_fee=*/false);
             pwallet->MaybeShrincsTestSwitch();
+            // The coins that lock_unspents locked for this transaction, to unlock if it is refused.
+            std::vector<COutPoint> locked_by_call;
+            for (const CTxIn& txin : txr.tx->vin) {
+                if (pwallet->IsLockedCoin(txin.prevout) && std::ranges::find(locked_before, txin.prevout) == locked_before.end()) {
+                    locked_by_call.push_back(txin.prevout);
+                }
+            }
 
             CMutableTransaction tx = CMutableTransaction(*txr.tx);
             // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
@@ -1371,7 +1388,7 @@ RPCMethod send()
             if (coin_control.m_shrincs_size_from_state && pwallet->GetShrincsState()) {
                 max_vsize = txr.fee_vsize;
             }
-            return FinishTransaction(pwallet, options, tx, rules, max_vsize, txr.fee_input_weights);
+            return FinishTransaction(pwallet, options, tx, rules, max_vsize, txr.fee_input_weights, locked_by_call);
         }
     };
 }
@@ -1680,8 +1697,10 @@ RPCMethod sendall()
             }
 
             const bool lock_unspents{options.exists("lock_unspents") ? options["lock_unspents"].get_bool() : false};
+            std::vector<COutPoint> locked_by_call;
             if (lock_unspents) {
                 for (const CTxIn& txin : rawTx.vin) {
+                    if (!pwallet->IsLockedCoin(txin.prevout)) locked_by_call.push_back(txin.prevout);
                     pwallet->LockCoin(txin.prevout, /*persist=*/false);
                 }
             }
@@ -1689,7 +1708,7 @@ RPCMethod sendall()
             // A wallet with SHRINCS keys may have sized an input for a one-time key and signed it
             // through the stateless path: the signed size is checked as CreateTransaction checks it.
             pwallet->MaybeShrincsTestSwitch();
-            return FinishTransaction(pwallet, options, rawTx, rules, pwallet->GetShrincsState() ? std::optional{tx_size.vsize} : std::nullopt, tx_size.input_weights);
+            return FinishTransaction(pwallet, options, rawTx, rules, pwallet->GetShrincsState() ? std::optional{tx_size.vsize} : std::nullopt, tx_size.input_weights, locked_by_call);
         }
     };
 }
