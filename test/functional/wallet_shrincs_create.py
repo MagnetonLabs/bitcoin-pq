@@ -533,6 +533,15 @@ class WalletShrincsCreateTest(BitcoinTestFramework):
             res = stateful.importdescriptors([{"desc": desc, **bad_range}])
             assert_equal([(r["success"], r["error"]["message"]) for r in res], [(False, "next_index is out of range")])
             assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+        # Its own descriptors again, with a range that leaves out the one it has: refused when the
+        # descriptor is added, which comes after the checks of the request.
+        own = stateful.listdescriptors(True)["descriptors"]
+        for prefix in ("mr(", "wpkh("):
+            (desc,) = [d for d in own if d["desc"].startswith(prefix) and d["active"] and not d["internal"]]
+            res = stateful.importdescriptors([{"desc": desc["desc"], "timestamp": "now", "range": [desc["range"][1] + 5, desc["range"][1] + 6]}])
+            assert_equal([r["success"] for r in res], [False])
+            assert f"new range must include current range = [{desc['range'][0]},{desc['range'][1]}]" in res[0]["error"]["message"], res
+            assert_equal(stateful.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
 
         self.log.info("An import that fails writes no state file and no mark to a wallet without a state")
         node.createwallet("failed_import", blank=True)

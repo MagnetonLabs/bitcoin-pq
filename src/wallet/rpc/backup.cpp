@@ -188,6 +188,11 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             if (shrincs_stateful && wallet.ShrincsOptInTooLate()) {
                 throw JSONRPCError(RPC_WALLET_ERROR, std::string{SHRINCS_OPT_IN_ONCE_ERROR});
             }
+            // The refusal of a marked wallet comes before the other checks too, as it did when
+            // MakeShrincsStateful ran here.
+            if (const std::optional<std::string> mark{shrincs_stateful ? wallet.ShrincsStatelessOnlyReason() : std::nullopt}) {
+                throw JSONRPCError(RPC_WALLET_ERROR, ShrincsStatefulRefusal(*mark));
+            }
         }
 
         // Range check
@@ -249,8 +254,10 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         }
 
         // Every descriptor of the request is checked before the SHRINCS state changes and before
-        // the first one is added: a request that is refused changes nothing.
-        std::vector<std::pair<std::unique_ptr<Descriptor>, bool>> checked;
+        // the first one is added, so that a request that is refused changes nothing. What can still
+        // fail after the state change is writing to the wallet database or deriving a key that
+        // passed these checks at index 0 (AddWalletDescriptor throws then).
+        std::vector<std::pair<WalletDescriptor, bool>> checked;
         for (size_t j = 0; j < parsed_descs.size(); ++j) {
             auto parsed_desc = std::move(parsed_descs[j]);
             if (parsed_descs.size() == 2) {
@@ -298,7 +305,16 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
                     throw JSONRPCError(RPC_WALLET_ERROR, "Cannot import an unused() descriptor when its private key is already in the wallet");
                 }
             }
-            checked.emplace_back(std::move(parsed_desc), desc_internal);
+            WalletDescriptor w_desc(std::move(parsed_desc), timestamp, range_start, range_end, next_index);
+            // A descriptor the wallet has already is updated, which AddWalletDescriptor refuses
+            // unless the new range includes the current one.
+            if (DescriptorScriptPubKeyMan* existing{wallet.GetDescriptorScriptPubKeyMan(w_desc)}) {
+                std::string update_error;
+                if (!existing->CanUpdateToWalletDescriptor(w_desc, update_error)) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, strprintf("Could not add descriptor '%s': %s", descriptor, update_error));
+                }
+            }
+            checked.emplace_back(std::move(w_desc), desc_internal);
         }
 
         if (has_shrincs && !keys.keys.empty()) {
@@ -313,8 +329,7 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
             }
         }
 
-        for (auto& [checked_desc, checked_internal] : checked) {
-            WalletDescriptor w_desc(std::move(checked_desc), timestamp, range_start, range_end, next_index);
+        for (auto& [w_desc, checked_internal] : checked) {
 
             // Add descriptor to the wallet
             auto spk_manager_res = wallet.AddWalletDescriptor(w_desc, keys, label, checked_internal);
