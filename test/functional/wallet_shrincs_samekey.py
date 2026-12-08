@@ -58,6 +58,58 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         assert_greater_than_or_equal(fee, rate * tx.get_vsize())
         return tx
 
+    def coins_at(self, address, count):
+        coins = []
+        for _ in range(count):
+            txid = self.miner.sendtoaddress(address, Decimal("0.01"))
+            vout = next(o["n"] for o in self.miner.gettransaction(txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
+            coins.append({"txid": txid, "vout": vout})
+        return coins
+
+    def stateful_wallet(self, name):
+        self.nodes[0].createwallet(name)
+        w = self.nodes[0].get_wallet_rpc(name)
+        w.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        return w
+
+    def check_keys(self, tx_hex, fee, rate, expected):
+        """Each SHRINCS key of the inputs signs with the one-time keys in `expected` (a sorted list
+        of sorted lists, one per key), each signature has the size of its one-time key, and the fee
+        is at least the fee rate times the size of the signed transaction."""
+        tx = tx_from_hex(tx_hex)
+        by_key = {}
+        for wit in tx.wit.vtxinwit:
+            stack = wit.scriptWitness.stack
+            assert_equal(stack[1][-1], OP_CHECKSHRINCS)
+            by_key.setdefault(bytes(stack[1]), []).append(stack[0])
+        assert_equal(sorted(sorted(wallet_one_time_index(sig) for sig in sigs) for sigs in by_key.values()), expected)
+        for sigs in by_key.values():
+            assert_equal([len(sig) for sig in sigs], [wallet_signature_size(wallet_one_time_index(sig)) for sig in sigs])
+        assert_greater_than_or_equal(fee, rate * tx.get_vsize())
+
+    def test_three_coins_and_two_keys(self):
+        self.log.info("send: three coins of one key, one preset and two added; two preset and one added")
+        for name, preset in (("three_one_preset", 1), ("three_two_preset", 2)):
+            w = self.stateful_wallet(name)
+            coins = self.coins_at(w.getnewaddress("", "p2mr"), 3)
+            self.generate(self.nodes[0], 1)
+            res = w.send({self.dest: Decimal("0.025")}, fee_rate=FEE_RATE, inputs=coins[:preset], add_inputs=True)
+            self.check_keys(*self.wallet_tx(w, res["txid"]), FEE_RATE, [[0, 1, 2]])
+
+        self.log.info("send: two keys with two coins each, one of each preset")
+        w = self.stateful_wallet("two_keys")
+        first, second = self.coins_at(w.getnewaddress("", "p2mr"), 2), self.coins_at(w.getnewaddress("", "p2mr"), 2)
+        self.generate(self.nodes[0], 1)
+        res = w.send({self.dest: Decimal("0.035")}, fee_rate=FEE_RATE, inputs=[first[0], second[0]], add_inputs=True)
+        self.check_keys(*self.wallet_tx(w, res["txid"]), FEE_RATE, [[0, 1], [0, 1]])
+
+        self.log.info("sendall: three coins of one key")
+        w = self.stateful_wallet("sendall_three")
+        coins = self.coins_at(w.getnewaddress("", "p2mr"), 3)
+        self.generate(self.nodes[0], 1)
+        res = w.sendall([self.dest], fee_rate=FEE_RATE, inputs=coins)
+        self.check_keys(*self.wallet_tx(w, res["txid"]), FEE_RATE, [[0, 1, 2]])
+
     def wallet_tx(self, w, txid):
         wtx = w.gettransaction(txid)
         return wtx["hex"], round(-wtx["fee"] * COIN)
@@ -98,6 +150,8 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         assert not res["complete"]
 
     def test_walletcreatefundedpsbt(self):
+        # This case guards the sizing; it never failed, because walletcreatefundedpsbt sizes every
+        # SHRINCS input for the stateless signature, not from the state.
         self.log.info("walletcreatefundedpsbt: the same")
         w, coins = self.wallet_with_two_coins("psbt")
         funded = w.walletcreatefundedpsbt([coins[0]], [{self.dest: Decimal("0.015")}], 0, {"fee_rate": FEE_RATE, "add_inputs": True})
@@ -128,6 +182,7 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         self.test_send_with_too_small_weight(input_weight)
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
+        self.test_three_coins_and_two_keys()
 
 
 if __name__ == '__main__':

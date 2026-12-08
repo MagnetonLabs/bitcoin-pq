@@ -813,9 +813,11 @@ public:
 
         ApplyDeploymentOptions(opts.dep_opts);
         // pqshrincs applies only while pq is active too. Unless pq is always active, pqshrincs is never
-        // active, unless -vbparams=pqshrincs:... says otherwise. So getdeploymentinfo and
-        // getblocktemplate never call it active while its rules wait for pq, and with pq off the node
-        // behaves as v32.1.
+        // active, unless -vbparams=pqshrincs:... says otherwise. So without -vbparams=pqshrincs:...,
+        // getdeploymentinfo and getblocktemplate never call it active while its rules wait for pq, and
+        // with pq off the node behaves as v32.1. With -vbparams=pqshrincs:... they report the state of
+        // its own deployment, which can be active while pq is not and nothing is enforced, as for
+        // pqsunset; the script_flags of getdeploymentinfo show what is enforced.
         if (consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::ALWAYS_ACTIVE &&
             !opts.dep_opts.version_bits_parameters.contains(Consensus::DEPLOYMENT_PQ_SHRINCS)) {
             consensus.vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
