@@ -2421,6 +2421,11 @@ util::Result<void> CWallet::LoadShrincsState()
     }
     const std::optional<uint256> instance_id{instance_record.value_or(std::nullopt)};
     if (!unreadable && !instance_id && !fs::exists(file)) return {};
+    // Records that cannot be read (also all three, as when the database cannot open a cursor) in a
+    // wallet with no SHRINCS keys and no state file: nothing signs through a SHRINCS leaf, and
+    // nothing is written, on any network. An opt-in reads the stateless-only record again (one
+    // that cannot be read refuses it).
+    if (unreadable && !fs::exists(file) && !WITH_LOCK(cs_wallet, return HasShrincsDescriptors())) return {};
     // A database without the record has recorded no write: 0.
     const uint64_t database_generation{generation_record.value_or(std::nullopt).value_or(0)};
     // The database's mark, if there is one, is the reason the state is not trusted: a wallet

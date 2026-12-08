@@ -1977,7 +1977,11 @@ Every event that makes a wallet stateless-only:
    stateless-only record) is there but cannot be read or decoded ("the SHRINCS instance id in the
    wallet database cannot be read", "the SHRINCS state generation in the wallet database cannot be
    read", "the SHRINCS stateless-only record in the wallet database cannot be read"). The wallet
-   still loads, so that its coins can be spent statelessly, and leaves that record as it is.
+   still loads, so that its coins can be spent statelessly, and leaves that record as it is. A
+   wallet with no SHRINCS keys and no state file whose records cannot be read (also when the
+   database cannot open a cursor) gets no state, no file and no record, on every network; nothing
+   it holds signs through a SHRINCS leaf
+   (`shrincsstate_tests_wallet/unreadable_record_without_shrincs_keys_writes_nothing`).
 4. Another stateful wallet of the process holds the same wallet instance or one of the same
    SHRINCS keys, found when a wallet is loaded or opts in, when an input is sized or when a key is
    used: both turn stateless-only ("another wallet loaded in this process signs statefully for the

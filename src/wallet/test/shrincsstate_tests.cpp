@@ -986,6 +986,22 @@ BOOST_AUTO_TEST_CASE(signature_seen_only_for_own_coin)
     TestUnloadWallet(std::move(wallet));
 }
 
+BOOST_AUTO_TEST_CASE(unreadable_record_without_shrincs_keys_writes_nothing)
+{
+    // A wallet without SHRINCS keys and without a state file, whose SHRINCS records cannot be
+    // read (as when the database cannot open a cursor): nothing can sign through a SHRINCS leaf,
+    // and nothing is written beside the database or into it.
+    auto wallet{CreateSQLiteWallet("plain")};
+    BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Write(DBKeys::SHRINCS_GENERATION, uint8_t{0xfd}));
+    const fs::path file{ShrincsState::FileFor(fs::PathFromString(wallet->GetDatabase().Filename()))};
+    TestUnloadWallet(std::move(wallet));
+    wallet = LoadSQLiteWallet("plain");
+    BOOST_CHECK(!fs::exists(file));
+    BOOST_CHECK(wallet->GetShrincsState() == nullptr);
+    BOOST_CHECK(WalletBatch{wallet->GetDatabase()}.ReadShrincsStatelessOnly().value() == std::nullopt);
+    TestUnloadWallet(std::move(wallet));
+}
+
 BOOST_AUTO_TEST_CASE(restore_mark_is_in_the_copied_database)
 {
     auto wallet{CreateSQLiteWallet("source")};
