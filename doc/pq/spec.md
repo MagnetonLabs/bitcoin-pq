@@ -1920,6 +1920,7 @@ sign two messages.
 | Where `pqshrincs` cannot be active | **Guaranteed**: no state file, no record | the events write only where it can be active | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`; `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
 | The events of the table under Wallet: SHRINCS keys (restore, migration, import of private keys without `shrincs_stateful`, `addhdkey` with a key, `createfromdump`), where `pqshrincs` can be active | **Detected**: stateless for good, recorded in the database | the record is kept when the state file is deleted or put back | `wallet_shrincs_create.py`, `wallet_shrincs.py` `test_w3_stale_backup` (a), `shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully` and `first_mark_is_kept` |
 | The state file missing, torn, unreadable, of another wallet instance, or there while the database has no instance id | **Detected** at load | checksum, version, instance id | `shrincsstate_tests/torn_write`, `wrong_instance_id`, `missing_file`, `file_without_instance_in_database`; `wallet_shrincs.py` `test_w8_cloned_signer` (a: only `wallet.dat` copied) |
+| A SHRINCS record of the database there but unreadable, beside a state file that matches | **Detected** at load: stateless for good; the record is not overwritten | absent, readable and unreadable records are told apart | `shrincsstate_tests_wallet/unreadable_record_fails_closed` |
 | The state file alone put back to a copy from before a signature, also when that signature is not among the wallet's transactions | **Detected** at load | the generation recorded in `wallet.dat`, and the check of the wallet's transactions | `wallet_shrincs.py` `test_state_file_rolled_back_alone` and `test_state_file_alone_signature_outside_wallet`; `wallet_shrincs_spend.py` `test_state_not_trusted` |
 | A switch to stateless-only, then the state file of before the switch put back alone | **Detected** at load | every write is recorded | `wallet_shrincs.py` `test_state_file_alone_after_stateless_switch` |
 | The process killed between the two writes of a switch to stateless-only, then the old state file put back alone | **Detected** at load | the database is written first | `wallet_shrincs_spend.py` `test_crash_in_stateless_switch`, `shrincsstate_tests/stateless_switch_recorded_before_the_file` |
@@ -1956,6 +1957,11 @@ Every event that makes a wallet stateless-only:
    has no instance id, or is older than the database ("the SHRINCS state file is older than the
    wallet database (generation <n>, the database has <m>)"); or the generation of a newer state
    file cannot be recorded in the database.
+   Also at load: one of the three SHRINCS records of the database (instance id, generation,
+   stateless-only record) is there but cannot be read or decoded ("the SHRINCS instance id in the
+   wallet database cannot be read", "the SHRINCS state generation in the wallet database cannot be
+   read", "the SHRINCS stateless-only record in the wallet database cannot be read"). The wallet
+   still loads, so that its coins can be spent statelessly, and leaves that record as it is.
 4. Another stateful wallet of the process holds the same wallet instance or one of the same
    SHRINCS keys, found when a wallet is loaded or opts in, when an input is sized or when a key is
    used: both turn stateless-only ("another wallet loaded in this process signs statefully for the

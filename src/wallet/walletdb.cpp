@@ -294,11 +294,39 @@ bool WalletBatch::WriteShrincsInstance(const uint256& id)
     return WriteIC(DBKeys::SHRINCS_INSTANCE, id);
 }
 
-std::optional<uint256> WalletBatch::ReadShrincsInstance()
+namespace {
+/** The record of `key`: nothing if it is not there, an error if it is there and cannot be read or
+ *  decoded, or if the database cannot tell (DatabaseBatch::Read() answers false in all three
+ *  cases). The exact key sorts first among the keys that start with it. */
+template <typename T>
+util::Result<std::optional<T>> ReadShrincsRecord(DatabaseBatch& batch, const std::string& key)
 {
-    uint256 id;
-    if (!m_batch->Read(DBKeys::SHRINCS_INSTANCE, id)) return std::nullopt;
-    return id;
+    const util::Error unreadable{Untranslated(strprintf("the wallet database record %s cannot be read", key))};
+    DataStream prefix;
+    prefix << key;
+    const std::unique_ptr<DatabaseCursor> cursor{batch.GetNewPrefixCursor(prefix)};
+    if (!cursor) return unreadable;
+    DataStream found_key, value;
+    switch (cursor->Next(found_key, value)) {
+    case DatabaseCursor::Status::DONE: return std::optional<T>{};
+    case DatabaseCursor::Status::FAIL: return unreadable;
+    case DatabaseCursor::Status::MORE: break;
+    }
+    if (!std::ranges::equal(std::span{found_key}, std::span{prefix})) return std::optional<T>{};
+    try {
+        T record;
+        value >> record;
+        if (!value.empty()) return unreadable;
+        return std::optional<T>{std::move(record)};
+    } catch (const std::exception&) {
+        return unreadable;
+    }
+}
+} // namespace
+
+util::Result<std::optional<uint256>> WalletBatch::ReadShrincsInstance()
+{
+    return ReadShrincsRecord<uint256>(*m_batch, DBKeys::SHRINCS_INSTANCE);
 }
 
 bool WalletBatch::WriteShrincsGeneration(uint64_t generation)
@@ -311,18 +339,14 @@ bool WalletBatch::WriteShrincsStatelessOnly(const std::string& reason)
     return WriteIC(DBKeys::SHRINCS_STATELESS_ONLY, reason);
 }
 
-std::optional<std::string> WalletBatch::ReadShrincsStatelessOnly()
+util::Result<std::optional<std::string>> WalletBatch::ReadShrincsStatelessOnly()
 {
-    std::string reason;
-    if (!m_batch->Read(DBKeys::SHRINCS_STATELESS_ONLY, reason)) return std::nullopt;
-    return reason;
+    return ReadShrincsRecord<std::string>(*m_batch, DBKeys::SHRINCS_STATELESS_ONLY);
 }
 
-std::optional<uint64_t> WalletBatch::ReadShrincsGeneration()
+util::Result<std::optional<uint64_t>> WalletBatch::ReadShrincsGeneration()
 {
-    uint64_t generation;
-    if (!m_batch->Read(DBKeys::SHRINCS_GENERATION, generation)) return std::nullopt;
-    return generation;
+    return ReadShrincsRecord<uint64_t>(*m_batch, DBKeys::SHRINCS_GENERATION);
 }
 
 bool WalletBatch::WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache)

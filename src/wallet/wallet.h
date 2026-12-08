@@ -160,6 +160,8 @@ std::string ShrincsStatelessAfterOptIn(const std::string& reason);
 //! Until pqshrincs is active, opcode 0x81 in a P2MR leaf is OP_SUCCESS129: anyone can spend through it.
 //! The refusal of a shrincs_stateful opt-in for which CWallet::ShrincsOptInTooLate() holds.
 inline constexpr std::string_view SHRINCS_OPT_IN_ONCE_ERROR{"shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS keys"};
+//! The stateless-only reason of a wallet whose stateless-only record cannot be read.
+inline constexpr std::string_view SHRINCS_UNREADABLE_MARK{"the SHRINCS stateless-only record in the wallet database cannot be read"};
 inline constexpr std::string_view SHRINCS_INACTIVE_ERROR{"No address with a SHRINCS leaf while pqshrincs is not active for the next block: until then anyone can spend through that leaf"};
 inline constexpr std::string_view PQSUNSET_CHANGE_ERROR{"Change must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
 inline constexpr std::string_view PQSUNSET_ADDRESS_ERROR{"Addresses must be P2MR after Phase A of the pqsunset deployment: run createwalletdescriptor \"p2mr\""};
@@ -728,7 +730,7 @@ public:
     //! Load the state if the database has an instance id or a state file is there.
     util::Result<void> LoadShrincsState();
     //! Make `state` this wallet's state, with its crash point and the database record of its generation.
-    void SetUpShrincsState(std::unique_ptr<ShrincsState> state);
+    void SetUpShrincsState(std::unique_ptr<ShrincsState> state, bool record_generation = true);
     /** Let this wallet sign statefully with its SHRINCS keys: write a new instance id to the
      *  database and make the state file for it, unless the wallet has a state already (which may
      *  be stateless-only: the caller checks the mode if it matters). Refused, with nothing

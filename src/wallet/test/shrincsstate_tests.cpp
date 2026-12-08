@@ -483,7 +483,7 @@ BOOST_AUTO_TEST_CASE(generation_record_time)
     for (int i{1}; i <= RUNS; ++i) BOOST_REQUIRE(batch.WriteShrincsGeneration(i));
     const auto per_write{Ticks<std::chrono::microseconds>(SteadyClock::now() - start) / RUNS};
     BOOST_TEST_MESSAGE("SHRINCS generation record (SQLite, full sync): " << per_write << " us");
-    BOOST_CHECK_EQUAL(batch.ReadShrincsGeneration().value_or(0), uint64_t{RUNS});
+    BOOST_CHECK_EQUAL(batch.ReadShrincsGeneration().value().value_or(0), uint64_t{RUNS});
 }
 
 BOOST_AUTO_TEST_CASE(crash_point_argument)
@@ -516,7 +516,58 @@ BOOST_AUTO_TEST_SUITE_END()
 namespace {
 //! A regtest node on which pqshrincs can be active.
 struct ShrincsWalletSetup : public TestingSetup {
-    ShrincsWalletSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-1:9223372036854775807"}}} {}
+    ShrincsWalletSetup() : TestingSetup{ChainType::REGTEST, {.extra_args = {"-vbparams=pqshrincs:-1:9223372036854775807"}}}
+    {
+        m_args.ForceSetArg("-unsafesqlitesync", "1");
+        context.args = &m_args;
+        context.chain = m_node.chain.get();
+    }
+
+    WalletContext context;
+
+    //! A new descriptor wallet in a SQLite database of its own, named `name`.
+    std::shared_ptr<CWallet> CreateSQLiteWallet(const std::string& name)
+    {
+        DatabaseOptions options;
+        options.require_create = true;
+        options.create_flags = WALLET_FLAG_DESCRIPTORS;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto database{MakeWalletDatabase(name, options, status, error)};
+        BOOST_REQUIRE_MESSAGE(database, error.original);
+        auto wallet{TestCreateWallet(std::move(database), context, options.create_flags)};
+        BOOST_REQUIRE(wallet);
+        return wallet;
+    }
+    std::shared_ptr<CWallet> LoadSQLiteWallet(const std::string& name)
+    {
+        DatabaseOptions options;
+        options.require_existing = true;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto database{MakeWalletDatabase(name, options, status, error)};
+        BOOST_REQUIRE_MESSAGE(database, error.original);
+        auto wallet{TestLoadWallet(std::move(database), context)};
+        BOOST_REQUIRE(wallet);
+        return wallet;
+    }
+    //! A new wallet that signs statefully, and has reserved one one-time key.
+    std::shared_ptr<CWallet> CreateStatefulWallet(const std::string& name)
+    {
+        auto wallet{CreateSQLiteWallet(name)};
+        {
+            LOCK(wallet->cs_wallet);
+            BOOST_REQUIRE(wallet->MakeShrincsStateful());
+        }
+        BOOST_REQUIRE(wallet->GetShrincsState());
+        BOOST_CHECK_EQUAL(ReserveIndex(*wallet->GetShrincsState(), Key(1), 1), 0U);
+        return wallet;
+    }
+    static bool Stateful(const CWallet& wallet)
+    {
+        const ShrincsState* state{wallet.GetShrincsState()};
+        return state && state->GetMode() == ShrincsState::Mode::STATEFUL;
+    }
 };
 
 //! A wallet that never signs statefully says why, and refuses the opt-in with that reason.
@@ -562,6 +613,49 @@ BOOST_AUTO_TEST_CASE(first_mark_is_kept)
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("first"));
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("second"));
     CheckMarked(wallet, "first");
+}
+
+BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)
+{
+    // Each of the three SHRINCS records of the database, present but damaged, beside a state file
+    // that matches the database: the wallet loads stateless-only, for good, and says why.
+    const std::vector<std::pair<std::string, std::string>> records{
+        {DBKeys::SHRINCS_GENERATION, "the SHRINCS state generation in the wallet database cannot be read"},
+        {DBKeys::SHRINCS_STATELESS_ONLY, "the SHRINCS stateless-only record in the wallet database cannot be read"},
+        {DBKeys::SHRINCS_INSTANCE, "the SHRINCS instance id in the wallet database cannot be read"},
+    };
+    for (const auto& [key, reason] : records) {
+        BOOST_TEST_MESSAGE("damaged record: " << key);
+        auto wallet{CreateStatefulWallet(key)};
+        const uint64_t generation{wallet->GetShrincsState()->Generation()};
+        BOOST_REQUIRE_EQUAL(WalletBatch{wallet->GetDatabase()}.ReadShrincsGeneration().value().value_or(0), generation);
+        // One byte: no uint64_t, uint256 or string can be decoded from it.
+        BOOST_REQUIRE(wallet->GetDatabase().MakeBatch()->Write(key, uint8_t{0xfd}));
+        TestUnloadWallet(std::move(wallet));
+
+        wallet = LoadSQLiteWallet(key);
+        BOOST_REQUIRE(wallet->GetShrincsState());
+        BOOST_CHECK(!Stateful(*wallet));
+        BOOST_CHECK_EQUAL(wallet->GetShrincsState()->StatelessReason(), reason);
+        {
+            LOCK(wallet->cs_wallet);
+            BOOST_CHECK(wallet->ShrincsStatelessOnlyReason().has_value());
+            BOOST_CHECK(!wallet->MakeShrincsStateful() || !Stateful(*wallet));
+        }
+        // The damaged record is left as it is: in particular, the generation is not overwritten
+        // with the state file's.
+        {
+            const auto batch{wallet->GetDatabase().MakeBatch()};
+            uint8_t first{0};
+            BOOST_CHECK(batch->Read(key, first));
+            BOOST_CHECK_EQUAL(first, 0xfd);
+        }
+        TestUnloadWallet(std::move(wallet));
+        // For good.
+        wallet = LoadSQLiteWallet(key);
+        BOOST_CHECK(!Stateful(*wallet));
+        TestUnloadWallet(std::move(wallet));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -612,8 +706,8 @@ BOOST_AUTO_TEST_CASE(restore_writes_nothing_where_shrincs_cannot_be_active)
     BOOST_CHECK(!fs::exists(ShrincsState::FileFor(fs::PathFromString(restored->GetDatabase().Filename()))));
     {
         WalletBatch batch{restored->GetDatabase()};
-        BOOST_CHECK(!batch.ReadShrincsStatelessOnly());
-        BOOST_CHECK(!batch.ReadShrincsInstance());
+        BOOST_CHECK(!batch.ReadShrincsStatelessOnly().value());
+        BOOST_CHECK(!batch.ReadShrincsInstance().value());
     }
     BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetShrincsState()) == nullptr);
     BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));

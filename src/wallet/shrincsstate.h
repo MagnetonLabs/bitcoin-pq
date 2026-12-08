@@ -77,10 +77,12 @@ public:
      * The state in `file`, of the wallet instance whose database holds `instance_id` (nothing if
      * the database holds none) and generation `database_generation` (0 if it holds none).
      * Stateless-only, and written so, if the file is missing, cannot be read, fails its checksum,
-     * has another instance id, or has a generation below the database's. Fails only if a
-     * stateless-only state that it has to write cannot be written.
+     * has another instance id, or has a generation below the database's; and for `distrust`, the
+     * reason why a SHRINCS record of the database could not be read, unless the file is
+     * stateless-only already. Fails only if a stateless-only state that it has to write cannot be
+     * written.
      */
-    static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation = 0);
+    static util::Result<std::unique_ptr<ShrincsState>> Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation = 0, const std::optional<std::string>& distrust = std::nullopt);
 
     /** Write a stateless-only state to `file` for a wallet that has not been loaded yet (one that
      *  restorewallet has just copied). */

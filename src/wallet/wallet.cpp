@@ -2301,23 +2301,45 @@ util::Result<void> CWallet::LoadShrincsState()
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return {};
     WalletBatch batch{GetDatabase()};
-    const std::optional<uint256> instance_id{batch.ReadShrincsInstance()};
-    if (!instance_id && !fs::exists(file)) return {};
+    // A SHRINCS record that is there but cannot be read is not taken for one that is not there:
+    // the wallet signs statelessly, for good, and leaves that record as it is. (Refusing to load
+    // would keep the coins from being spent at all; the stateless path spends them.)
+    const auto instance_record{batch.ReadShrincsInstance()};
+    const auto generation_record{batch.ReadShrincsGeneration()};
+    const auto mark_record{batch.ReadShrincsStatelessOnly()};
+    std::optional<std::string> unreadable;
+    if (!instance_record) {
+        unreadable = "the SHRINCS instance id in the wallet database cannot be read";
+    } else if (!generation_record) {
+        unreadable = "the SHRINCS state generation in the wallet database cannot be read";
+    } else if (!mark_record) {
+        unreadable = std::string{SHRINCS_UNREADABLE_MARK};
+    }
+    const std::optional<uint256> instance_id{instance_record.value_or(std::nullopt)};
+    if (!unreadable && !instance_id && !fs::exists(file)) return {};
     // A database without the record has recorded no write: 0.
-    const uint64_t database_generation{batch.ReadShrincsGeneration().value_or(0)};
-    auto state{ShrincsState::Load(file, instance_id, database_generation)};
+    const uint64_t database_generation{generation_record.value_or(std::nullopt).value_or(0)};
+    auto state{ShrincsState::Load(file, instance_id, database_generation, unreadable)};
     if (!state) return util::Error{util::ErrorString(state)};
-    SetUpShrincsState(std::move(*state));
+    // A generation record that cannot be read is not overwritten, not even by a later write.
+    SetUpShrincsState(std::move(*state), /*record_generation=*/generation_record.has_value());
+    if (unreadable) {
+        // A stateless-only state file of before keeps its own reason; this one is logged.
+        WalletLogPrintf("SHRINCS: %s\n", *unreadable);
+        m_shrincs_state->SetStatelessOnly(*unreadable);
+    }
     // A file ahead of the database (the database put back alone, a stop between the two writes, or
     // the stateless write of Load()): the database catches up before anything can be signed, so
     // that no older file passes later. If it cannot, the wallet does not sign statefully.
-    if (const uint64_t generation{m_shrincs_state->Generation()}; generation > database_generation && !batch.WriteShrincsGeneration(generation)) {
+    if (const uint64_t generation{m_shrincs_state->Generation()}; generation_record && generation > database_generation && !batch.WriteShrincsGeneration(generation)) {
         m_shrincs_state->SetStatelessOnly("the SHRINCS state generation cannot be recorded in the wallet database");
     }
     // The database and the state file agree that the wallet is stateless-only, whichever of them
     // said so first: a state file that is lost later, or one put back from before, does not let
     // the wallet sign statefully again.
-    if (const std::optional<std::string> mark{batch.ReadShrincsStatelessOnly()}) {
+    if (!mark_record) {
+        m_shrincs_state->SetStatelessOnly(std::string{SHRINCS_UNREADABLE_MARK});
+    } else if (const std::optional<std::string>& mark{*mark_record}) {
         m_shrincs_state->SetStatelessOnly(*mark);
     } else if (m_shrincs_state->GetMode() == ShrincsState::Mode::STATELESS_ONLY && !batch.WriteShrincsStatelessOnly(m_shrincs_state->StatelessReason())) {
         WalletLogPrintf("SHRINCS: cannot record in the wallet database that the wallet is stateless-only\n");
@@ -2343,10 +2365,16 @@ void CWallet::MaybeShrincsTestSwitch()
     m_shrincs_state->SetStatelessOnly("-testshrincsswitch");
 }
 
-void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state)
+void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state, bool record_generation)
 {
     m_shrincs_state = std::move(state);
     if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
+    if (!record_generation) {
+        // The generation record of the database cannot be read: it is left alone, and every write
+        // that needs it fails (no signature with a one-time key).
+        m_shrincs_state->SetGenerationRecord([](uint64_t) { return false; });
+        return;
+    }
     // Each signature's generation is committed to the database (synchronously, like every wallet
     // database write) after the state file is on the disk and before the one-time key is used.
     m_shrincs_state->SetGenerationRecord([this](uint64_t generation) {
@@ -2415,7 +2443,8 @@ util::Result<void> CWallet::MarkShrincsStatelessOnly(const std::string& reason)
 
 std::optional<std::string> CWallet::ShrincsStatelessOnlyReason() const
 {
-    return WalletBatch(GetDatabase()).ReadShrincsStatelessOnly();
+    // A record that cannot be read counts as a mark: it may be one.
+    return WalletBatch(GetDatabase()).ReadShrincsStatelessOnly().value_or(std::string{SHRINCS_UNREADABLE_MARK});
 }
 
 bool CWallet::HasShrincsDescriptors() const

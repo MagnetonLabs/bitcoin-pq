@@ -270,7 +270,7 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path&
     return std::unique_ptr<ShrincsState>{new ShrincsState(file, instance_id, contents.generation, Mode::STATEFUL, "", {})};
 }
 
-util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation)
+util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation, const std::optional<std::string>& distrust)
 {
     const uint256 id{instance_id.value_or(uint256{})};
     const bool exists{fs::exists(file)};
@@ -282,6 +282,8 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& f
         reason = "the SHRINCS state file cannot be read";
     } else if (contents->mode == Mode::STATELESS_ONLY) {
         return std::unique_ptr<ShrincsState>{new ShrincsState(file, id, contents->generation, Mode::STATELESS_ONLY, contents->reason, contents->next)};
+    } else if (distrust) {
+        reason = *distrust;
     } else if (!instance_id) {
         reason = "the wallet database has no SHRINCS instance id, but a SHRINCS state file is there";
     } else if (contents->instance_id != *instance_id) {

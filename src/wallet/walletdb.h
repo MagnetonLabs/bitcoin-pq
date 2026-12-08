@@ -11,6 +11,7 @@
 #include <primitives/transaction.h>
 #include <primitives/transaction_identifier.h>
 #include <script/sign.h>
+#include <util/result.h>
 #include <wallet/db.h>
 #include <wallet/walletutil.h>
 
@@ -265,15 +266,19 @@ public:
     bool WriteDescriptorLastHardenedCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorSLHDSACache(const SLHDSAPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
     bool WriteDescriptorShrincsCache(const ShrincsPubKey& pubkey, const uint256& desc_id, uint32_t key_exp_index, uint32_t der_index);
+    /* The three SHRINCS records. A reader returns nothing for a record that is not there, and an
+     * error for one that is there but cannot be read or decoded, or if the database cannot tell
+     * which of the two it is: a SHRINCS safety record that cannot be read is never taken for one
+     * that is not there. */
     //! The id of the wallet instance whose SHRINCS state file is the one to trust.
     bool WriteShrincsInstance(const uint256& id);
-    std::optional<uint256> ReadShrincsInstance();
+    util::Result<std::optional<uint256>> ReadShrincsInstance();
     //! The generation of the SHRINCS state file that the wallet last signed after.
     bool WriteShrincsGeneration(uint64_t generation);
-    std::optional<uint64_t> ReadShrincsGeneration();
+    util::Result<std::optional<uint64_t>> ReadShrincsGeneration();
     //! Why the wallet may never sign SHRINCS keys statefully (CWallet::MarkShrincsStatelessOnly).
     bool WriteShrincsStatelessOnly(const std::string& reason);
-    std::optional<std::string> ReadShrincsStatelessOnly();
+    util::Result<std::optional<std::string>> ReadShrincsStatelessOnly();
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
 
     bool WriteLockedUTXO(const COutPoint& output);
