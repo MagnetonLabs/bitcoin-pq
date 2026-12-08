@@ -329,6 +329,15 @@ BOOST_AUTO_TEST_CASE(two_signers_in_one_process)
     auto h{make("h", g_id)};
     h->Claim({Key(4)});
     BOOST_CHECK(stateful(*h));
+    // The same, with the later state made before the earlier one is gone, so that it cannot take
+    // the earlier one's address: a state that stayed in the registry would be found.
+    const uint256 i_id{m_rng.rand256()};
+    auto i1{make("i1", i_id)};
+    auto i2{make("i2", i_id)};
+    i1->Claim({Key(5)});
+    i1.reset();
+    i2->Claim({Key(5)});
+    BOOST_CHECK(stateful(*i2));
 }
 
 BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)

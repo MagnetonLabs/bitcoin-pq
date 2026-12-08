@@ -142,6 +142,11 @@ private:
      * m_mutex. Claim() and the destructor of a state that has claimed take the registry's mutex,
      * so neither is called while any state's m_mutex is held; the generation record runs under
      * m_mutex and must not call them either.
+     * Not seen by the lock-order check: Claim(), Reserve(), SetStatelessOnly() and SignatureSeen()
+     * must not be called while a transaction of a wallet database is open (WalletBatch::TxnBegin).
+     * The generation record writes through a batch of its own, and a write waits until an open
+     * transaction of that database ends; Claim() also writes to the database of another wallet
+     * whose state it turns stateless-only.
      */
     mutable Mutex m_mutex;
     //! Whether Claim() entered this state in the registry; set under the registry's mutex.
