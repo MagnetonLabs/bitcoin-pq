@@ -723,7 +723,10 @@ transaction, in a dry run too; lock it to leave it out.
 * External signers and hardware wallets: they do not pass the state of the deployment and treat
   P2MR inputs as v32.1 does. The wallet finalizes what such a signer returns with the state of the
   deployment, also in `bumpfee` (`wallet_signer.py`, `test_bumpfee_p2mr`, with the repository's
-  mock signer).
+  mock signer). In Phase B of `pqsunset`, `bumpfee` refuses what such a signer signed through a
+  Schnorr leaf with "Transaction incomplete. Try psbtbumpfee instead.", as `send` reports it
+  incomplete; it commits nothing and leaves the replaced transaction as it is
+  (`test_bumpfee_p2mr_phase_b`).
 * The graphical interface signs and sizes P2MR inputs through the wallet, with the wallet's own
   state of the deployment and `-p2mrspend`, as the RPCs do (it passes no rules, and the wallet
   reads its own). It signs a SHRINCS leaf only statelessly (Part 6, Wallet: spending through
@@ -1850,7 +1853,10 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    byte, the largest. `psbtbumpfee` sizes an input of another party from its witness in the
    transaction it replaces; while the rules apply to the next block, each SHRINCS signature that
    this witness verifies with is counted as the stateless signature plus one byte too, the rest of
-   the witness as it is (`test_psbtbumpfee_external_shrincs_input`).
+   the witness as it is (`test_psbtbumpfee_external_shrincs_input`). If the other party signs the
+   replacement through a larger leaf than the one it signed the replaced transaction with, for
+   example its SLH-DSA leaf instead of its SHRINCS leaf, the replacement pays less than the rate
+   asked for.
 3. **One copy of the wallet never signs two messages with one one-time key.** `bumpfee` and
    every other signing of a changed transaction take the next one-time key. Signing the same
    transaction again (`signrawtransactionwithwallet`, `walletprocesspsbt`) while the wallet stays

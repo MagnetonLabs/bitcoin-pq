@@ -355,6 +355,9 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx, const std::optio
         // Finalized with the rules that FillPSBT signed and judged with.
         const PQRules finalize_rules{rules ? *rules : wallet.GetPQRules()};
         if (!FinalizeAndExtractPSBT(psbtx, mtx, finalize_rules.p2mr_active, finalize_rules.shrincs_active)) return false;
+        // In Phase B of pqsunset, FillPSBT reports a transaction that the mempool refuses as incomplete,
+        // and finalizing does not make it complete.
+        if (finalize_rules.sunset_phase == PQSunsetPhase::B && !complete) return false;
     } else {
         if (!wallet.SignTransaction(mtx, rules, shrincs_stateless)) return false;
     }

@@ -8,6 +8,7 @@ Verify that a bitcoind node can use an external signer command
 See also rpc_signer.py for tests without wallet context.
 """
 import os
+import re
 import sys
 
 from test_framework.descriptors import descsum_create
@@ -17,6 +18,13 @@ from test_framework.util import (
     assert_greater_than,
     assert_raises_rpc_error,
 )
+
+P2MR_TPRV = "tprv8ZgxMBicQKsPd7Uf69XL1XwhmjHopUGep8GuEiJDZmbQz6o58LninorQAfcKZWARbtRtfnLcJ5MQ2AtHcQJCCRUcMRvmDUjyEmNUWwx8UbK"
+
+
+def p2mr_descriptors(key):
+    return [{"desc": descsum_create(f"mr({{pk([00000001/86h/1h/0h]{key}/{2 * internal}/*),pk([00000001/86h/1h/0h]{key}/{2 * internal + 1}/*)}})"),
+             "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 5]} for internal in (0, 1)]
 
 
 class WalletSignerTest(BitcoinTestFramework):
@@ -63,6 +71,7 @@ class WalletSignerTest(BitcoinTestFramework):
         self.test_invalid_signer()
         self.restart_node(1, [f"-signer={self.mock_multi_signers_path()}", "-keypool=10"])
         self.test_multiple_signers()
+        self.test_bumpfee_p2mr_phase_b()
 
     def test_valid_signer(self):
         self.log.debug(f"-signer={self.mock_signer_path()}")
@@ -225,20 +234,15 @@ class WalletSignerTest(BitcoinTestFramework):
 
     def test_bumpfee_p2mr(self):
         self.log.info('Test bumpfee of a P2MR spend using an external signer')
-        tprv = "tprv8ZgxMBicQKsPd7Uf69XL1XwhmjHopUGep8GuEiJDZmbQz6o58LninorQAfcKZWARbtRtfnLcJ5MQ2AtHcQJCCRUcMRvmDUjyEmNUWwx8UbK"
         node = self.nodes[1]
-        tpub = node.getdescriptorinfo(f"pk({tprv})")["descriptor"].split("(")[1].split(")")[0]
-
-        def descriptors(key):
-            return [{"desc": descsum_create(f"mr({{pk([00000001/86h/1h/0h]{key}/{2 * internal}/*),pk([00000001/86h/1h/0h]{key}/{2 * internal + 1}/*)}})"),
-                     "active": True, "internal": bool(internal), "timestamp": "now", "range": [0, 5]} for internal in (0, 1)]
+        tpub = node.getdescriptorinfo(f"pk({P2MR_TPRV})")["descriptor"].split("(")[1].split(")")[0]
 
         node.createwallet(wallet_name="mock_p2mr", blank=True)
         mock_wallet = node.get_wallet_rpc("mock_p2mr")
-        assert all(r["success"] for r in mock_wallet.importdescriptors(descriptors(tprv)))
+        assert all(r["success"] for r in mock_wallet.importdescriptors(p2mr_descriptors(P2MR_TPRV)))
         node.createwallet(wallet_name="hww_p2mr", disable_private_keys=True, external_signer=True, blank=True)
         hww = node.get_wallet_rpc("hww_p2mr")
-        assert all(r["success"] for r in hww.importdescriptors(descriptors(tpub)))
+        assert all(r["success"] for r in hww.importdescriptors(p2mr_descriptors(tpub)))
         address = mock_wallet.getnewaddress("", "p2mr")
         assert_equal(hww.getnewaddress("", "p2mr"), address)
         self.nodes[0].sendtoaddress(address, 1)
@@ -258,6 +262,55 @@ class WalletSignerTest(BitcoinTestFramework):
         assert_greater_than(res["fee"], res["origfee"])
         assert_equal(res["errors"], [])
         assert_equal(res["txid"], node.decoderawtransaction(mock_psbt_bumped_signed["hex"])["txid"])
+        os.remove(os.path.join(node.cwd, "mock_psbt"))
+
+    def test_bumpfee_p2mr_phase_b(self):
+        self.log.info('Test that bumpfee using an external signer refuses a Schnorr signature in Phase B of pqsunset')
+        node = self.nodes[1]
+        # Phase A begins 3 blocks later and Phase B 1 block after it.
+        phase_b = node.getblockcount() + 4
+        self.restart_node(1, [f"-signer={self.mock_signer_path()}", "-keypool=10", "-vbparams=pqsunset:-1:9223372036854775807",
+                              f"-pqsunsetphasea={phase_b - 1}", "-pqsunsetphaseb=1"])
+        self.connect_nodes(0, 1)
+        # The keys are in a wallet of node 0, which runs without pqsunset and signs through the Schnorr leaf.
+        self.nodes[0].createwallet(wallet_name="p2mr_keys")
+        keys = self.nodes[0].get_wallet_rpc("p2mr_keys")
+        keys.createwalletdescriptor("p2mr")
+        node.createwallet(wallet_name="mock_p2mr_phase_b", blank=True)
+        mock_wallet = node.get_wallet_rpc("mock_p2mr_phase_b")
+        assert all(r["success"] for r in mock_wallet.importdescriptors([
+            {"desc": d["desc"], "active": True, "internal": d["internal"], "timestamp": "now", "range": [0, 5]}
+            for d in keys.listdescriptors(True)["descriptors"] if d["desc"].startswith("mr(")]))
+        address = mock_wallet.getnewaddress("", "p2mr")
+        change = mock_wallet.getrawchangeaddress("p2mr")
+        # The mock signer answers for the fingerprint 00000001 only.
+        node.createwallet(wallet_name="hww_p2mr_phase_b", disable_private_keys=True, external_signer=True, blank=True)
+        hww = node.get_wallet_rpc("hww_p2mr_phase_b")
+        assert all(r["success"] for r in hww.importdescriptors([
+            {"desc": descsum_create(re.sub(r"\[[0-9a-f]{8}/", "[00000001/", mock_wallet.getaddressinfo(a)["desc"].split("#")[0])),
+             "internal": internal, "timestamp": "now"} for a, internal in ((address, False), (change, True))]))
+        self.nodes[0].get_wallet_rpc(self.default_wallet_name).sendtoaddress(address, 1)
+        self.generate(self.nodes[0], 1)
+        while node.getblockcount() < phase_b:
+            self.generateblock(node, mock_wallet.getnewaddress("", "p2mr"), [], sync_fun=self.no_op)
+        # Signed in Phase B, through a post-quantum leaf.
+        orig_tx_id = mock_wallet.send({mock_wallet.getnewaddress("", "p2mr"): 0.5}, options={"replaceable": True, "fee_rate": 2, "change_address": change})["txid"]
+        assert orig_tx_id in node.getrawmempool()
+        # hww learns of the original from the validation interface.
+        node.syncwithvalidationinterfacequeue()
+
+        bump_psbt = hww.psbtbumpfee(orig_tx_id, {"fee_rate": 5})["psbt"]
+        schnorr_tx = keys.walletprocesspsbt(bump_psbt)["hex"]
+        assert_equal(node.testmempoolaccept([schnorr_tx])[0]["reject-reason"],
+                     "mempool-script-verify-flag-failed (ECDSA and Schnorr signatures are no longer accepted)")
+        with open(os.path.join(node.cwd, "mock_psbt"), "w") as f:
+            f.write(keys.walletprocesspsbt(psbt=bump_psbt, finalize=False)["psbt"])
+
+        transactions = hww.listtransactions("*", 1000)
+        assert_raises_rpc_error(-4, "Transaction incomplete. Try psbtbumpfee instead.", hww.bumpfee, orig_tx_id, {"fee_rate": 5})
+        assert_equal(hww.listtransactions("*", 1000), transactions)
+        assert "replaced_by_txid" not in hww.gettransaction(orig_tx_id)
+        assert orig_tx_id in node.getrawmempool()
         os.remove(os.path.join(node.cwd, "mock_psbt"))
 
     def test_disconnected_signer(self):
