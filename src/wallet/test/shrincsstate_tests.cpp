@@ -390,6 +390,35 @@ BOOST_AUTO_TEST_CASE(signature_seen_on_chain)
     BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 }
 
+BOOST_AUTO_TEST_CASE(third_copy_after_a_conflict)
+{
+    // A stateful state signs; a copy of its file taken before that (C) is kept aside; a copy taken
+    // after it (B) is loaded in the same process: both stop. C, loaded then, must stop too: else it
+    // gives one-time key 0 again, which A has used.
+    const fs::path dir_b{m_path_root / "shrincs_b"}, dir_c{m_path_root / "shrincs_c"};
+    fs::create_directories(dir_b);
+    fs::create_directories(dir_c);
+    const fs::path file_b{ShrincsState::FileFor(dir_b / "wallet.dat")}, file_c{ShrincsState::FileFor(dir_c / "wallet.dat")};
+    auto a{Fresh()};
+    fs::copy_file(file, file_c, fs::copy_options::none);
+    BOOST_CHECK_EQUAL(ReserveIndex(*a, Key(1), 1), 0U);
+    fs::copy_file(file, file_b, fs::copy_options::none);
+    auto b{std::move(ShrincsState::Load(file_b, id).value())};
+    std::optional<uint64_t> index;
+    BOOST_CHECK(b->Reserve(Key(1), Message(2), std::nullopt, index) && !index);
+    BOOST_CHECK(a->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK(b->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    auto c{std::move(ShrincsState::Load(file_c, id).value())};
+    BOOST_CHECK(c->Reserve(Key(1), Message(3), std::nullopt, index) && !index);
+    BOOST_CHECK(c->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    // Also a copy whose instance id is not known here, holding only the same key.
+    const fs::path dir_d{m_path_root / "shrincs_d"};
+    fs::create_directories(dir_d);
+    auto d{std::move(ShrincsState::Create(ShrincsState::FileFor(dir_d / "wallet.dat"), m_rng.rand256()).value())};
+    BOOST_CHECK(d->Reserve(Key(1), Message(4), std::nullopt, index) && !index);
+    BOOST_CHECK(d->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+}
+
 BOOST_AUTO_TEST_CASE(claim_writes_without_the_registry)
 {
     // A claim that turns another state stateless-only writes that state's generation record (a
@@ -453,13 +482,15 @@ BOOST_AUTO_TEST_CASE(two_signers_in_one_process)
     BOOST_CHECK(!index);
     BOOST_CHECK(!stateful(*c) && !stateful(*d));
 
-    // A stateless-only state shares a key with a stateful one: no one-time key can be given twice.
+    // A state that held a key statefully and is stateless-only now (it may have used one-time keys
+    // of it before): a later state with that key stops too. One that was never stateful here
+    // holds no key in the registry.
     auto e{make("e", m_rng.rand256())};
     auto f{make("f", m_rng.rand256())};
     e->Claim({Key(3)});
     BOOST_CHECK(e->SetStatelessOnly("imported"));
     f->Claim({Key(3)});
-    BOOST_CHECK(stateful(*f));
+    BOOST_CHECK(!stateful(*f));
 
     // A state that is gone (its wallet unloaded) signs for nothing any more.
     auto g{make("g", m_rng.rand256())};

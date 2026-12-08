@@ -2020,7 +2020,12 @@ Every event that makes a wallet stateless-only:
    gives out a one-time key from then on; the writes of the switch (each wallet's database record
    and state file) follow after the registry is released, so that a wallet of the process that
    signs for other keys never waits for another wallet's database
-   (`shrincsstate_tests/claim_writes_without_the_registry`).
+   (`shrincsstate_tests/claim_writes_without_the_registry`). A wallet of the process that held
+   that instance or key while it was stateful counts also once it is stateless-only (after an
+   earlier conflict, or for any other reason): it may have used the one-time keys that the later
+   wallet would give, so the later wallet turns stateless-only too; a third copy loaded after two
+   others stopped stops as well (`shrincsstate_tests/third_copy_after_a_conflict`). A wallet that
+   was never stateful in the process does not count.
 5. A transaction on the chain or in the mempool has a stateful signature of one of the wallet's
    keys at or above that key's next one-time key ("a signature with one-time key <i> of the
    SHRINCS key <key> is on the chain or in the mempool, and this wallet did not make it (its next

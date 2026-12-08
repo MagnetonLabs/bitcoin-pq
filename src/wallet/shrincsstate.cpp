@@ -292,11 +292,13 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
     for (ShrincsState* state : others) {
         // Which of the two is the copy cannot be told, and a second copy in this process means the
         // directory or the keys were copied: a third copy may exist elsewhere. Both stop, in
-        // memory first, here: from this point neither gives out a one-time key.
+        // memory first, here: from this point neither gives out a one-time key. Another holder
+        // that is stateless-only already (as after an earlier conflict) is a conflict too: it may
+        // have used the one-time keys that this state would give.
+        conflict = true;
         if (!state->SwitchStatelessOnly(SAME_PROCESS_REASON)) continue;
         ++registry.pinned[state];
         switched.push_back(state);
-        conflict = true;
     }
     if (conflict) SwitchStatelessOnly(SAME_PROCESS_REASON);
     }
