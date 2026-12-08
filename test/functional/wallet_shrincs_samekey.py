@@ -132,7 +132,8 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         self.log.info("send: a given weight below the size of the wallet's own SHRINCS signature is refused before signing")
         w, coins = self.wallet_with_two_coins("small_weight")
         coin = coins[0]
-        small = input_weight - 8
+        # 1 WU short: the signed transaction rounds to the same vsize, so only this check refuses it.
+        small = input_weight - 1
         for _ in range(3):
             assert_raises_rpc_error(-4, f"Input {coin['txid']}:{coin['vout']} was given the weight {small}, less than {input_weight}, the weight that this wallet signs it with through its SHRINCS leaf",
                                     w.send, {self.dest: Decimal("0.005")}, fee_rate=FEE_RATE, inputs=[dict(coin, weight=small)], add_inputs=False)
