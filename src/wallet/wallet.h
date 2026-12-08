@@ -715,7 +715,7 @@ public:
     //! -testshrincscrash, for the state.
     std::optional<std::pair<ShrincsCrashPoint, int>> m_shrincs_crash;
     //! -testshrincsswitch: the number of times a transaction is still to reach the point.
-    std::optional<int> m_shrincs_test_switch;
+    std::optional<int> m_shrincs_test_switch GUARDED_BY(cs_wallet);
     /** -testshrincsswitch=<n> (regtest only): the n-th time a transaction of this wallet is
      *  funded and not yet signed, its SHRINCS state turns stateless-only, as another loaded
      *  wallet with the same keys can make it at that moment. */

@@ -3432,7 +3432,7 @@ bool CWallet::LoadWalletArgs(std::shared_ptr<CWallet> wallet, const WalletContex
             error = Untranslated(strprintf("Unknown -testshrincsswitch value '%s'", *arg));
             return false;
         }
-        wallet->m_shrincs_test_switch = *n;
+        WITH_LOCK(wallet->cs_wallet, wallet->m_shrincs_test_switch = *n);
     }
 
     if (const auto arg{args.GetArg("-p2mrspend")}) {
