@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <bitcoin-build-config.h> // IWYU pragma: keep
+
 #include <wallet/shrincsstate.h>
 
 #include <hash.h>
@@ -98,20 +100,40 @@ std::optional<FileContents> Read(const fs::path& file)
     }
 }
 
-//! Flush a directory, so that a rename in it is on the disk. On macOS fsync() leaves the data in
-//! the drive's cache; F_FULLFSYNC asks the drive to write it out.
+/** Flush an open file to the disk. Unlike FileCommit(), every flush that did not happen is a
+ *  failure, also on a file system that cannot flush (EINVAL from fdatasync()/fsync(), an error from
+ *  F_FULLFSYNC): the state is then not known to be on the disk, and no one-time key is given out. */
+bool StrictFileCommit(FILE* file)
+{
+#ifdef WIN32
+    // FlushFileBuffers(): every failure is one already.
+    return FileCommit(file);
+#else
+    if (fflush(file) != 0) return false;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    // On macOS fsync() leaves the data in the drive's cache; F_FULLFSYNC asks the drive to write it out.
+    return fcntl(fileno(file), F_FULLFSYNC, 0) != -1;
+#elif HAVE_FDATASYNC
+    return fdatasync(fileno(file)) == 0;
+#else
+    return fsync(fileno(file)) == 0;
+#endif
+#endif
+}
+
+//! Flush a directory, so that a rename in it is on the disk; as strict as StrictFileCommit().
 bool DirectoryFullCommit(const fs::path& dir)
 {
 #ifndef WIN32
     const int fd{open(dir.utf8string().c_str(), O_RDONLY)};
     if (fd < 0) return false;
-    int ret{-1};
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
-    ret = fcntl(fd, F_FULLFSYNC, 0);
+    const int ret{fcntl(fd, F_FULLFSYNC, 0)};
+#else
+    const int ret{fsync(fd)};
 #endif
-    if (ret == -1) ret = fsync(fd);
     close(fd);
-    return ret == 0;
+    return ret != -1;
 #else
     return true;
 #endif
@@ -134,7 +156,7 @@ bool WriteTemp(const fs::path& file, const FileContents& contents)
         LogError("SHRINCS state: cannot open %s: %s", fs::PathToString(tmp), SysErrorString(errno));
         return false;
     }
-    const bool written{fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && FileCommit(f)};
+    const bool written{fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && StrictFileCommit(f)};
     if (fclose(f) != 0 || !written) {
         LogError("SHRINCS state: cannot write %s", fs::PathToString(tmp));
         return false;

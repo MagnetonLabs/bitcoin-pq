@@ -2042,7 +2042,12 @@ statelessly; the wallet's other keys stay stateful.
   only by killing the process. Surviving a power cut or an operating-system crash depends on the
   drive honouring `F_FULLFSYNC` (macOS) or `fsync` (elsewhere) of the state file and its directory,
   and, for the database record, on `-unsafesqlitesync=0`. On Windows the directory is not
-  flushed. No test detects the loss of these flushes.
+  flushed. No test detects the loss of these flushes. A flush that the file system refuses or
+  does not support (also `EINVAL`, and any error of `F_FULLFSYNC`, for the state file and for its
+  directory) fails the write, so no one-time key signs: on such a file system a stateful
+  signature fails like any other failed write, and only a stateless one can be made
+  (`shrincsstate_tests/flush_that_does_not_happen_fails`, a temporary file that is a
+  link to `/dev/null`; a directory flush that fails cannot be brought about in a test).
 * The wallet notices another holder's SHRINCS signature only for keys it has already derived,
   only at one-time keys at or above its own next, and only for a witness of exactly three items
   (no annex). A signature outside these is never checked again later.

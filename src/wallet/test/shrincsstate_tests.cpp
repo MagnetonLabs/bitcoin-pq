@@ -391,6 +391,26 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
 }
 
+BOOST_AUTO_TEST_CASE(flush_that_does_not_happen_fails)
+{
+#ifndef WIN32
+    // A temporary file that cannot be flushed to a disk (a device: EINVAL from fdatasync on Linux,
+    // ENOTSUP from F_FULLFSYNC on macOS): the write fails, and no one-time key is given.
+    auto state{Fresh()};
+    fs::path tmp{file};
+    tmp += ".new";
+    fs::create_symlink(fs::u8path("/dev/null"), tmp);
+    std::optional<uint64_t> index;
+    BOOST_CHECK(!state->Reserve(Key(1), Message(1), std::nullopt, index));
+    BOOST_CHECK(!index);
+    // The state file is the one of before.
+    BOOST_CHECK(fs::is_regular_file(fs::symlink_status(file)));
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 0U);
+    fs::remove(tmp);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+#endif
+}
+
 BOOST_AUTO_TEST_CASE(generation_against_the_database)
 {
     std::vector<uint64_t> recorded;
