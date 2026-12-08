@@ -207,6 +207,12 @@ constexpr std::string_view SAME_PROCESS_REASON{"another wallet loaded in this pr
 
 ShrincsState::~ShrincsState()
 {
+    // A switch to stateless-only that is not on the disk yet: a last try at the unload. (A state
+    // loaded only to be read never has one.)
+    {
+        LOCK(m_mutex);
+        PersistStatelessOnlyLocked();
+    }
     // A state that never entered the registry is in none of its maps. Such a state (one loaded only
     // to be read) may be destroyed while another state's m_mutex is held.
     if (!m_registered) return;
@@ -359,11 +365,34 @@ std::map<ShrincsPubKey, uint64_t> ShrincsState::NextIndexes() const
 bool ShrincsState::SetStatelessOnly(const std::string& reason)
 {
     LOCK(m_mutex);
-    if (m_mode == Mode::STATELESS_ONLY) return true;
-    LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
-    m_mode = Mode::STATELESS_ONLY;
-    m_reason = reason;
-    return WriteLocked(/*signing=*/false);
+    if (m_mode != Mode::STATELESS_ONLY) {
+        LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
+        m_mode = Mode::STATELESS_ONLY;
+        m_reason = reason;
+        m_stateless_pending = true;
+    }
+    return PersistStatelessOnlyLocked();
+}
+
+bool ShrincsState::PersistStatelessOnlyLocked()
+{
+    AssertLockHeld(m_mutex);
+    if (!m_stateless_pending) return true;
+    // A switch to stateless-only: the database first. A stop between the two writes then leaves
+    // the database ahead of the state file, and that file, or any older one put back alone, loads
+    // stateless-only. The file is written also if the record failed. Either write alone makes a
+    // reload stateless-only; both are tried again until both are done.
+    ++m_generation;
+    const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
+    const bool recorded{RecordGenerationLocked()};
+    MaybeCrash(ShrincsCrashPoint::STATELESS_SWITCH);
+    const bool written{WriteTemp(m_file, contents) && CommitTemp(m_file)};
+    m_stateless_pending = !(recorded && written);
+    if (!recorded && !written) {
+        LogError("SHRINCS state: neither the wallet database nor the state file records that this wallet is stateless-only; it signs statelessly, and the write is tried again at the next signature, at the next signature seen and at the unload");
+        return false;
+    }
+    return true;
 }
 
 bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
@@ -371,7 +400,10 @@ bool ShrincsState::SignatureSeen(const ShrincsPubKey& pubkey, uint64_t index)
     std::string reason;
     {
         LOCK(m_mutex);
-        if (m_mode != Mode::STATEFUL) return false;
+        if (m_mode != Mode::STATEFUL) {
+            PersistStatelessOnlyLocked();
+            return false;
+        }
         const auto it{m_next.find(pubkey)};
         const uint64_t next{it == m_next.end() ? 0 : it->second};
         if (index < next) return false;
@@ -395,6 +427,7 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     }
     const auto it{m_next.find(pubkey)};
     const uint64_t next{it == m_next.end() ? 0 : it->second};
+    if (m_mode != Mode::STATEFUL) PersistStatelessOnlyLocked();
     if (m_mode != Mode::STATEFUL || next >= SHRINCS_ONE_TIME_KEYS) {
         // The stateless path is larger than any one-time key that a limit can name.
         return !limit;
@@ -405,7 +438,7 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     // The one-time key counts as used from here on, also if the write fails: the file may hold
     // the new state or the old one, and either is safe while no signature with this key exists.
     m_next[pubkey] = next + 1;
-    if (!WriteLocked(/*signing=*/true)) return false;
+    if (!WriteLocked()) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
     index = next;
@@ -425,37 +458,30 @@ void ShrincsState::SetCrashPoint(ShrincsCrashPoint point, int n)
     m_crash_countdown = n;
 }
 
-bool ShrincsState::WriteLocked(bool signing)
+bool ShrincsState::RecordGenerationLocked()
+{
+    AssertLockHeld(m_mutex);
+    if (m_record_generation && !m_record_generation(m_generation)) {
+        LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
+        return false;
+    }
+    return true;
+}
+
+bool ShrincsState::WriteLocked()
 {
     AssertLockHeld(m_mutex);
     // The generation counts as used also if the write fails, like the one-time key.
     ++m_generation;
     const FileContents contents{.instance_id = m_instance_id, .generation = m_generation, .mode = m_mode, .reason = m_reason, .next = m_next};
-    const auto record{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) {
-        if (m_record_generation && !m_record_generation(m_generation)) {
-            LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
-            return false;
-        }
-        return true;
-    }};
-    // Every write is recorded, so that no older file passes the check at load.
-    if (!signing) {
-        // A switch to stateless-only: the database first. A stop between the two writes then
-        // leaves the database ahead of the state file, and that file, or any older one put back
-        // alone, loads stateless-only. The file is written also if the record failed: the state
-        // stays stateless-only in memory and in the file.
-        const bool recorded{record()};
-        MaybeCrash(ShrincsCrashPoint::STATELESS_SWITCH);
-        return WriteTemp(m_file, contents) && CommitTemp(m_file) && recorded;
-    }
     if (!WriteTemp(m_file, contents)) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_RENAME);
     if (!CommitTemp(m_file)) return false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_DATABASE);
     // Before a signature the database learns the generation only after the file is on the disk,
     // so it is never ahead of a file this process wrote for a one-time key; a failed record means
-    // no signature.
-    return record();
+    // no signature. Every write is recorded, so that no older file passes the check at load.
+    return RecordGenerationLocked();
 }
 
 void ShrincsState::MaybeCrash(ShrincsCrashPoint point)

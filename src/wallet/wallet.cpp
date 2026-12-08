@@ -2369,12 +2369,9 @@ void CWallet::SetUpShrincsState(std::unique_ptr<ShrincsState> state, bool record
 {
     m_shrincs_state = std::move(state);
     if (m_shrincs_crash) m_shrincs_state->SetCrashPoint(m_shrincs_crash->first, m_shrincs_crash->second);
-    if (!record_generation) {
-        // The generation record of the database cannot be read: it is left alone, and every write
-        // that needs it fails (no signature with a one-time key).
-        m_shrincs_state->SetGenerationRecord([](uint64_t) { return false; });
-        return;
-    }
+    // A generation record of the database that cannot be read is left alone: nothing is recorded.
+    // Such a state is made stateless-only before anything can sign, and never signs statefully.
+    if (!record_generation) return;
     // Each signature's generation is committed to the database (synchronously, like every wallet
     // database write) after the state file is on the disk and before the one-time key is used.
     m_shrincs_state->SetGenerationRecord([this](uint64_t generation) {

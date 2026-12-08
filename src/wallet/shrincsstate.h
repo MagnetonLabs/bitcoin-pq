@@ -105,7 +105,9 @@ public:
     std::map<ShrincsPubKey, uint64_t> NextIndexes() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /** Make the state stateless-only for good, and write it. The memory copy is stateless-only even
-     *  if the write fails; then this returns false. */
+     *  if the write fails. Returns false while neither the database record nor the state file says
+     *  stateless-only: a later call, the next Reserve(), SignatureSeen() and the destructor try
+     *  the writes again, until both are done. */
     bool SetStatelessOnly(const std::string& reason) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /** A stateful signature of `pubkey` with one-time key `index` was seen on the chain or in the
@@ -135,8 +137,13 @@ private:
     ShrincsState(fs::path file, const uint256& instance_id, uint64_t generation, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next)
         : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
 
-    //! Write the state; with `signing`, stop at the crash points of a write.
-    bool WriteLocked(bool signing) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Write the state for a one-time key: the file, then the generation record.
+    bool WriteLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Record the generation in the wallet database; true without a record.
+    bool RecordGenerationLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    /** Write a switch to stateless-only that is not on the disk yet (m_stateless_pending): the
+     *  database record, then the file. False if neither of the two could be written. */
+    bool PersistStatelessOnlyLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     void MaybeCrash(ShrincsCrashPoint point) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 
     /**
@@ -159,6 +166,8 @@ private:
     std::function<bool(uint64_t)> m_record_generation GUARDED_BY(m_mutex);
     Mode m_mode GUARDED_BY(m_mutex){Mode::STATEFUL};
     std::string m_reason GUARDED_BY(m_mutex);
+    //! The switch to stateless-only is not yet in both the database record and the state file.
+    bool m_stateless_pending GUARDED_BY(m_mutex){false};
     std::map<ShrincsPubKey, uint64_t> m_next GUARDED_BY(m_mutex);
     //! The one-time key each (key, message) was signed with in this process: signing the same
     //! message again with the same one-time key gives the same signature, and uses no other key.

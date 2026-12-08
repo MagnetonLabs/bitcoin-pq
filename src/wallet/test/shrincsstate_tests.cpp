@@ -358,10 +358,10 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
 
 BOOST_AUTO_TEST_CASE(generation_against_the_database)
 {
-    auto state{Fresh()};
-    BOOST_CHECK_EQUAL(state->Generation(), 1U);
     std::vector<uint64_t> recorded;
     bool record_ok{true};
+    auto state{Fresh()};
+    BOOST_CHECK_EQUAL(state->Generation(), 1U);
     state->SetGenerationRecord([&](uint64_t generation) {
         // The file holds the new generation before the database is asked to record it.
         BOOST_CHECK_EQUAL(Reload(id)->Generation(), generation);
@@ -411,9 +411,9 @@ BOOST_AUTO_TEST_CASE(generation_against_the_database)
 
 BOOST_AUTO_TEST_CASE(every_write_is_recorded)
 {
-    auto state{Fresh()};
     std::vector<uint64_t> recorded;
     bool record_ok{true};
+    auto state{Fresh()};
     state->SetGenerationRecord([&](uint64_t generation) {
         recorded.push_back(generation);
         return record_ok;
@@ -426,11 +426,12 @@ BOOST_AUTO_TEST_CASE(every_write_is_recorded)
     WriteAll(file, before_switch);
     BOOST_CHECK(ShrincsState::Load(file, id, recorded.back()).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 
-    // A switch whose record fails: stateless-only in memory and in the file, never stateful.
+    // A switch whose record fails: stateless-only in memory and in the file, never stateful. The
+    // file says so: the switch is on the disk.
     fs::remove(file);
     auto other{Fresh()};
     other->SetGenerationRecord([&](uint64_t) { return false; });
-    BOOST_CHECK(!other->SetStatelessOnly("imported"));
+    BOOST_CHECK(other->SetStatelessOnly("imported"));
     BOOST_CHECK(other->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     BOOST_CHECK(Reload(id)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     std::optional<uint64_t> index{0};
@@ -440,9 +441,10 @@ BOOST_AUTO_TEST_CASE(every_write_is_recorded)
 
 BOOST_AUTO_TEST_CASE(stateless_switch_recorded_before_the_file)
 {
-    // A stateful state at generation g, recorded g, and a copy of its file.
-    auto state{Fresh()};
+    // A stateful state at generation g, recorded g, and a copy of its file. (The record outlives
+    // the state, whose destructor may write.)
     std::vector<uint64_t> recorded;
+    auto state{Fresh()};
     state->SetGenerationRecord([&](uint64_t generation) {
         recorded.push_back(generation);
         return true;
@@ -452,10 +454,10 @@ BOOST_AUTO_TEST_CASE(stateless_switch_recorded_before_the_file)
     BOOST_CHECK(recorded == std::vector<uint64_t>{g});
     const std::vector<char> copy{ReadAll(file)};
     // The switch to stateless-only cannot write its file (as if the process stopped before it did):
-    // the database has its generation all the same.
+    // the database has its generation all the same, and that is enough for a reload.
     fs::remove(file);
     fs::remove(dir);
-    BOOST_CHECK(!state->SetStatelessOnly("imported"));
+    BOOST_CHECK(state->SetStatelessOnly("imported"));
     BOOST_CHECK(recorded == std::vector<uint64_t>({g, g + 1}));
     // The file of before the switch, put back alone, is older than the database: stateless-only.
     fs::create_directories(dir);
@@ -466,6 +468,74 @@ BOOST_AUTO_TEST_CASE(stateless_switch_recorded_before_the_file)
     std::optional<uint64_t> index{0};
     BOOST_CHECK((*loaded)->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
+}
+
+BOOST_AUTO_TEST_CASE(failed_stateless_switch_is_retried)
+{
+    fs::path tmp{file};
+    tmp += ".new";
+    uint64_t database_generation{0};
+    bool record_ok{true};
+    // A stateful state that has signed once; then a switch to stateless-only of which both writes
+    // fail: the database record, and the state file (a directory is where its temporary file goes).
+    // The old stateful file and the old database generation are what is on the disk.
+    const auto failed_switch{[&]() {
+        if (fs::exists(file)) fs::remove(file);
+        record_ok = true;
+        auto state{Fresh()};
+        state->SetGenerationRecord([&](uint64_t generation) {
+            if (record_ok) database_generation = generation;
+            return record_ok;
+        });
+        ReserveIndex(*state, Key(1), 1);
+        record_ok = false;
+        fs::create_directories(tmp);
+        BOOST_CHECK(!state->SetStatelessOnly("imported"));
+        BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        BOOST_CHECK(ShrincsState::Load(file, id, database_generation).value()->GetMode() == ShrincsState::Mode::STATEFUL);
+        return state;
+    }};
+    const auto recover{[&]() {
+        fs::remove(tmp);
+        record_ok = true;
+    }};
+    const auto reloads_stateless{[&]() {
+        return ShrincsState::Load(file, id, database_generation).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY;
+    }};
+
+    // A later call fails as long as the storage does, and writes the switch once it can.
+    {
+        auto state{failed_switch()};
+        BOOST_CHECK(!state->SetStatelessOnly("imported"));
+        BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+        recover();
+        BOOST_CHECK(state->SetStatelessOnly("imported"));
+        BOOST_CHECK(reloads_stateless());
+        BOOST_CHECK_EQUAL(state->StatelessReason(), "imported");
+    }
+    // A signature seen on the chain retries it.
+    {
+        auto state{failed_switch()};
+        recover();
+        BOOST_CHECK(!state->SignatureSeen(Key(1), 5));
+        BOOST_CHECK(reloads_stateless());
+    }
+    // So does the next signature, which is stateless.
+    {
+        auto state{failed_switch()};
+        recover();
+        std::optional<uint64_t> index{0};
+        BOOST_CHECK(state->Reserve(Key(1), Message(2), std::nullopt, index));
+        BOOST_CHECK(!index);
+        BOOST_CHECK(reloads_stateless());
+    }
+    // And the unload.
+    {
+        auto state{failed_switch()};
+        recover();
+        state.reset();
+        BOOST_CHECK(reloads_stateless());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(generation_record_time)
