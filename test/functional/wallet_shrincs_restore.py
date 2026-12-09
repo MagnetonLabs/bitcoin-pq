@@ -139,9 +139,11 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
                 thread.join()
             assert_equal((name, blocked), (name, False))
             assert_equal((name, result.get("error", {}).get("code")), (name, RPC_WALLET_ERROR))
+            # The text is the standard library's: checked where it is known.
             message = result["error"]["message"]
-            assert message.startswith("Unexpected exception: filesystem error"), message
+            assert message.startswith("Unexpected exception: "), message
             if os.name != "nt":
+                assert message.startswith("Unexpected exception: filesystem error"), message
                 assert "Operation not supported" in message, message
             assert not self.wallet_dir(name).exists()
         if os.name != "nt":
