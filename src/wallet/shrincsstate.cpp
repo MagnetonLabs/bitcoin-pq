@@ -70,13 +70,6 @@ uint64_t FileSize(size_t keys, const std::string& reason)
     return 4 + 1 + 32 + 8 + 1 + GetSizeOfCompactSize(reason.size()) + reason.size() + GetSizeOfCompactSize(keys) + uint64_t{keys} * (ShrincsPubKey::SIZE + 8) + 32;
 }
 
-//! Whether anything is at `path`, also a link that leads nowhere (which fs::exists() follows).
-bool Present(const fs::path& path)
-{
-    std::error_code ec;
-    return fs::symlink_status(path, ec).type() != fs::file_type::not_found;
-}
-
 /** `file` opened for reading if it is a regular file. Anything else at that name (a link, a FIFO,
  *  a directory, a device) is not opened: the open of a FIFO waits for a writer, and a link may
  *  lead to a file of another wallet. */
@@ -536,6 +529,12 @@ fs::path ShrincsState::FileFor(const fs::path& database_file)
     fs::path file{database_file};
     file += ".shrincs";
     return file;
+}
+
+bool ShrincsState::Present(const fs::path& path)
+{
+    std::error_code ec;
+    return fs::symlink_status(path, ec).type() != fs::file_type::not_found;
 }
 
 util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path& file, const uint256& instance_id, std::function<bool(uint64_t)> record)

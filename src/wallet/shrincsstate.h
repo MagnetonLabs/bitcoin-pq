@@ -77,6 +77,9 @@ public:
 
     //! The state file of the wallet whose database file is `database_file`.
     static fs::path FileFor(const fs::path& database_file);
+    /** Whether anything is at `path`, also a link that leads nowhere (which fs::exists() follows).
+     *  A name that cannot be checked counts as taken. */
+    static bool Present(const fs::path& path);
 
     /** A new state for a new wallet instance, written to `file`, at generation 1. With `record`,
      *  the generation record of the wallet database (SetGenerationRecord()), generation 1 is

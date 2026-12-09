@@ -701,8 +701,9 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
                 return nullptr;
             }
             // A SHRINCS state file there is another wallet's: loading the restored wallet would
-            // rewrite it. Where pqshrincs cannot be active, nothing changes.
-            if (const fs::path state_file{ShrincsState::FileFor(wallet_file)}; ShrincsCanBeActive() && fs::exists(state_file)) {
+            // rewrite it. Anything at that name counts, also a link that leads nowhere. Where
+            // pqshrincs cannot be active, nothing changes.
+            if (const fs::path state_file{ShrincsState::FileFor(wallet_file)}; ShrincsCanBeActive() && ShrincsState::Present(state_file)) {
                 error = Untranslated(strprintf("Failed to restore wallet. A SHRINCS state file exists at '%s'; move it away first.", fs::PathToString(state_file)));
                 status = DatabaseStatus::FAILED_ALREADY_EXISTS;
                 return nullptr;
@@ -780,7 +781,7 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         if (load_after_restore) {
             // The load may write a SHRINCS state file (a restored database with an instance id): a
             // failed load removes it if it was not there before, so that a retry is not refused.
-            state_file_was_there = fs::exists(ShrincsState::FileFor(wallet_file));
+            state_file_was_there = ShrincsState::Present(ShrincsState::FileFor(wallet_file));
             wallet = reservation ? LoadWalletInternal(context, wallet_name, load_on_start, options, status, error, warnings) :
                                    LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
         }

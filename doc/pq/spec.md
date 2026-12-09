@@ -2247,7 +2247,9 @@ statelessly; the wallet's other keys stay stateful.
   directory that holds a state file (`wallet.dat.shrincs`, another wallet's) is refused before it
   writes anything ("Failed to restore wallet. A SHRINCS state file exists at '<path>'; move it
   away first.", `FAILED_ALREADY_EXISTS`), because loading the restored wallet would rewrite that
-  file; the file is left byte for byte (`restore_refused_beside_a_state_file`). Where `pqshrincs`
+  file; the file is left byte for byte (`restore_refused_beside_a_state_file`). Anything at that
+  name counts, also a symbolic link that leads nowhere, which is left as it was
+  (`restore_refused_beside_a_dangling_link`). Where `pqshrincs`
   cannot be active this check is not made, as in v32.1. A load logs each such copy that a stopped
   restore left beside the database. A backup that is not
   a wallet database of the network (a legacy wallet, which no call loads, or a file of another
