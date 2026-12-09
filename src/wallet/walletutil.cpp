@@ -8,6 +8,7 @@
 #include <common/args.h>
 #include <key_io.h>
 #include <tinyformat.h>
+#include <util/chaintype.h>
 #include <util/log.h>
 #include <util/strencodings.h>
 
@@ -144,6 +145,11 @@ WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool in
 bool ShrincsCanBeActive()
 {
     return Params().GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_SHRINCS].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE;
+}
+
+bool ShrincsNeverOnThisNetwork()
+{
+    return !ShrincsCanBeActive() && Params().GetChainType() != ChainType::REGTEST;
 }
 
 void WalletDescriptor::UpdateFrom(const WalletDescriptor& other)

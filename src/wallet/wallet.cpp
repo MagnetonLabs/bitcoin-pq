@@ -2424,6 +2424,9 @@ util::Result<void> CWallet::LoadShrincsState()
 {
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return {};
+    // Where pqshrincs can never be active, nothing about SHRINCS is opened or written, whatever is
+    // on the disk, as in v32.1: a file of that name there is not this program's to read.
+    if (ShrincsNeverOnThisNetwork()) return {};
     // A copy that a restore stopped by a crash left beside the database: no call loads it.
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(file.parent_path(), ec)) {
@@ -2448,6 +2451,11 @@ util::Result<void> CWallet::LoadShrincsState()
     }
     const std::optional<uint256> instance_id{instance_record.value_or(std::nullopt)};
     if (!unreadable && !instance_id && !fs::exists(file)) return {};
+    // Where pqshrincs cannot be active now (regtest with it off), a wallet that has no SHRINCS
+    // record is left alone in the same way: a state file beside it is not opened, and nothing is
+    // written. (A wallet with records loads as it does where pqshrincs can be active, so that a
+    // state file put back while the deployment is off is found at that load.)
+    if (!unreadable && !instance_id && !*generation_record && !*mark_record && !ShrincsCanBeActive()) return {};
     // Records that cannot be read (also all three, as when the database cannot open a cursor) in a
     // wallet with no SHRINCS keys and no state file: nothing signs through a SHRINCS leaf, and
     // nothing is written, on any network. An opt-in reads the stateless-only record again (one
@@ -2538,11 +2546,16 @@ util::Result<void> CWallet::MakeShrincsStateful()
     AssertLockHeld(cs_wallet);
     if (const std::optional<std::string> mark{ShrincsStatelessOnlyReason()}) return util::Error{Untranslated(ShrincsStatefulRefusal(*mark))};
     if (m_shrincs_state) return {};
+    // No state file is made where pqshrincs can never be active (the callers refuse before this).
+    if (ShrincsNeverOnThisNetwork()) return util::Error{Untranslated(std::string{SHRINCS_INACTIVE_ERROR})};
     const fs::path file{ShrincsStateFile()};
     if (file.empty()) return util::Error{Untranslated("This wallet has no database file beside which a SHRINCS state file can be kept")};
     if (fs::exists(file)) {
         // A state file that this wallet did not make: not one to trust.
-        return LoadShrincsState();
+        if (auto res{LoadShrincsState()}; !res) return res;
+        // A load that left the file alone (where pqshrincs cannot be active) made no state.
+        if (!m_shrincs_state) return util::Error{Untranslated(std::string{SHRINCS_INACTIVE_ERROR})};
+        return {};
     }
     // A SHRINCS record that is there but cannot be read is left as it is: no opt-in overwrites it.
     // (A stateless-only record that cannot be read is refused above already; its clause here is a
@@ -2570,6 +2583,8 @@ util::Result<void> CWallet::MakeShrincsStatelessOnly(const std::string& reason)
 {
     AssertLockHeld(cs_wallet);
     if (!m_shrincs_state) {
+        // Nothing is written where pqshrincs can never be active (MarkShrincsStatelessOnly says so).
+        if (ShrincsNeverOnThisNetwork()) return MarkShrincsStatelessOnly(reason);
         const fs::path file{ShrincsStateFile()};
         // A wallet without a database file has no state to trust anyway.
         if (file.empty()) return {};
@@ -2577,6 +2592,8 @@ util::Result<void> CWallet::MakeShrincsStatelessOnly(const std::string& reason)
             return util::Error{Untranslated("Cannot write the SHRINCS state file")};
         }
         if (auto res{LoadShrincsState()}; !res) return res;
+        // A load that left the file alone (where pqshrincs cannot be active) made no state.
+        if (!m_shrincs_state) return MarkShrincsStatelessOnly(reason);
     }
     if (!m_shrincs_state->SetStatelessOnly(reason)) return util::Error{Untranslated("Cannot write the SHRINCS state file")};
     return MarkShrincsStatelessOnly(reason);

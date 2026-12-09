@@ -168,7 +168,12 @@ There are eleven differences from Bitcoin Core v32.1 that do not depend on the d
     the database, keeps its mode and logs it; no wallet of v32.1 has such records, and a wallet
     without them writes no state file and logs no SHRINCS line (`wallet_shrincs.py`
     `test_deployment_off_and_on`, which also loads a state file put back alone while it is off:
-    that load makes the wallet stateless-only).
+    that load makes the wallet stateless-only). Such a wallet does not open a
+    `wallet.dat.shrincs` that is beside it either (a file, or a FIFO), also after a
+    `restorewallet` into a directory that holds one: the file stays as it was and no SHRINCS
+    record is written. On main, testnet3, testnet4 and signet, where `-vbparams` cannot make
+    `pqshrincs` active, no wallet opens that file or writes a SHRINCS record, whatever it holds
+    (`shrincsstate_tests_main/stray_state_file_left_alone_where_shrincs_cannot_be_active`).
 11. Items 9 and 10 reach the RPC metadata on every network: `getopenrpcinfo` describes the field
     `shrincs_stateful` of `importdescriptors` and of the options of `createwalletdescriptor`, the
     result field `warnings` of `createwalletdescriptor` and the result field `shrincs_signing` of
@@ -1980,7 +1985,7 @@ sign two messages.
 | A wallet that did not opt in | **Guaranteed**: it never signs statefully | stateless unless told otherwise | `wallet_shrincs_create.py` `test_three_leaves` and `test_restored_backup_on_second_node` |
 | `wallet.dat` put back to an older copy, the state file kept | **Guaranteed**: the state file wins; the next payment uses the next one-time key. A `wallet.dat` from before the opt-in has no instance id and signs statelessly ("the wallet database has no SHRINCS instance id, but a SHRINCS state file is there") | the state file is the authority | `wallet_shrincs.py` `test_w3_stale_backup` (b) |
 | A second process that opens the same wallet directory | **Guaranteed**: refused | SQLite's exclusive lock | `wallet_shrincs.py` `test_w8_cloned_signer` |
-| Where `pqshrincs` cannot be active | **Guaranteed**: no state file, no record | the events write only where it can be active | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`; `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
+| Where `pqshrincs` cannot be active | **Guaranteed**: no state file, no record; a `wallet.dat.shrincs` already there (a file or a FIFO) beside a wallet without SHRINCS records, also one that `restorewallet` restores into its directory, is not opened and stays as it was; on main, testnet3, testnet4 and signet the same for every wallet | the events write only where it can be active; the load returns before the state file where `pqshrincs` can never be active, and, where it is only off, for a wallet without SHRINCS records | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`, `stray_state_file_left_alone_where_shrincs_cannot_be_active` (main: a file, a FIFO, a restore); `wallet_shrincs.py` `test_deployment_off_and_on` (regtest with `pqshrincs` off: the same three); `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
 | The events of the table under Wallet: SHRINCS keys (restore, migration, import of private keys without `shrincs_stateful`, `addhdkey` with a key, `createfromdump`), where `pqshrincs` can be active | **Detected**: stateless for good, recorded in the database | the record is kept when the state file is deleted or put back | `wallet_shrincs_create.py`, `wallet_shrincs.py` `test_w3_stale_backup` (a), `shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully` and `first_mark_is_kept` |
 | The state file missing, torn, unreadable, of another wallet instance, or there while the database has no instance id | **Detected** at load | checksum, version, instance id | `shrincsstate_tests/torn_write`, `wrong_instance_id`, `missing_file`, `file_without_instance_in_database`; `wallet_shrincs.py` `test_w8_cloned_signer` (a: only `wallet.dat` copied) |
 | A SHRINCS record of the database there but unreadable, beside a state file that matches | **Detected** at load: stateless for good; the record is not overwritten | absent, readable and unreadable records are told apart | `shrincsstate_tests_wallet/unreadable_record_fails_closed` |

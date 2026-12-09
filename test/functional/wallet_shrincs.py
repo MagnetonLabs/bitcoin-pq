@@ -31,6 +31,7 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import struct
 import threading
 import time
@@ -506,6 +507,16 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             con.close()
         return {name: rows.get(bytes([len(name)]) + name.encode()) for name in ("shrincsinstance", "shrincsgeneration", "shrincsstatelessonly")}
 
+    @staticmethod
+    def shrincs_record_keys(wallet_dir):
+        """The keys of the records of the database of a wallet that is not loaded whose type starts with "shrincs"."""
+        con = sqlite3.connect(f"file:{wallet_dir / 'wallet.dat'}?mode=ro", uri=True)
+        try:
+            keys = [row[0] for row in con.execute("SELECT key FROM main").fetchall()]
+        finally:
+            con.close()
+        return [key for key in keys if key[1:1 + len(b"shrincs")] == b"shrincs"]
+
     def test_deployment_off_and_on(self):
         self.log.info("A stateful wallet loaded while pqshrincs is off keeps its state: active, off, active")
         node = self.nodes[1]
@@ -582,6 +593,37 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
             node.unloadwallet("plain_off")
             node.loadwallet("plain_off")
         assert not (Signer.dir_of(node, "plain_off") / "wallet.dat.shrincs").exists()
+
+        self.log.info("With pqshrincs off: a stray wallet.dat.shrincs (a file, then a FIFO) beside a wallet without SHRINCS records is not opened, and no record is written")
+        plain_dir = Signer.dir_of(node, "plain_off")
+        node.unloadwallet("plain_off")
+        stray = plain_dir / "wallet.dat.shrincs"
+        stray_bytes = random.randbytes(192)
+        stray.write_bytes(stray_bytes)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["SHRINCS"]):
+            node.loadwallet("plain_off")
+            node.unloadwallet("plain_off")
+        assert_equal(stray.read_bytes(), stray_bytes)
+        assert_equal(self.shrincs_record_keys(plain_dir), [])
+        stray.unlink()
+        os.mkfifo(stray)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["SHRINCS"]):
+            node.loadwallet("plain_off")
+            backup = os.path.join(self.options.tmpdir, "plain_off.bak")
+            node.get_wallet_rpc("plain_off").backupwallet(backup)
+            node.unloadwallet("plain_off")
+        assert stat.S_ISFIFO(os.lstat(stray).st_mode)
+        assert_equal(self.shrincs_record_keys(plain_dir), [])
+
+        self.log.info("With pqshrincs off: restorewallet of a backup without SHRINCS records into a directory with a wallet.dat.shrincs leaves that file as it was")
+        restored_dir = Signer.dir_of(node, "restored_off")
+        restored_dir.mkdir()
+        (restored_dir / "wallet.dat.shrincs").write_bytes(stray_bytes)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["SHRINCS"]):
+            node.restorewallet("restored_off", backup)
+            node.unloadwallet("restored_off")
+        assert_equal((restored_dir / "wallet.dat.shrincs").read_bytes(), stray_bytes)
+        assert_equal(self.shrincs_record_keys(restored_dir), [])
         self.restart_node(1, self.base_args)
         self.connect_nodes(0, 1)
 

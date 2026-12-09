@@ -173,6 +173,12 @@ WalletDescriptor GenerateP2MRWalletDescriptor(const CExtKey& master_key, bool in
  *  with -vbparams=pqshrincs:-2:..., or with pq not always active and no -vbparams=pqshrincs:...).
  *  Where it cannot, the wallet writes nothing about SHRINCS keys. */
 bool ShrincsCanBeActive();
+
+/** Whether the pqshrincs deployment can never be active on this network, whatever the options:
+ *  main, testnet3, testnet4 and signet, whose chain parameters make it never active, and on which
+ *  -vbparams cannot change it (it can on regtest only). There the wallet never opens a SHRINCS
+ *  state file nor writes a SHRINCS record, whatever is on the disk. */
+bool ShrincsNeverOnThisNetwork();
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_WALLETUTIL_H

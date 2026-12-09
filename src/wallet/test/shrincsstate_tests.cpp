@@ -1623,6 +1623,33 @@ BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)
 
 BOOST_AUTO_TEST_SUITE_END()
 
+namespace {
+//! The types of the records of the wallet database `name` whose type starts with "shrincs".
+std::vector<std::string> ShrincsRecordTypes(const std::string& name)
+{
+    DatabaseOptions options;
+    options.require_existing = true;
+    DatabaseStatus status;
+    bilingual_str error;
+    const std::unique_ptr<WalletDatabase> database{MakeWalletDatabase(name, options, status, error)};
+    BOOST_REQUIRE_MESSAGE(database, error.original);
+    std::vector<std::string> types;
+    const std::unique_ptr<DatabaseBatch> batch{database->MakeBatch()};
+    const std::unique_ptr<DatabaseCursor> cursor{batch->GetNewCursor()};
+    BOOST_REQUIRE(cursor);
+    DataStream key{};
+    DataStream value{};
+    DatabaseCursor::Status step{DatabaseCursor::Status::MORE};
+    while ((step = cursor->Next(key, value)) == DatabaseCursor::Status::MORE) {
+        std::string type;
+        key >> type;
+        if (type.starts_with("shrincs")) types.push_back(type);
+    }
+    BOOST_CHECK(step == DatabaseCursor::Status::DONE);
+    return types;
+}
+} // namespace
+
 BOOST_FIXTURE_TEST_SUITE(shrincsstate_tests_main, TestingSetup)
 
 BOOST_AUTO_TEST_CASE(nothing_written_where_shrincs_cannot_be_active)
@@ -1634,6 +1661,80 @@ BOOST_AUTO_TEST_CASE(nothing_written_where_shrincs_cannot_be_active)
     LOCK(wallet.cs_wallet);
     BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("restored"));
     BOOST_CHECK(!wallet.ShrincsStatelessOnlyReason());
+}
+
+BOOST_AUTO_TEST_CASE(stray_state_file_left_alone_where_shrincs_cannot_be_active)
+{
+    // A file named wallet.dat.shrincs beside a wallet that has no SHRINCS record, on a network
+    // where pqshrincs can never be active: neither the load nor a restore opens it, writes it, or
+    // writes a SHRINCS record into the wallet's database, as v32.1 does not.
+    BOOST_CHECK(!ShrincsCanBeActive());
+    m_args.ForceSetArg("-unsafesqlitesync", "1");
+    WalletContext context;
+    context.args = &m_args;
+    context.chain = m_node.chain.get();
+    const auto create{[&](const std::string& name) {
+        DatabaseOptions options;
+        options.require_create = true;
+        options.create_flags = WALLET_FLAG_DESCRIPTORS;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto database{MakeWalletDatabase(name, options, status, error)};
+        BOOST_REQUIRE_MESSAGE(database, error.original);
+        return TestCreateWallet(std::move(database), context, options.create_flags);
+    }};
+    const auto load{[&](const std::string& name) {
+        DatabaseOptions options;
+        options.require_existing = true;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto database{MakeWalletDatabase(name, options, status, error)};
+        BOOST_REQUIRE_MESSAGE(database, error.original);
+        std::shared_ptr<CWallet> wallet;
+        ExpectReturns([&] { wallet = TestLoadWallet(std::move(database), context); });
+        BOOST_REQUIRE(wallet);
+        BOOST_CHECK(WITH_LOCK(wallet->cs_wallet, return wallet->GetShrincsState()) == nullptr);
+        TestUnloadWallet(std::move(wallet));
+    }};
+    auto wallet{create("plain")};
+    const fs::path backup{m_args.GetDataDirNet() / "plain_backup.dat"};
+    BOOST_REQUIRE(wallet->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(wallet));
+    const fs::path stray{ShrincsState::FileFor(GetWalletDir() / "plain" / "wallet.dat")};
+
+    // A regular file: a state file of some wallet, valid, stateful.
+    WriteStateFile(stray, m_rng.rand256(), 7, ShrincsState::Mode::STATEFUL, "");
+    const std::vector<char> stray_bytes{ReadAll(stray)};
+    load("plain");
+    BOOST_CHECK(ReadAll(stray) == stray_bytes);
+    BOOST_CHECK(ShrincsRecordTypes("plain").empty());
+
+#ifndef WIN32
+    // A FIFO, whose open would wait for a writer: the load returns, and the FIFO is still there.
+    fs::remove(stray);
+    BOOST_REQUIRE_EQUAL(mkfifo(stray.c_str(), 0600), 0);
+    load("plain");
+    BOOST_CHECK(fs::symlink_status(stray).type() == fs::file_type::fifo);
+    BOOST_CHECK(ShrincsRecordTypes("plain").empty());
+#endif
+
+    // restorewallet of an ordinary backup into a directory that holds a state file already. Where
+    // pqshrincs cannot be active the restore does not refuse it, so the load is the only guard.
+    const fs::path restored_dir{GetWalletDir() / "restored"};
+    fs::create_directories(restored_dir);
+    const fs::path restored_stray{ShrincsState::FileFor(restored_dir / "wallet.dat")};
+    WriteStateFile(restored_stray, m_rng.rand256(), 3, ShrincsState::Mode::STATEFUL, "");
+    const std::vector<char> restored_bytes{ReadAll(restored_stray)};
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto restored{RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings)};
+    BOOST_REQUIRE_MESSAGE(restored, error.original);
+    BOOST_CHECK(WITH_LOCK(restored->cs_wallet, return restored->GetShrincsState()) == nullptr);
+    BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
+    TestUnloadWallet(std::move(restored));
+    BOOST_CHECK(ReadAll(restored_stray) == restored_bytes);
+    BOOST_CHECK(ShrincsRecordTypes("restored").empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
