@@ -167,7 +167,7 @@ public:
 
 private:
     ShrincsState(fs::path file, const uint256& instance_id, uint64_t generation, Mode mode, std::string reason, std::map<ShrincsPubKey, uint64_t> next, std::function<bool(uint64_t)> record = {})
-        : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_record_generation{std::move(record)}, m_mode{mode}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
+        : m_file{std::move(file)}, m_instance_id{instance_id}, m_generation{generation}, m_record_generation{std::move(record)}, m_mode{mode}, m_stateless_only{mode != Mode::STATEFUL}, m_reason{std::move(reason)}, m_next{std::move(next)} {}
 
     //! Write the state for a one-time key: the file, then the generation record.
     bool WriteLocked() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
@@ -191,7 +191,10 @@ private:
      * The generation record writes through a batch of its own, and a write waits until an open
      * transaction of that database ends; Claim() also writes to the database of another wallet
      * whose state it turns stateless-only. It makes such states stateless-only in memory under the
-     * registry's mutex, and writes them after it has released it.
+     * registry's mutex, and writes them after it has released it. Under the registry's mutex it
+     * does not wait for the m_mutex of a state that is stateless-only already (m_stateless_only),
+     * which may be held over such a write; it does wait for a stateful state that is writing a
+     * one-time key (Reserve()), which must be done before that state turns stateless-only.
      */
     mutable Mutex m_mutex;
     //! Whether Claim() entered this state in the registry; set under the registry's mutex.
@@ -201,6 +204,9 @@ private:
     uint64_t m_generation GUARDED_BY(m_mutex);
     std::function<bool(uint64_t)> m_record_generation GUARDED_BY(m_mutex);
     Mode m_mode GUARDED_BY(m_mutex){Mode::STATEFUL};
+    //! Whether m_mode is stateless-only, readable without m_mutex: set under m_mutex together with
+    //! m_mode, and never cleared.
+    std::atomic<bool> m_stateless_only{false};
     std::string m_reason GUARDED_BY(m_mutex);
     //! The switch to stateless-only is not yet in both the database record and the state file.
     bool m_stateless_pending GUARDED_BY(m_mutex){false};

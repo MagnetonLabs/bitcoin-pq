@@ -20,6 +20,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
+#include <system_error>
+#include <utility>
 #include <set>
 #include <vector>
 
@@ -339,8 +342,31 @@ constexpr std::string_view FULL_REASON{"this process remembers no further SHRINC
 
 uint256 FileId(const fs::path& file)
 {
-    return (HashWriter{} << fs::PathToString(file)).GetSHA256();
+    // The same directory reached through a link, or spelled another way, is the same file; a copy
+    // reached through a link is still the copy. A directory that cannot be resolved keeps the path
+    // as written, so that at worst the state stops.
+    std::error_code ec;
+    fs::path resolved{fs::weakly_canonical(file.parent_path(), ec)};
+    if (ec || resolved.empty()) {
+        resolved = file;
+    } else {
+        resolved /= file.filename();
+    }
+    return (HashWriter{} << fs::PathToString(resolved)).GetSHA256();
 }
+
+//! Runs a function when the scope ends, also when an exception leaves it.
+template <typename F>
+class ScopeExit
+{
+    F m_f;
+
+public:
+    explicit ScopeExit(F f) : m_f{std::move(f)} {}
+    ~ScopeExit() { m_f(); }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+};
 } // namespace
 
 void ShrincsState::ForgetKeysForTesting(std::optional<size_t> max_keys)
@@ -394,8 +420,10 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
     bool conflict{false};
     {
     LOCK(registry.mutex);
-    const bool stateful{GetMode() == Mode::STATEFUL};
-    const std::map<ShrincsPubKey, uint64_t> next{NextIndexes()};
+    // A state that is stateless-only already is not waited for: another Claim() may be writing
+    // it. Its next indexes are not needed, as every key it reports stops.
+    const bool stateful{!m_stateless_only && GetMode() == Mode::STATEFUL};
+    const std::map<ShrincsPubKey, uint64_t> next{stateful ? NextIndexes() : std::map<ShrincsPubKey, uint64_t>{}};
     const uint256 file{FileId(m_file)};
     std::set<ShrincsState*> others;
     if (stateful) {
@@ -457,12 +485,27 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
         }
     }
     for (ShrincsState* state : others) {
+        // Stateless-only already (pinned by another Claim() that may be writing it, or writing a
+        // switch of its own): nothing to switch, and its m_mutex is not waited for here.
+        if (state->m_stateless_only) continue;
         if (!state->SwitchStatelessOnly(stateful ? SAME_PROCESS_REASON : STATELESS_COPY_REASON)) continue;
         ++registry.pinned[state];
         switched.push_back(state);
     }
-    if (conflict) SwitchStatelessOnly(*reason);
+    if (conflict && stateful) SwitchStatelessOnly(*reason);
     }
+    // The pins go when this call ends, also if a write throws: a pinned state waits for them in
+    // its destructor.
+    const ScopeExit unpin{[&] {
+        if (switched.empty()) return;
+        {
+            LOCK(registry.mutex);
+            for (ShrincsState* state : switched) {
+                if (--registry.pinned[state] == 0) registry.pinned.erase(state);
+            }
+        }
+        registry.unpinned.notify_all();
+    }};
     // Then the writes, without the registry's mutex: each records the switch in a wallet
     // database, which can wait for that database, and no other state of the process waits for
     // it. A state pinned here is not destroyed meanwhile.
@@ -474,14 +517,6 @@ void ShrincsState::Claim(const std::vector<ShrincsPubKey>& pubkeys) NO_THREAD_SA
         LOCK(m_mutex);
         PersistStatelessOnlyLocked();
     }
-    if (switched.empty()) return;
-    {
-        LOCK(registry.mutex);
-        for (ShrincsState* state : switched) {
-            if (--registry.pinned[state] == 0) registry.pinned.erase(state);
-        }
-    }
-    registry.unpinned.notify_all();
 }
 
 bool ShrincsState::SwitchStatelessOnly(std::string_view reason)
@@ -490,6 +525,7 @@ bool ShrincsState::SwitchStatelessOnly(std::string_view reason)
     if (m_mode != Mode::STATEFUL) return false;
     LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
     m_mode = Mode::STATELESS_ONLY;
+    m_stateless_only = true;
     m_reason = std::string{reason};
     m_stateless_pending = true;
     return true;
@@ -635,6 +671,7 @@ bool ShrincsState::SetStatelessOnly(const std::string& reason)
     if (m_mode != Mode::STATELESS_ONLY) {
         LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", reason);
         m_mode = Mode::STATELESS_ONLY;
+        m_stateless_only = true;
         m_reason = reason;
         m_stateless_pending = true;
     }
@@ -726,6 +763,7 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     if (terminal) {
         LogWarning("SHRINCS: %s; this wallet signs with the stateless path only, for good", terminal);
         m_mode = Mode::STATELESS_ONLY;
+        m_stateless_only = true;
         m_reason = terminal;
         m_stateless_pending = true;
         PersistStatelessOnlyLocked();
@@ -795,7 +833,16 @@ void ShrincsState::SetCrashPoint(ShrincsCrashPoint point, int n)
 bool ShrincsState::RecordGenerationLocked()
 {
     AssertLockHeld(m_mutex);
-    if (m_record_generation && !m_record_generation(m_generation)) {
+    if (!m_record_generation) return true;
+    bool recorded{false};
+    try {
+        recorded = m_record_generation(m_generation);
+    } catch (const std::exception& e) {
+        // A database that throws (one that cannot prepare its statements) has not recorded it: a
+        // failed write, tried again like any other.
+        LogError("SHRINCS state: the wallet database failed while recording generation %u: %s", m_generation, e.what());
+    }
+    if (!recorded) {
         LogError("SHRINCS state: cannot record generation %u in the wallet database", m_generation);
         return false;
     }

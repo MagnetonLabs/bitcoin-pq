@@ -36,6 +36,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -496,6 +497,89 @@ BOOST_AUTO_TEST_CASE(claim_writes_without_the_registry)
     BOOST_CHECK(unrelated->GetMode() == ShrincsState::Mode::STATEFUL);
 }
 
+BOOST_AUTO_TEST_CASE(overlapping_claim_does_not_hold_up_an_unrelated_one)
+{
+    // While a claim writes the record of a state it turned stateless-only, a third copy of the same
+    // key claims it too: that claim does not wait for the write, so an unrelated state of the
+    // process claims its own keys meanwhile.
+    const auto Stateful{[](const ShrincsState& state) { return state.GetMode() == ShrincsState::Mode::STATEFUL; }};
+    const auto make{[&](const std::string& name, std::function<bool(uint64_t)> record = {}) {
+        fs::create_directories(dir / fs::u8path(name));
+        auto state{ShrincsState::Create(ShrincsState::FileFor(dir / fs::u8path(name) / "wallet.dat"), m_rng.rand256(), std::move(record))};
+        BOOST_REQUIRE(state);
+        return std::move(*state);
+    }};
+    auto unrelated{make("unrelated")};
+    auto c{make("c")};
+    std::future<void> third_claim, other_claim;
+    bool claimed_meanwhile{false};
+    bool recording{false};
+    auto b{make("b", [&](uint64_t) {
+        if (!recording) return true;
+        third_claim = std::async(std::launch::async, [&] { c->Claim({Key(1)}); });
+        // Give the third claim the time to reach the state being written.
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        other_claim = std::async(std::launch::async, [&] { unrelated->Claim({Key(9)}); });
+        claimed_meanwhile = other_claim.wait_for(std::chrono::seconds{5}) == std::future_status::ready;
+        return true;
+    })};
+    b->Claim({Key(1)});
+    auto a{make("a")};
+    recording = true;
+    a->Claim({Key(1)});
+    recording = false;
+    third_claim.wait();
+    other_claim.wait();
+    BOOST_CHECK(claimed_meanwhile);
+    BOOST_CHECK(!Stateful(*a) && !Stateful(*b) && !Stateful(*c));
+    BOOST_CHECK(Stateful(*unrelated));
+}
+
+BOOST_AUTO_TEST_CASE(throwing_record_is_a_failed_write)
+{
+    // A generation record that throws (a database that cannot prepare its statements) counts as a
+    // record that failed: the switch stays pending and is tried again, and nothing waits for ever.
+    const auto Stateful{[](const ShrincsState& state) { return state.GetMode() == ShrincsState::Mode::STATEFUL; }};
+    const ShrincsPubKey key{Key(2)};
+    fs::create_directories(dir / "b");
+    int throws{0};
+    std::optional<uint64_t> recorded;
+    auto b{std::move(ShrincsState::Create(ShrincsState::FileFor(dir / "b" / "wallet.dat"), m_rng.rand256(), [&](uint64_t generation) {
+        if (throws > 0) {
+            --throws;
+            throw std::runtime_error{"cannot prepare"};
+        }
+        recorded = generation;
+        return true;
+    }).value())};
+    b->Claim({key});
+    auto a{Fresh()};
+    throws = 1;
+    recorded.reset();
+    BOOST_CHECK_NO_THROW(a->Claim({key}));
+    BOOST_CHECK(!Stateful(*a) && !Stateful(*b));
+    BOOST_CHECK(!recorded);
+    // The unload tries the record again, and returns.
+    const uint64_t generation{b->Generation()};
+    ExpectReturns([&] { b.reset(); });
+    BOOST_CHECK(recorded == generation + 1);
+
+    // A one-time key whose record throws: a failed write, signed statelessly.
+    fs::create_directories(dir / "c");
+    auto c{std::move(ShrincsState::Create(ShrincsState::FileFor(dir / "c" / "wallet.dat"), m_rng.rand256(), [&](uint64_t) {
+        if (throws > 0) {
+            --throws;
+            throw std::runtime_error{"cannot prepare"};
+        }
+        return true;
+    }).value())};
+    throws = 1;
+    std::optional<uint64_t> index;
+    BOOST_CHECK_NO_THROW(BOOST_CHECK(c->Reserve(Key(3), Message(1), std::nullopt, index) && !index));
+    BOOST_CHECK_EQUAL(c->WriteFailures(), 1U);
+    BOOST_CHECK(Stateful(*c));
+}
+
 BOOST_AUTO_TEST_CASE(two_signers_in_one_process)
 {
     const auto make{[&](const std::string& name, const uint256& instance_id) {
@@ -697,6 +781,30 @@ BOOST_AUTO_TEST_CASE(moved_file_loaded_again_stops)
     BOOST_CHECK(!IsStateful(*a));
     a.reset();
     BOOST_CHECK(!IsStateful(*ShrincsState::Load(moved, id).value()));
+}
+
+BOOST_AUTO_TEST_CASE(same_directory_through_a_link_stays_stateful)
+{
+    // The same directory loaded by its name, unloaded, and loaded through a link to it: the same
+    // file, so it stays stateful. A copy reached through a link is still another file.
+    const ShrincsPubKey key{Key(0x46)};
+    auto a{Fresh()};
+    a->Claim({key});
+    BOOST_CHECK_EQUAL(Sign(*a, key, 1), 0);
+    a.reset();
+    const fs::path link{m_path_root / "link"};
+    fs::create_directory_symlink(dir, link);
+    a = LoadAndClaim(ShrincsState::FileFor(link / "wallet.dat"), id, key);
+    BOOST_CHECK(IsStateful(*a));
+    BOOST_CHECK_EQUAL(Sign(*a, key, 2), 1);
+    a.reset();
+    // A copy at the same next one-time key, through a link of its own.
+    const fs::path copy{CopyStateFile(m_path_root, file, "copy")};
+    const fs::path copy_link{m_path_root / "copy_link"};
+    fs::create_directory_symlink(copy.parent_path(), copy_link);
+    auto b{LoadAndClaim(ShrincsState::FileFor(copy_link / "wallet.dat"), id, key)};
+    BOOST_CHECK(!IsStateful(*b));
+    BOOST_CHECK_EQUAL(Sign(*b, key, 3), STATELESS);
 }
 
 BOOST_AUTO_TEST_CASE(key_the_process_cannot_remember_is_stopped)
