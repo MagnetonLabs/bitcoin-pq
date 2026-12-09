@@ -5,7 +5,8 @@
 """Test restorewallet where pqshrincs can be active, when it fails.
 
 - A restore whose copy of the backup or whose mark fails returns RPC_WALLET_ERROR, every time.
-- A backup that cannot be read is an error of the restore: no wallet.dat is made.
+- A backup that cannot be read is an error of the restore: no wallet.dat is made (checked as a
+  user other than root on a POSIX system, where a mode can deny reading).
 - A backup that is not a regular file (a directory, a FIFO, a device) is refused at once, as in
   v32.1; a symbolic link to a backup is restored.
 - restorewallet racing loadwallet of the same name: afterwards the restored wallet is loaded, its
@@ -74,34 +75,50 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         self.test_restore_and_create_race()
         self.test_late_load_failure()
 
+    def name_too_long_for_the_copy(self):
+        """A wallet name whose directory can be made, but in which the path of the restore's copy is
+        longer than the system allows: the directory's path is PATH_MAX - 15 bytes long, and the
+        copy's name adds 36. (A directory that the node may not write to would not stop a node that
+        runs as root.)"""
+        wallets = str(self.wallet_dir(""))
+        length = os.pathconf(wallets, "PC_PATH_MAX") - 15
+        assert len(wallets) + 2 < length
+        name = ""
+        while len(wallets) + 1 + len(name) + 201 < length:
+            name += "a" * 200 + "/"
+        return name + "a" * (length - len(wallets) - 1 - len(name))
+
     def test_error_codes(self):
         self.log.info("A restore whose copy or mark fails returns RPC_WALLET_ERROR, each time")
         node = self.nodes[0]
-        readonly = self.wallet_dir("readonly")
-        readonly.mkdir()
-        readonly.chmod(stat.S_IRUSR | stat.S_IXUSR)
         fake = os.path.join(self.options.tmpdir, "fake.bak")
         with open(fake, "wb") as f:
             # The header and the application id of a wallet database of this network, and nothing
             # that SQLite can open.
             f.write(b"SQLite format 3\x00" + bytes(52) + MAGIC_BYTES[node.chain] + bytes(4096 - 72))
+        too_long = self.name_too_long_for_the_copy() if os.name != "nt" else None
         for _ in range(3):
-            assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot copy the backup", node.restorewallet, "readonly", self.backup)
+            if too_long:
+                assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot copy the backup", node.restorewallet, too_long, self.backup)
             assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot record in the copy of the backup", node.restorewallet, "fake", fake)
-        readonly.chmod(stat.S_IRWXU)
-        assert_equal(os.listdir(readonly), [])
+        if too_long:
+            assert not self.wallet_dir(too_long).exists()
         assert not self.wallet_dir("fake").exists()
 
 
     def test_unreadable_backup(self):
-        self.log.info("A backup that cannot be read: an error, and no wallet.dat")
         node = self.nodes[0]
         unreadable = os.path.join(self.options.tmpdir, "unreadable.bak")
         with open(self.backup, "rb") as f, open(unreadable, "wb") as g:
             g.write(f.read())
-        os.chmod(unreadable, 0)
-        assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot copy the backup", node.restorewallet, "unreadable", unreadable)
-        assert not self.wallet_dir("unreadable").exists()
+        # A mode that denies reading does not stop a node that runs as root, nor one on Windows.
+        if os.name == "nt" or os.geteuid() == 0:
+            self.log.warning("Skipping the backup that cannot be read: it needs a non-root user on a POSIX system")
+        else:
+            self.log.info("A backup that cannot be read: an error, and no wallet.dat")
+            os.chmod(unreadable, 0)
+            assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot copy the backup", node.restorewallet, "unreadable", unreadable)
+            assert not self.wallet_dir("unreadable").exists()
         # Readable again: restored, and marked.
         os.chmod(unreadable, stat.S_IRUSR | stat.S_IWUSR)
         node.restorewallet("unreadable", unreadable)
@@ -139,12 +156,13 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
                 thread.join()
             assert_equal((name, blocked), (name, False))
             assert_equal((name, result.get("error", {}).get("code")), (name, RPC_WALLET_ERROR))
-            # The text is the standard library's: checked where it is known.
+            # The text is the standard library's: checked where it is known ("Operation not
+            # supported" from libc++, "Invalid argument" from libstdc++).
             message = result["error"]["message"]
             assert message.startswith("Unexpected exception: "), message
             if os.name != "nt":
                 assert message.startswith("Unexpected exception: filesystem error"), message
-                assert "Operation not supported" in message, message
+                assert "Operation not supported" in message or "Invalid argument" in message, message
             assert not self.wallet_dir(name).exists()
         if os.name != "nt":
             self.log.info("A symbolic link to a backup is restored")

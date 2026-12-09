@@ -2241,7 +2241,8 @@ statelessly; the wallet's other keys stay stateful.
   and one that cannot be read is an error of the restore ("... cannot copy the backup"), with no
   `wallet.dat` made (`wallet_shrincs_restore.py`). A backup that is not a regular file (a
   directory, a FIFO, a device) is refused before anything is read from it or made, with the error
-  that v32.1 gives for it (`fs::copy_file`: "... Operation not supported ..."); a symbolic link to
+  that v32.1 gives for it (`fs::copy_file`: "... Operation not supported ..." with libc++, "...
+  Invalid argument ..." with libstdc++); a symbolic link to
   a backup is restored (`wallet_shrincs_restore.py` `test_backup_that_is_not_a_file`). A restore
   that loads
   holds the wallet's name as `loadwallet` does, from before it makes its directory or its copy

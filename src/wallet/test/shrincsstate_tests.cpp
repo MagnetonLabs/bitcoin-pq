@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -1810,16 +1811,24 @@ BOOST_AUTO_TEST_CASE(failed_restore_sets_its_status)
     TestUnloadWallet(std::move(source));
     std::vector<bilingual_str> warnings;
 
-    // The copy fails: the wallet's directory cannot be written.
-    const fs::path readonly{GetWalletDir() / "readonly"};
-    fs::create_directories(readonly);
-    fs::permissions(readonly, fs::perms::owner_read | fs::perms::owner_exec);
     DatabaseStatus status{DatabaseStatus::SUCCESS};
     bilingual_str error;
-    BOOST_CHECK(!RestoreWallet(context, backup, "readonly", /*load_on_start=*/std::nullopt, status, error, warnings));
-    fs::permissions(readonly, fs::perms::owner_all);
+#ifndef WIN32
+    // The copy fails: the wallet's directory can be made, but the path of the copy in it is longer
+    // than the system allows. (A directory that the process may not write to would not stop a
+    // process that runs as root.) The directory's path is PATH_MAX - 15 bytes long, and the copy's
+    // name adds 36.
+    const std::string wallet_dir{fs::PathToString(GetWalletDir())};
+    const size_t length{PATH_MAX - 15};
+    BOOST_REQUIRE(wallet_dir.size() + 2 < length);
+    std::string name;
+    while (wallet_dir.size() + 1 + name.size() + 201 < length) name += std::string(200, 'a') + "/";
+    name += std::string(length - wallet_dir.size() - 1 - name.size(), 'a');
+    BOOST_CHECK(!RestoreWallet(context, backup, name, /*load_on_start=*/std::nullopt, status, error, warnings));
     BOOST_CHECK_MESSAGE(error.original.find("cannot copy the backup") != std::string::npos, error.original);
     BOOST_CHECK(status == DatabaseStatus::FAILED_CREATE);
+    BOOST_CHECK(!fs::exists(GetWalletDir() / fs::u8path(name)));
+#endif
 
     // The mark fails: a file with the header and the application id of a wallet database of the
     // network, which SQLite cannot open.
