@@ -563,6 +563,8 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     bool created_parent_dir = false;
     // The marked copy of the backup that this attempt made under a name of its own (see below).
     fs::path marked_copy;
+    // Whether a SHRINCS state file was beside the database before the load.
+    bool state_file_was_there{true};
 
     try {
         if (!fs::exists(backup_file)) {
@@ -641,6 +643,9 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         }
 
         if (load_after_restore) {
+            // The load may write a SHRINCS state file (a restored database with an instance id): a
+            // failed load removes it if it was not there before, so that a retry is not refused.
+            state_file_was_there = fs::exists(ShrincsState::FileFor(wallet_file));
             wallet = LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
         }
     } catch (const std::exception& e) {
@@ -668,6 +673,7 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     // Remove created wallet path only when loading fails
     if (load_after_restore && !wallet) {
         if (wallet_file_copied) remove(wallet_file);
+        if (wallet_file_copied && !state_file_was_there) remove(ShrincsState::FileFor(wallet_file));
         // Clean up the parent directory if we created it during restoration.
         // As we have created it, it must be empty after deleting the wallet file.
         if (created_parent_dir) remove(wallet_path);

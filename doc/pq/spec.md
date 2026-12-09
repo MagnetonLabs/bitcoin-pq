@@ -2214,7 +2214,9 @@ statelessly; the wallet's other keys stay stateful.
   loads; one stopped after it leaves the copy beside the marked wallet; delete it by hand (each
   load of the wallet logs it). A
   `restorewallet` that fails removes only the files it made: its copy (and the journal SQLite
-  may leave beside it), and, as in v32.1, the `wallet.dat` and the directory it made; a removal
+  may leave beside it), a state file that its load wrote (a restored database with an instance
+  id whose rescan then fails, `wallet_shrincs_restore.py`: the same restore can be tried again),
+  and, as in v32.1, the `wallet.dat` and the directory it made; a removal
   that fails is added to its error, after the error that made it fail
   (`shrincsstate_tests_wallet/failed_restore_keeps_what_it_did_not_make`). A restore whose copy
   of the backup or whose mark fails returns `RPC_WALLET_ERROR` ("... cannot copy the backup",

@@ -5,6 +5,10 @@
 """Test restorewallet where pqshrincs can be active, when it fails.
 
 - A restore whose copy of the backup or whose mark fails returns RPC_WALLET_ERROR, every time.
+- A restore that fails after the load wrote a SHRINCS state file (a rescan that reaches pruned
+  blocks) removes that file, so that the same restore can be tried again.
+
+The node prunes by hand (-prune=1, -fastprune) for the last of these, which runs last.
 """
 
 import os
@@ -18,11 +22,13 @@ from test_framework.util import (
 )
 
 RPC_WALLET_ERROR = -4
+PRUNED = "Prune: last wallet synchronisation goes beyond pruned data"
 
 
 class WalletShrincsRestoreTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
+        self.extra_args = [["-prune=1", "-fastprune"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -39,6 +45,7 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         node.get_wallet_rpc("source").backupwallet(self.backup)
         node.unloadwallet("source")
         self.test_error_codes()
+        self.test_late_load_failure()
 
     def test_error_codes(self):
         self.log.info("A restore whose copy or mark fails returns RPC_WALLET_ERROR, each time")
@@ -57,6 +64,23 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         readonly.chmod(stat.S_IRWXU)
         assert_equal(os.listdir(readonly), [])
         assert not self.wallet_dir("fake").exists()
+
+
+    def test_late_load_failure(self):
+        self.log.info("A restore that fails after its load wrote a state file (a rescan into pruned blocks) removes it: the retry fails the same way")
+        node = self.nodes[0]
+        node.createwallet("late")
+        late = node.get_wallet_rpc("late")
+        late.createwalletdescriptor("p2mr", shrincs_stateful=True)
+        backup = os.path.join(self.options.tmpdir, "late.bak")
+        late.backupwallet(backup)
+        node.unloadwallet("late")
+        backup_height = node.getblockcount()
+        self.generate(node, 800)
+        assert node.pruneblockchain(node.getblockcount() - 300) > backup_height
+        for _ in range(2):
+            assert_raises_rpc_error(RPC_WALLET_ERROR, PRUNED, node.restorewallet, "late_restored", backup)
+            assert_equal(sorted(os.listdir(self.wallet_dir("late_restored"))) if self.wallet_dir("late_restored").exists() else None, None)
 
 
 if __name__ == '__main__':
