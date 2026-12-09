@@ -23,6 +23,7 @@
 #include <script/descriptor.h>
 #include <streams.h>
 #include <test/util/logging.h>
+#include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/fs.h>
 #include <util/time.h>
@@ -1891,6 +1892,37 @@ BOOST_AUTO_TEST_CASE(restore_classifies_the_copied_bytes)
     BOOST_REQUIRE_MESSAGE(error.empty(), error.original);
     auto restored{LoadSQLiteWallet("wallet")};
     BOOST_CHECK_EQUAL(restored->ShrincsStatelessOnlyReason().value_or(""), "the wallet was restored from a backup");
+    TestUnloadWallet(std::move(restored));
+}
+
+BOOST_AUTO_TEST_CASE(restore_keeps_a_file_at_the_name_it_draws)
+{
+    // A file already there under the name that a restore draws for its copy is not the
+    // restore's: it is left byte for byte, and the restore draws another name.
+    auto source{CreateSQLiteWallet("source")};
+    const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
+    BOOST_REQUIRE(source->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(source));
+    const fs::path wallet_path{GetWalletDir() / "restored"};
+    fs::create_directories(wallet_path);
+    // The name that the restore draws first, from the same random state.
+    SeedRandomStateForTest(SeedRand::ZEROS);
+    const fs::path taken{wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)))};
+    const std::vector<char> theirs{'t', 'h', 'e', 'i', 'r', 's'};
+    WriteAll(taken, theirs);
+    SeedRandomStateForTest(SeedRand::ZEROS);
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto restored{RestoreWallet(context, backup, "restored", /*load_on_start=*/std::nullopt, status, error, warnings)};
+    BOOST_CHECK(ReadAll(taken) == theirs);
+    BOOST_REQUIRE_MESSAGE(restored, error.original);
+    BOOST_CHECK_EQUAL(restored->ShrincsStatelessOnlyReason().value_or(""), "the wallet was restored from a backup");
+    // No copy of this restore is left beside it.
+    int copies{0};
+    for (const auto& entry : fs::directory_iterator(wallet_path)) copies += fs::PathToString(entry.path().filename()).starts_with("wallet.dat.restore-");
+    BOOST_CHECK_EQUAL(copies, 1);
+    BOOST_REQUIRE(RemoveWallet(context, restored, /*load_on_start=*/std::nullopt));
     TestUnloadWallet(std::move(restored));
 }
 

@@ -81,6 +81,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
@@ -91,6 +92,14 @@
 #include <tuple>
 #include <utility>
 #include <variant>
+
+#include <fcntl.h>
+#ifdef WIN32
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
 
 struct KeyOriginInfo;
 
@@ -511,17 +520,33 @@ struct StagedBackup {
     std::array<unsigned char, 4> app_id{};
 };
 
-/** Copy the file `from` to the new file `to` with its application id zeroed: no call takes the
+/** Create the file `path`, which must not exist (errno is EEXIST if it does), and open it for
+ *  writing. fopen() mode "x" is not used: the C runtime of MinGW does not support it. */
+FILE* CreateNewFile(const fs::path& path)
+{
+#ifdef WIN32
+    const int fd{_wopen(path.wstring().c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE)};
+    if (fd < 0) return nullptr;
+    FILE* file{_fdopen(fd, "wb")};
+    if (!file) _close(fd);
+#else
+    const int fd{open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666)};
+    if (fd < 0) return nullptr;
+    FILE* file{fdopen(fd, "wb")};
+    if (!file) close(fd);
+#endif
+    return file;
+}
+
+/** Copy the file `from` into `out`, a new file, with its application id zeroed: no call takes the
  *  copy for a wallet database (IsSQLiteFile()), and none loads it, at any point until
  *  SetApplicationId() puts it back, also if the process stops before. `from` is read once;
- *  `staged` describes what was read. */
-bool CopyUnrecognized(const fs::path& from, const fs::path& to, StagedBackup& staged)
+ *  `staged` describes what was read. `out` is closed. */
+bool CopyUnrecognized(const fs::path& from, FILE* out, StagedBackup& staged)
 {
     FILE* in{fsbridge::fopen(from, "rb")};
-    if (!in) return false;
-    FILE* out{fsbridge::fopen(to, "wbx")};
-    if (!out) {
-        fclose(in);
+    if (!in) {
+        fclose(out);
         return false;
     }
     std::vector<unsigned char> buffer(1 << 20);
@@ -678,10 +703,22 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
                     throw std::runtime_error("Wallet already loading.");
                 }
             }
-            marked_copy = wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)));
+            // The copy is this attempt's only once it has created it: a file already there under
+            // the name drawn is not touched, and another name is drawn.
+            FILE* out{nullptr};
+            for (int attempt{0}; !out && attempt < 100; ++attempt) {
+                const fs::path candidate{wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)))};
+                out = CreateNewFile(candidate);
+                if (out) {
+                    marked_copy = candidate;
+                } else if (errno != EEXIST) {
+                    break;
+                }
+            }
+            if (!out) throw std::runtime_error("cannot copy the backup");
             // Until the mark is in it, the copy is not a wallet database that any call recognizes.
             StagedBackup staged;
-            if (!CopyUnrecognized(backup_file, marked_copy, staged)) {
+            if (!CopyUnrecognized(backup_file, out, staged)) {
                 throw std::runtime_error("cannot copy the backup");
             }
             if ((IsWalletDatabaseOfNetwork(staged) && !MarkRestoredCopy(marked_copy, options, "the wallet was restored from a backup")) || !SetApplicationId(marked_copy, staged)) {

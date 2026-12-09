@@ -2206,7 +2206,9 @@ statelessly; the wallet's other keys stay stateful.
   both are loaded in the same process. Two stateful holders can sign two messages with one
   one-time key. It needs that setup done by hand; it is not fixed.
 * Where `pqshrincs` can be active, `restorewallet` reads the backup once: it copies it to
-  `wallet.dat.restore-<16 hex digits>` in the wallet's directory with the application id zeroed,
+  `wallet.dat.restore-<16 hex digits>` in the wallet's directory, a file it creates exclusively
+  (a file already there under that name is left as it is and another name is drawn,
+  `shrincsstate_tests_wallet/restore_keeps_a_file_at_the_name_it_draws`), with the application id zeroed,
   and decides on the bytes it copied whether the backup is a wallet database of the network (the
   test of `IsSQLiteFile()`). If it is, it writes the mark ("the wallet was restored from a
   backup") into that copy. It puts the application id back, and gives the copy the name
