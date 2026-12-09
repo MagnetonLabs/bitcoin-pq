@@ -2542,6 +2542,11 @@ util::Result<void> CWallet::MakeShrincsStateful()
 {
     AssertLockHeld(cs_wallet);
     if (const std::optional<std::string> mark{ShrincsStatelessOnlyReason()}) return util::Error{Untranslated(ShrincsStatefulRefusal(*mark))};
+    // A state that is stateless-only already (a conflict found while the wallet is loaded, whose
+    // record may not be written yet) does not take an opt-in.
+    if (m_shrincs_state && m_shrincs_state->GetMode() != ShrincsState::Mode::STATEFUL) {
+        return util::Error{Untranslated(ShrincsStatefulRefusal(m_shrincs_state->StatelessReason()))};
+    }
     if (m_shrincs_state) return {};
     // No state file is made where pqshrincs can never be active (the callers refuse before this).
     if (ShrincsNeverOnThisNetwork()) return util::Error{Untranslated(std::string{SHRINCS_INACTIVE_ERROR})};

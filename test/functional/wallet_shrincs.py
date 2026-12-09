@@ -957,6 +957,43 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal([[index for *_, index in shrincs_signatures(tx_from_hex(h))] for h in signed], [[None], [None]])
         assert_equal(len(self.oracle.reuses), reuses_before)
 
+    def test_opt_in_after_a_conflict(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        self.log.info("Two copies loaded together stop; a later opt-in on one of them, before it is unloaded, is refused")
+        s = Signer(self, node, "optin_conflict_a")
+        self.fund_many(s.w.getnewaddress("", "p2mr"), 2)
+        self.mine()
+        node.unloadwallet("optin_conflict_a")
+        shutil.copytree(s.wallet_dir(), Signer.dir_of(node, "optin_conflict_b"))
+        node.loadwallet("optin_conflict_a")
+        node.loadwallet("optin_conflict_b")
+        b = Signer(self, node, "optin_conflict_b", master=s.master, create=False)
+        assert_equal((self.mode(s), self.mode(b)), ("stateless-only", "stateless-only"))
+        reason = s.w.getwalletinfo()["shrincs_signing"]["reason"]
+        refusal = (f"shrincs_stateful is refused: {reason}. Another wallet may hold the same SHRINCS keys, "
+                   "and two stateful copies would sign two messages with one one-time key")
+        descriptors_before = s.w.listdescriptors()["descriptors"]
+
+        # importdescriptors with shrincs_stateful, of keys new to both wallets.
+        other = Signer(self, node, "optin_conflict_a", create=False)
+        request = [{"desc": d, "timestamp": "now", "range": [0, 1], "shrincs_stateful": True} for d in other.descriptors]
+        res = s.w.importdescriptors(request)
+        assert_equal([r["success"] for r in res], [False, False])
+        assert_equal([r["error"]["message"] for r in res], [refusal, refusal])
+        assert_equal(s.w.listdescriptors()["descriptors"], descriptors_before)
+        # createwalletdescriptor "p2mr" with shrincs_stateful, from a key the wallet makes.
+        xpub = s.w.addhdkey()["xpub"]
+        descriptors_before = s.w.listdescriptors()["descriptors"]
+        assert_raises_rpc_error(-4, refusal, s.w.createwalletdescriptor, "p2mr", hdkey=xpub, shrincs_stateful=True)
+        assert_equal(s.w.listdescriptors()["descriptors"], descriptors_before)
+
+        assert_equal(s.w.getwalletinfo()["shrincs_signing"], {"mode": "stateless-only", "reason": reason})
+        assert_equal(self.sign_only(s, self.coin(s.w), dest, 0.00101), [None])
+        assert_equal(self.mode(b), "stateless-only")
+        node.unloadwallet("optin_conflict_a")
+        node.unloadwallet("optin_conflict_b")
+
     def test_signature_seen_just_before_signing(self):
         self.log.info("A copy's signature reaches this node just before this wallet signs: stateless-only, no reuse")
         dest = self.receiver.getnewaddress("", "p2mr")
@@ -1886,6 +1923,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_state_file_alone_signature_outside_wallet()
         self.test_two_copies_one_node()
         self.test_copies_after_a_conflict()
+        self.test_opt_in_after_a_conflict()
         self.test_signature_seen_just_before_signing()
         self.test_signature_seen_before_each_signing_call()
         self.test_locked_sendall()

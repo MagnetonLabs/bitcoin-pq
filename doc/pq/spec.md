@@ -1737,7 +1737,12 @@ state file beside `wallet.dat`.
   keys, or by a wallet that signs statefully already (several such imports in one call into a
   blank wallet are accepted): a wallet that made or imported SHRINCS keys without it is refused
   with "shrincs_stateful is accepted only by the call that makes the wallet's first SHRINCS
-  keys", even for its own descriptors. Each of these events, where `pqshrincs` can be active
+  keys", even for its own descriptors. A wallet whose state turned stateless-only while it is
+  loaded (another wallet of the process holds the same keys, event 4 of What the wallet
+  guarantees, detects and cannot detect) refuses a later opt-in by either call with
+  "shrincs_stateful is refused: REASON. ...", REASON that of its state, and adds nothing
+  (`wallet_shrincs.py` `test_opt_in_after_a_conflict`); only the later imports of the call whose
+  own opt-in found the other holder are accepted, with its warning. Each of these events, where `pqshrincs` can be active
   (below), records REASON in the wallet database, for good, and makes a stateful state
   stateless-only:
 

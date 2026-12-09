@@ -144,7 +144,8 @@ static int64_t GetImportTimestamp(const UniValue& data, int64_t now)
     throw JSONRPCError(RPC_TYPE_ERROR, "Missing required timestamp field for key");
 }
 
-static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, const int64_t timestamp) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+//! `shrincs_opted_in`: an earlier import of the same call opted in to stateful signing.
+static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, const int64_t timestamp, bool& shrincs_opted_in) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     UniValue warnings(UniValue::VARR);
     UniValue result(UniValue::VOBJ);
@@ -356,8 +357,12 @@ static UniValue ProcessDescriptorImport(CWallet& wallet, const UniValue& data, c
         }
 
         if (shrincs_private) {
-            const util::Result<void> res{shrincs_stateful ? wallet.MakeShrincsStateful() : wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful")};
+            // The later imports of a call whose opt-in found another holder of the same keys (the
+            // state turned stateless-only) are accepted with the same warning: they are that opt-in.
+            const util::Result<void> res{!shrincs_stateful ? wallet.MakeShrincsStatelessOnly("a descriptor with SHRINCS private keys was imported without shrincs_stateful") :
+                                         shrincs_opted_in && wallet.GetShrincsState() ? util::Result<void>{} : wallet.MakeShrincsStateful()};
             if (!res) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(res).original);
+            if (shrincs_stateful) shrincs_opted_in = true;
         }
         // Any other private key may be in another wallet too, and createwalletdescriptor may make
         // SHRINCS keys from it: from now on this wallet signs them statelessly only.
@@ -476,10 +481,11 @@ RPCMethod importdescriptors()
         CHECK_NONFATAL(pwallet->chain().findBlock(pwallet->GetLastBlockHash(), FoundBlock().time(lowest_timestamp).mtpTime(now)));
 
         // Get all timestamps and extract the lowest timestamp
+        bool shrincs_opted_in{false};
         for (const UniValue& request : requests.getValues()) {
             // This throws an error if "timestamp" doesn't exist
             const int64_t timestamp = std::max(GetImportTimestamp(request, now), minimum_timestamp);
-            const UniValue result = ProcessDescriptorImport(*pwallet, request, timestamp);
+            const UniValue result = ProcessDescriptorImport(*pwallet, request, timestamp, shrincs_opted_in);
             response.push_back(result);
 
             if (lowest_timestamp > timestamp ) {
