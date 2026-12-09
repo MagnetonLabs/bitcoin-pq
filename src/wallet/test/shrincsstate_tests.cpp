@@ -30,11 +30,18 @@
 #include <boost/test/unit_test.hpp>
 
 #include <chrono>
+#include <cstdio>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <limits>
+#include <thread>
 #include <vector>
+
+#ifndef WIN32
+#include <sys/stat.h>
+#endif
 
 namespace wallet {
 namespace {
@@ -105,6 +112,20 @@ uint64_t ReserveIndex(ShrincsState& state, const ShrincsPubKey& key, uint32_t me
     return *index;
 }
 
+//! Run `call`; a call that has not returned after 30 seconds (an open that waits for the other
+//! end of a FIFO) fails the test, which cannot go on while the call holds the state.
+void ExpectReturns(const std::function<void()>& call)
+{
+    std::promise<void> done;
+    std::future<void> returned{done.get_future()};
+    std::thread thread{[&] { call(); done.set_value(); }};
+    if (returned.wait_for(std::chrono::seconds{30}) != std::future_status::ready) {
+        std::fputs("The call did not return within 30 seconds\n", stderr);
+        std::abort();
+    }
+    thread.join();
+}
+
 struct ShrincsStateSetup : public BasicTestingSetup {
     fs::path dir{m_path_root / "shrincs"};
     fs::path file{ShrincsState::FileFor(dir / "wallet.dat")};
@@ -127,6 +148,24 @@ struct ShrincsStateSetup : public BasicTestingSetup {
         auto state{ShrincsState::Load(file, instance_id)};
         BOOST_REQUIRE(state);
         return std::move(*state);
+    }
+    fs::path Temp() const
+    {
+        fs::path tmp{file};
+        tmp += ".new";
+        return tmp;
+    }
+    //! Something at the temporary name that a write cannot remove, so that the write fails: a
+    //! directory with a file in it.
+    void BlockTemp() const
+    {
+        fs::create_directories(Temp());
+        WriteAll(Temp() / "x", {'x'});
+    }
+    void UnblockTemp() const
+    {
+        fs::remove(Temp() / "x");
+        fs::remove(Temp());
     }
 };
 } // namespace
@@ -699,14 +738,12 @@ BOOST_AUTO_TEST_CASE(failed_write_then_reload)
     // signature was made with it.
     auto state{Fresh()};
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
-    fs::path tmp{file};
-    tmp += ".new";
-    fs::create_directories(tmp);
+    BlockTemp();
     std::optional<uint64_t> index;
     BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
     BOOST_CHECK(state->NextIndex(Key(1)) == 2U);
-    fs::remove(tmp);
+    UnblockTemp();
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
     // After a later write that succeeds, the reload has it as used too.
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
@@ -790,16 +827,14 @@ BOOST_AUTO_TEST_CASE(failed_switch_at_largest_generation_does_not_wrap)
     // A switch to stateless-only at the last stateful generation whose file write fails, then its
     // retry: the generation reaches the largest and stays there; it never wraps to 0.
     constexpr uint64_t MAX{std::numeric_limits<uint64_t>::max()};
-    fs::path tmp{file};
-    tmp += ".new";
     WriteStateFile(file, id, MAX - 2, ShrincsState::Mode::STATEFUL, "");
     auto state{Reload(id)};
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
     BOOST_REQUIRE_EQUAL(state->Generation(), MAX - 1);
-    fs::create_directories(tmp);
+    BlockTemp();
     state->SetStatelessOnly("imported");
     BOOST_CHECK_EQUAL(state->Generation(), MAX);
-    fs::remove(tmp);
+    UnblockTemp();
     BOOST_CHECK(state->SetStatelessOnly("imported"));
     BOOST_CHECK_EQUAL(state->Generation(), MAX);
     BOOST_CHECK(state->SetStatelessOnly("imported"));
@@ -808,24 +843,109 @@ BOOST_AUTO_TEST_CASE(failed_switch_at_largest_generation_does_not_wrap)
     BOOST_CHECK_EQUAL(Reload(id)->Generation(), MAX);
 }
 
-BOOST_AUTO_TEST_CASE(flush_that_does_not_happen_fails)
+BOOST_AUTO_TEST_CASE(temporary_name_planted_as_a_link)
 {
 #ifndef WIN32
-    // A temporary file that cannot be flushed to a disk (a device: EINVAL from fdatasync on Linux,
-    // ENOTSUP from F_FULLFSYNC on macOS): the write fails, and no one-time key is given.
+    // Someone who can write into the wallet's directory, and nowhere else, puts a link at the
+    // temporary name: to another wallet's database, or to a device. The write removes the link
+    // (not what it points to) and makes a new file of its own; the target is left as it was.
     auto state{Fresh()};
-    fs::path tmp{file};
-    tmp += ".new";
-    fs::create_symlink(fs::u8path("/dev/null"), tmp);
+    const fs::path other{dir / "other_wallet.dat"};
+    const std::vector<char> other_bytes{'S', 'Q', 'L', 'i', 't', 'e', ' ', 'f', 'o', 'r', 'm', 'a', 't', ' ', '3'};
+    WriteAll(other, other_bytes);
+    fs::create_symlink(other, Temp());
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
+    BOOST_CHECK(ReadAll(other) == other_bytes);
+    BOOST_CHECK(fs::symlink_status(file).type() == fs::file_type::regular);
+    BOOST_CHECK(fs::symlink_status(Temp()).type() == fs::file_type::not_found);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
+    // A link to a device, which cannot be flushed, is removed the same way.
+    fs::create_symlink(fs::u8path("/dev/null"), Temp());
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+    BOOST_CHECK(fs::symlink_status(file).type() == fs::file_type::regular);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 2U);
+    // A dangling link too.
+    fs::create_symlink(dir / "nothing_here", Temp());
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
+    BOOST_CHECK(!fs::exists(dir / "nothing_here"));
+#endif
+}
+
+BOOST_AUTO_TEST_CASE(temporary_name_that_cannot_be_made_is_a_failed_write)
+{
+    // Something at the temporary name that the write cannot remove (a directory with a file in
+    // it): the file is not made, the write fails, and what is there is not this write's to delete.
+    auto state{Fresh()};
+    fs::create_directories(Temp());
+    WriteAll(Temp() / "kept", {'k'});
     std::optional<uint64_t> index;
     BOOST_CHECK(!state->Reserve(Key(1), Message(1), std::nullopt, index));
     BOOST_CHECK(!index);
-    // The state file is the one of before.
-    BOOST_CHECK(fs::is_regular_file(fs::symlink_status(file)));
+    BOOST_CHECK(ReadAll(Temp() / "kept") == std::vector<char>{'k'});
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 0U);
-    fs::remove(tmp);
-    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 2), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(fifo_at_the_temporary_name)
+{
+#ifndef WIN32
+    // Opening a FIFO waits for its other end. One at the temporary name is removed like any
+    // other leftover, and the write goes on with a new file.
+    auto state{Fresh()};
+    BOOST_REQUIRE_EQUAL(mkfifo(Temp().c_str(), 0600), 0);
+    bool reserved{false};
+    std::optional<uint64_t> index;
+    ExpectReturns([&] { reserved = state->Reserve(Key(1), Message(1), std::nullopt, index); });
+    BOOST_CHECK(reserved);
+    BOOST_CHECK(index == 0U);
+    BOOST_CHECK(fs::symlink_status(file).type() == fs::file_type::regular);
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 1U);
 #endif
+}
+
+BOOST_AUTO_TEST_CASE(state_file_that_is_not_a_regular_file)
+{
+#ifndef WIN32
+    // A state file that is not a regular file is not opened: it counts as one that cannot be
+    // read, and the load returns, stateless-only, as for a damaged file.
+    // A FIFO, whose open would wait for a writer:
+    BOOST_REQUIRE_EQUAL(mkfifo(file.c_str(), 0600), 0);
+    std::optional<util::Result<std::unique_ptr<ShrincsState>>> loaded;
+    ExpectReturns([&] { loaded.emplace(ShrincsState::Load(file, id)); });
+    BOOST_REQUIRE(loaded && *loaded);
+    BOOST_CHECK((**loaded)->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL((**loaded)->StatelessReason(), "the SHRINCS state file cannot be read");
+    BOOST_CHECK(fs::symlink_status(file).type() == fs::file_type::regular);
+    loaded.reset();
+    fs::remove(file);
+
+    // A link to a state file of this wallet that is valid: not followed. The link is replaced by
+    // the stateless-only file; the file it pointed to is left as it was.
+    const fs::path elsewhere{dir / "elsewhere.shrincs"};
+    WriteStateFile(elsewhere, id, 1, ShrincsState::Mode::STATEFUL, "");
+    const std::vector<char> elsewhere_bytes{ReadAll(elsewhere)};
+    fs::create_symlink(elsewhere, file);
+    auto linked{Reload(id)};
+    BOOST_CHECK(linked->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
+    BOOST_CHECK_EQUAL(linked->StatelessReason(), "the SHRINCS state file cannot be read");
+    BOOST_CHECK(ReadAll(elsewhere) == elsewhere_bytes);
+    BOOST_CHECK(fs::symlink_status(file).type() == fs::file_type::regular);
+    linked.reset();
+    fs::remove(file);
+
+    // A dangling link: there is something at the name, which cannot be read.
+    fs::create_symlink(dir / "nothing_here", file);
+    BOOST_CHECK_EQUAL(Reload(id)->StatelessReason(), "the SHRINCS state file cannot be read");
+    BOOST_CHECK(!fs::exists(dir / "nothing_here"));
+    fs::remove(file);
+#endif
+    // A directory with a file in it: not opened; the stateless-only file cannot be put in its
+    // place, so the load returns an error, and the directory is left as it was.
+    fs::create_directories(file);
+    WriteAll(file / "kept", {'k'});
+    std::optional<util::Result<std::unique_ptr<ShrincsState>>> refused;
+    ExpectReturns([&] { refused.emplace(ShrincsState::Load(file, id)); });
+    BOOST_CHECK(refused && !*refused);
+    BOOST_CHECK(ReadAll(file / "kept") == std::vector<char>{'k'});
 }
 
 BOOST_AUTO_TEST_CASE(generation_against_the_database)
@@ -961,25 +1081,21 @@ BOOST_AUTO_TEST_CASE(failed_stateless_switch_without_record)
 {
     // A state without a generation record (as one whose record cannot be read): a switch whose
     // file write fails is a failure, logged, and is written once the storage recovers.
-    fs::path tmp{file};
-    tmp += ".new";
     auto state{Fresh()};
-    fs::create_directories(tmp);
+    BlockTemp();
     {
         ASSERT_DEBUG_LOG("neither the wallet database nor the state file records");
         BOOST_CHECK(!state->SetStatelessOnly("imported"));
     }
     BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
     BOOST_CHECK(ShrincsState::Load(file, id).value()->GetMode() == ShrincsState::Mode::STATEFUL);
-    fs::remove(tmp);
+    UnblockTemp();
     BOOST_CHECK(state->SetStatelessOnly("imported"));
     BOOST_CHECK(ShrincsState::Load(file, id).value()->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
 }
 
 BOOST_AUTO_TEST_CASE(failed_stateless_switch_is_retried)
 {
-    fs::path tmp{file};
-    tmp += ".new";
     uint64_t database_generation{0};
     bool record_ok{true};
     // A stateful state that has signed once; then a switch to stateless-only of which both writes
@@ -997,14 +1113,14 @@ BOOST_AUTO_TEST_CASE(failed_stateless_switch_is_retried)
         });
         ReserveIndex(*state, Key(1), 1);
         record_ok = false;
-        fs::create_directories(tmp);
+        BlockTemp();
         BOOST_CHECK(!state->SetStatelessOnly("imported"));
         BOOST_CHECK(state->GetMode() == ShrincsState::Mode::STATELESS_ONLY);
         BOOST_CHECK(ShrincsState::Load(file, id, database_generation).value()->GetMode() == ShrincsState::Mode::STATEFUL);
         return state;
     }};
     const auto recover{[&]() {
-        fs::remove(tmp);
+        UnblockTemp();
         record_ok = true;
     }};
     const auto reloads_stateless{[&]() {

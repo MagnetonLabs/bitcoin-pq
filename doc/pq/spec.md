@@ -1938,8 +1938,10 @@ an input is that of the payment less 214), not measured on their own.
 
 The wallet keeps a state file beside `wallet.dat` (`wallet.dat.shrincs`) with the next one-time
 key of each SHRINCS key that has signed, and a generation number that rises with every write of
-that file. Before each stateful signature it writes the new state file to a temporary file,
-flushes it, renames it over the state file and flushes the directory, then records the generation
+that file. Before each stateful signature it writes the new state file to a temporary file
+(`wallet.dat.shrincs.new`: whatever is at that name is removed first, a link and not what it leads
+to, and the file is made new, never opened through a link nor as a FIFO; if it cannot be made, the
+write fails), flushes it, renames it over the state file and flushes the directory, then records the generation
 in `wallet.dat`, and only then signs; every other write of the state file is recorded in
 `wallet.dat` the same way, a switch to stateless-only before the file is written (item 7 above).
 The first write, at the opt-in, is recorded too (generation 1) before the opt-in succeeds
@@ -2001,7 +2003,8 @@ sign two messages.
 | **An import with `shrincs_stateful` whose descriptor holds the master key of another wallet** | **Not detectable** | the Limit of Wallet: SHRINCS keys | not tested |
 | **Another holder's signatures outside the scope of Known limits** | **Not detectable** | | not tested |
 | **A power cut, an operating-system crash, a disk that ignores flushes** | **Not detectable** if the disk ignores flushes; not tested otherwise | Known limits | none |
-| **Someone who can write files but has no passphrase puts back both the state file and `wallet.dat`** | **Not detectable**: neither file is authenticated by the wallet passphrase | both files never go back | not tested (the mechanism of the rollback rows) |
+| **Someone who can write files but has no passphrase puts back both the state file and `wallet.dat`, or writes a state file of their own** | **Not detectable**: neither file is authenticated by the wallet passphrase, and the state file's checksum is not keyed: a forged state file with lower next one-time keys and a correct checksum, at the recorded generation or above it, loads stateful, and its one-time keys sign again | both files never go back; no one writes the state file but the wallet | not tested (the mechanism of the rollback rows) |
+| Someone who can write only into this wallet's directory puts a link at the temporary file's name (to another wallet's `wallet.dat` or state file), or a link, a FIFO or a directory at the state file's name | **Guaranteed**: no file outside this wallet's own two names is written, and no load or signature waits on a FIFO | the temporary file is made new, never through a link; a state file that is not a regular file is not opened | `shrincsstate_tests/temporary_name_planted_as_a_link` (the target byte for byte as before), `fifo_at_the_temporary_name`, `state_file_that_is_not_a_regular_file`, `temporary_name_that_cannot_be_made_is_a_failed_write` |
 
 A one-time key that signed two messages costs its coins: anyone who sees the two signatures can
 forge a third. Counted, not run (signature-comparison.md, SHRINCS): a forger needs a median of
@@ -2017,7 +2020,9 @@ Every event that makes a wallet stateless-only:
    had a stateful state ("shrincs_stateful was not set when the wallet made its first SHRINCS
    keys").
 3. At load: the state file is missing ("the SHRINCS state file is missing"), cannot be read ("the
-   SHRINCS state file cannot be read"), is of another wallet instance, is there while the database
+   SHRINCS state file cannot be read"; so is anything at that name that is not a regular file: a
+   link, also one that leads nowhere, a FIFO or a device, none of which is opened; a directory
+   there makes the load fail, as the stateless-only file cannot replace it), is of another wallet instance, is there while the database
    has no instance id, or is older than the database ("the SHRINCS state file is older than the
    wallet database (generation <n>, the database has <m>)"); or the generation of a newer state
    file cannot be recorded in the database.
@@ -2150,9 +2155,9 @@ statelessly; the wallet's other keys stay stateful.
   flushed. No test detects the loss of these flushes. A flush that the file system refuses or
   does not support (also `EINVAL`, and any error of `F_FULLFSYNC`, for the state file and for its
   directory) fails the write, so no one-time key signs: on such a file system a stateful
-  signature fails like any other failed write, and only a stateless one can be made
-  (`shrincsstate_tests/flush_that_does_not_happen_fails`, a temporary file that is a
-  link to `/dev/null`; a directory flush that fails cannot be brought about in a test).
+  signature fails like any other failed write, and only a stateless one can be made (by reading
+  the code: a flush that fails cannot be brought about in a test, now that the temporary file is
+  never opened through a link, such as one to `/dev/null`).
 * The wallet notices another holder's SHRINCS signature only for keys it has already derived,
   only at one-time keys at or above its own next, and only for a witness of exactly three items
   (no annex). A signature outside these is never checked again later.

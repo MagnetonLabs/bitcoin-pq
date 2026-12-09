@@ -14,6 +14,7 @@
 #include <util/fs_helpers.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+#include <util/syserror.h>
 #include <util/translation.h>
 
 #include <condition_variable>
@@ -22,8 +23,11 @@
 #include <set>
 #include <vector>
 
-#ifndef WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
+#ifdef WIN32
+#include <io.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -63,10 +67,58 @@ uint64_t FileSize(size_t keys, const std::string& reason)
     return 4 + 1 + 32 + 8 + 1 + GetSizeOfCompactSize(reason.size()) + reason.size() + GetSizeOfCompactSize(keys) + uint64_t{keys} * (ShrincsPubKey::SIZE + 8) + 32;
 }
 
-//! The contents of a file, or nothing if it is missing, cannot be read, or is not a whole state.
+//! Whether anything is at `path`, also a link that leads nowhere (which fs::exists() follows).
+bool Present(const fs::path& path)
+{
+    std::error_code ec;
+    return fs::symlink_status(path, ec).type() != fs::file_type::not_found;
+}
+
+/** `file` opened for reading if it is a regular file. Anything else at that name (a link, a FIFO,
+ *  a directory, a device) is not opened: the open of a FIFO waits for a writer, and a link may
+ *  lead to a file of another wallet. */
+FILE* OpenRegular(const fs::path& file)
+{
+    std::error_code ec;
+    if (fs::symlink_status(file, ec).type() != fs::file_type::regular) return nullptr;
+#ifdef WIN32
+    return fsbridge::fopen(file, "rb");
+#else
+    // The name may be replaced between the check and the open: the open neither follows a link nor
+    // waits, and what it opened is checked again.
+    const int fd{open(file.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)};
+    if (fd == -1) return nullptr;
+    struct stat st;
+    FILE* f{fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : nullptr};
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
+/** `path` made as a new file and opened for writing. Fails if anything is at that name, also a
+ *  link (which is not followed) or a FIFO. (Not fopen() mode "x", which the C runtime of the
+ *  MinGW build does not have; see IsDirWritable().) */
+FILE* CreateNew(const fs::path& path)
+{
+#ifdef WIN32
+    const int fd{_wopen(path.wstring().c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE)};
+    if (fd == -1) return nullptr;
+    FILE* f{_fdopen(fd, "wb")};
+    if (!f) _close(fd);
+#else
+    const int fd{open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666)};
+    if (fd == -1) return nullptr;
+    FILE* f{fdopen(fd, "wb")};
+    if (!f) close(fd);
+#endif
+    return f;
+}
+
+//! The contents of a file, or nothing if it is missing, cannot be read, is not a regular file, or
+//! is not a whole state.
 std::optional<FileContents> Read(const fs::path& file)
 {
-    FILE* f{fsbridge::fopen(file, "rb")};
+    FILE* f{OpenRegular(file)};
     if (!f) return std::nullopt;
     std::vector<unsigned char> bytes;
     unsigned char buf[4096];
@@ -163,14 +215,24 @@ bool WriteTemp(const fs::path& file, const FileContents& contents)
         LogError("SHRINCS state: the state would take %u bytes, more than the %u that are read back", bytes.size(), MAX_FILE_SIZE);
         return false;
     }
-    FILE* f{fsbridge::fopen(tmp, "wb")};
+    // The temporary file is this wallet's by its name: whatever is there is a leftover, and goes
+    // first (a link is removed, not what it leads to). The file is then made new, so that the
+    // write never goes through a link that someone put at that name into another file, of this
+    // wallet or another, and never waits on a FIFO. Something that cannot be removed (a directory
+    // with files in it) makes the create fail, and is left: it is not this write's.
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    FILE* f{CreateNew(tmp)};
     if (!f) {
-        LogError("SHRINCS state: cannot open %s: %s", fs::PathToString(tmp), SysErrorString(errno));
+        LogError("SHRINCS state: cannot create %s: %s", fs::PathToString(tmp), SysErrorString(errno));
         return false;
     }
     const bool written{fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && StrictFileCommit(f)};
+    const int error{errno};
     if (fclose(f) != 0 || !written) {
-        LogError("SHRINCS state: cannot write %s", fs::PathToString(tmp));
+        LogError("SHRINCS state: cannot write %s: %s", fs::PathToString(tmp), SysErrorString(written ? errno : error));
+        // This call made the file: it removes it.
+        fs::remove(tmp, ec);
         return false;
     }
     return true;
@@ -180,7 +242,7 @@ bool WriteTemp(const fs::path& file, const FileContents& contents)
 bool CommitTemp(const fs::path& file)
 {
     if (!RenameOver(TempFile(file), file)) {
-        LogError("SHRINCS state: cannot rename %s to %s", fs::PathToString(TempFile(file)), fs::PathToString(file));
+        LogError("SHRINCS state: cannot rename %s to %s: %s", fs::PathToString(TempFile(file)), fs::PathToString(file), SysErrorString(errno));
         return false;
     }
     if (!DirectoryFullCommit(file.parent_path())) {
@@ -442,7 +504,7 @@ fs::path ShrincsState::FileFor(const fs::path& database_file)
 
 util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path& file, const uint256& instance_id, std::function<bool(uint64_t)> record)
 {
-    if (fs::exists(file)) {
+    if (Present(file)) {
         return util::Error{Untranslated(strprintf("The SHRINCS state file %s exists already", fs::PathToString(file)))};
     }
     const FileContents contents{.instance_id = instance_id, .generation = 1};
@@ -464,7 +526,8 @@ util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Create(const fs::path&
 util::Result<std::unique_ptr<ShrincsState>> ShrincsState::Load(const fs::path& file, const std::optional<uint256>& instance_id, uint64_t database_generation, const std::optional<std::string>& distrust)
 {
     const uint256 id{instance_id.value_or(uint256{})};
-    const bool exists{fs::exists(file)};
+    // A link that leads nowhere is something at that name too; it cannot be read.
+    const bool exists{Present(file)};
     const std::optional<FileContents> contents{exists ? Read(file) : std::nullopt};
     std::string reason;
     if (!exists) {
