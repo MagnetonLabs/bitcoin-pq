@@ -252,6 +252,8 @@ bool CWallet::ShrincsCoinTakesOneTimeKey(const COutPoint& outpoint, const std::o
     // Another party can pay this wallet's address many outputs in one transaction and replace it,
     // or leave it unconfirmed: none of them is a coin of the wallet, and each would use a one-time key.
     if (!CachedTxIsTrusted(*this, *prev, trusted_parents)) return false;
+    // Coin selection does not select a coinbase output before it is mature.
+    if (IsTxImmatureCoinBase(*prev)) return false;
     const auto [first, last]{mapTxSpends.equal_range(outpoint)};
     for (auto it{first}; it != last; ++it) {
         if (signing && it->second == *signing) continue;

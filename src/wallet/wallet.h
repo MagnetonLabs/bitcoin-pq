@@ -762,7 +762,7 @@ public:
     /** Whether an input spending `outpoint` may take a one-time key: the output is a coin that the
      *  wallet could select as safe now. Its transaction is confirmed in the active chain, or is in
      *  the mempool and trusted (CachedTxIsTrusted), so it is not conflicted, abandoned or
-     *  replaced; and no confirmed transaction other than `signing` spends the output. A spend that
+     *  replaced; it is not a coinbase output that is immature; and no confirmed transaction other than `signing` spends the output. A spend that
      *  is only in the mempool can still be replaced (bumpfee) and does not count.
      *  `trusted_parents` is the cache of CachedTxIsTrusted. */
     bool ShrincsCoinTakesOneTimeKey(const COutPoint& outpoint, const std::optional<Txid>& signing, std::set<Txid>& trusted_parents) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

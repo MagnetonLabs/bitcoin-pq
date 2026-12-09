@@ -10,10 +10,14 @@ sized as part of one transaction, the preset coin first, also when the caller gi
 the preset coin. The fee then covers the signed transaction: send, walletcreatefundedpsbt and a
 bumpfee that has to add a coin succeed, pay at least their fee rate, and use one one-time key per
 input.
+
+A coinbase output that is not mature yet is not a coin the wallet could select: it takes no
+one-time key, is signed statelessly and sized so. Once mature it takes one.
 """
 
 from decimal import Decimal
 
+from test_framework.blocktools import COINBASE_MATURITY
 from test_framework.messages import COIN, tx_from_hex
 from test_framework.script import OP_CHECKSHRINCS
 from test_framework.shrincs import wallet_one_time_index, wallet_signature_size
@@ -202,6 +206,41 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         # The transaction that it replaces used the first one-time key.
         self.check_signed(w.gettransaction(res["txid"])["hex"], round(res["fee"] * COIN), 3 * FEE_RATE, first_key=1)
 
+    def test_immature_coinbase(self):
+        self.log.info("an immature coinbase output takes no one-time key; once mature it takes one")
+        node = self.nodes[0]
+        w = self.stateful_wallet("coinbase")
+        address = w.getnewaddress("", "p2mr")
+        block = self.generatetoaddress(node, 1, address)[0]
+        txid = node.getblock(block)["tx"][0]
+        cb = node.getrawtransaction(txid, True, block)
+        coin = {"txid": txid, "vout": next(o["n"] for o in cb["vout"] if o["scriptPubKey"].get("address") == address)}
+        value = cb["vout"][coin["vout"]]["value"]
+        assert not [u for u in w.listunspent(0) if u["txid"] == txid]
+
+        def signed_psbt():
+            psbt = node.converttopsbt(node.createrawtransaction([coin], {self.dest: value - Decimal("0.001")}))
+            processed = w.walletprocesspsbt(psbt)
+            assert processed["complete"]
+            ((sig, leaf, _),) = [wit.scriptWitness.stack for wit in tx_from_hex(processed["hex"]).wit.vtxinwit]
+            assert_equal(leaf[-1], OP_CHECKSHRINCS)
+            return sig
+
+        sig = signed_psbt()
+        assert_equal((wallet_one_time_index(sig), len(sig)), (None, wallet_signature_size(None)))
+        # A transaction funded and signed in one call is sized for the stateless signature it gets.
+        res = w.send({self.dest: Decimal("1")}, fee_rate=FEE_RATE, inputs=[coin], add_to_wallet=False)
+        tx = tx_from_hex(res["hex"])
+        (sig,) = [wit.scriptWitness.stack[0] for wit in tx.wit.vtxinwit]
+        assert_equal(wallet_one_time_index(sig), None)
+        fee = round(value * COIN) - sum(o.nValue for o in tx.vout)
+        assert_greater_than_or_equal(fee, FEE_RATE * tx.get_vsize())
+
+        self.generate(node, COINBASE_MATURITY)
+        assert [u for u in w.listunspent(0) if u["txid"] == txid]
+        sig = signed_psbt()
+        assert_equal((wallet_one_time_index(sig), len(sig)), (0, wallet_signature_size(0)))
+
     def run_test(self):
         node = self.nodes[0]
         node.createwallet("miner")
@@ -220,6 +259,7 @@ class WalletShrincsSameKeyTest(BitcoinTestFramework):
         self.test_walletcreatefundedpsbt()
         self.test_bumpfee()
         self.test_three_coins_and_two_keys()
+        self.test_immature_coinbase()
 
 
 if __name__ == '__main__':
