@@ -42,6 +42,11 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, con
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control);
 //! The refusal when a signed transaction with SHRINCS inputs is larger than its fee was set for.
 extern const char* const SHRINCS_SIGNED_TOO_LARGE;
+//! The same refusal when the last write of the wallet's SHRINCS state failed, so that an input was
+//! signed statelessly.
+extern const char* const SHRINCS_STATE_NOT_WRITTEN;
+//! SHRINCS_STATE_NOT_WRITTEN if the last write of `wallet`'s SHRINCS state failed, else SHRINCS_SIGNED_TOO_LARGE.
+const char* ShrincsSignedTooLarge(const CWallet& wallet);
 struct TxSize {
     int64_t vsize{-1};
     int64_t weight{-1};

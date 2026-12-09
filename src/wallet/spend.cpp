@@ -131,6 +131,13 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, 
 }
 
 const char* const SHRINCS_SIGNED_TOO_LARGE{"The signed transaction is larger than its fee was set for (for example, a SHRINCS key of this wallet turned stateless-only between funding and signing). Nothing was sent; make the transaction again"};
+const char* const SHRINCS_STATE_NOT_WRITTEN{"The SHRINCS state file could not be written (the log names the file and the error), so an input was signed with the stateless path, and the signed transaction is larger than its fee was set for. Nothing was sent; make the state file writable (disk space, the permissions of the wallet directory, or what is at the name of its temporary file) and make the transaction again"};
+
+const char* ShrincsSignedTooLarge(const CWallet& wallet)
+{
+    const ShrincsState* state{WITH_LOCK(wallet.cs_wallet, return wallet.GetShrincsState())};
+    return state && state->LastWriteFailed() ? SHRINCS_STATE_NOT_WRITTEN : SHRINCS_SIGNED_TOO_LARGE;
+}
 
 ShrincsSigSizer MakeShrincsSigSizer(const CWallet& wallet, const CCoinControl* coin_control)
 {
@@ -1664,7 +1671,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         // the one of the funding, not one computed again now: a state that turned stateless-only
         // since then (another wallet with the same keys) would be in both.
         if (res->fee_vsize < 0 || GetVirtualTransactionSize(CTransaction(mtx)) > res->fee_vsize) {
-            return util::Error{Untranslated(SHRINCS_SIGNED_TOO_LARGE)};
+            return util::Error{Untranslated(ShrincsSignedTooLarge(wallet))};
         }
         CreatedTransactionResult signed_res(MakeTransactionRef(std::move(mtx)), res->fee, res->change_pos, res->fee_reason);
         signed_res.fee_vsize = res->fee_vsize;

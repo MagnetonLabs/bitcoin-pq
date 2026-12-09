@@ -103,6 +103,10 @@ public:
 
     Mode GetMode() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     std::string StatelessReason() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** The writes of a one-time key that failed in this process (each input it was for was signed
+     *  statelessly, or refused under a limit), and whether the last such write failed. */
+    uint64_t WriteFailures() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    bool LastWriteFailed() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     const uint256& InstanceId() const { return m_instance_id; }
     //! The generation of the last write.
     uint64_t Generation() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
@@ -200,6 +204,8 @@ private:
     std::string m_reason GUARDED_BY(m_mutex);
     //! The switch to stateless-only is not yet in both the database record and the state file.
     bool m_stateless_pending GUARDED_BY(m_mutex){false};
+    uint64_t m_write_failures GUARDED_BY(m_mutex){0};
+    bool m_last_write_failed GUARDED_BY(m_mutex){false};
     std::map<ShrincsPubKey, uint64_t> m_next GUARDED_BY(m_mutex);
     //! The one-time key each (key, message) was signed with in this process: signing the same
     //! message again with the same one-time key gives the same signature, and uses no other key.
@@ -234,6 +240,8 @@ private:
     ShrincsState& m_state;
     const Txid m_txid;
     const std::map<COutPoint, std::set<ShrincsPubKey>> m_own;
+    //! A write of a one-time key failed in this call: the later inputs are signed statelessly.
+    bool m_write_failed{false};
 };
 
 } // namespace wallet

@@ -722,13 +722,20 @@ BOOST_AUTO_TEST_CASE(write_failure_gives_no_key)
     // The directory holds the state file only: without it, the next write fails.
     fs::remove(file);
     fs::remove(dir);
+    // The input is signed statelessly in the same call: no one-time key is used, so nothing has to
+    // be on the disk. A limit, which asks for a one-time key, is refused.
     std::optional<uint64_t> index;
-    BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(state->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
-    // The one-time key that was not written is not given out later either.
+    BOOST_CHECK(state->LastWriteFailed());
+    BOOST_CHECK(!state->Reserve(Key(1), Message(4), uint64_t{SHRINCS_ONE_TIME_KEYS}, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK_EQUAL(state->WriteFailures(), 2U);
+    // The one-time keys that were not written are not given out later either.
     fs::create_directories(dir);
-    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 2U);
-    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 3U);
+    BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 3), 3U);
+    BOOST_CHECK(!state->LastWriteFailed());
+    BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 4U);
 }
 
 BOOST_AUTO_TEST_CASE(failed_write_then_reload)
@@ -740,7 +747,7 @@ BOOST_AUTO_TEST_CASE(failed_write_then_reload)
     BOOST_CHECK_EQUAL(ReserveIndex(*state, Key(1), 1), 0U);
     BlockTemp();
     std::optional<uint64_t> index;
-    BOOST_CHECK(!state->Reserve(Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(state->Reserve(Key(1), Message(2), std::nullopt, index));
     BOOST_CHECK(!index);
     BOOST_CHECK(state->NextIndex(Key(1)) == 2U);
     UnblockTemp();
@@ -879,10 +886,38 @@ BOOST_AUTO_TEST_CASE(temporary_name_that_cannot_be_made_is_a_failed_write)
     fs::create_directories(Temp());
     WriteAll(Temp() / "kept", {'k'});
     std::optional<uint64_t> index;
-    BOOST_CHECK(!state->Reserve(Key(1), Message(1), std::nullopt, index));
+    BOOST_CHECK(state->Reserve(Key(1), Message(1), std::nullopt, index));
     BOOST_CHECK(!index);
     BOOST_CHECK(ReadAll(Temp() / "kept") == std::vector<char>{'k'});
     BOOST_CHECK(Reload(id)->NextIndex(Key(1)) == 0U);
+}
+
+BOOST_AUTO_TEST_CASE(failed_write_once_per_call)
+{
+    // A write that fails in a signing call: that input and every later one of the call are signed
+    // statelessly, and the call tries the write once (one failure, one log line, one key counted).
+    auto state{Fresh()};
+    const Txid txid{Txid::FromUint256(m_rng.rand256())};
+    const COutPoint first{txid, 0};
+    const COutPoint second{txid, 1};
+    ShrincsTxKeeper keeper{*state, txid, {{first, {Key(1)}}, {second, {Key(1)}}}};
+    BlockTemp();
+    std::optional<uint64_t> index;
+    {
+        ASSERT_DEBUG_LOG("this input is signed with the stateless path");
+        BOOST_CHECK(keeper.ReserveForInput(first, Key(1), Message(1), std::nullopt, index));
+    }
+    BOOST_CHECK(!index);
+    BOOST_CHECK(keeper.ReserveForInput(second, Key(1), Message(1), std::nullopt, index));
+    BOOST_CHECK(!index);
+    BOOST_CHECK_EQUAL(state->WriteFailures(), 1U);
+    BOOST_CHECK(state->NextIndex(Key(1)) == 1U);
+    // The next call tries again, and takes the key after the one counted.
+    UnblockTemp();
+    ShrincsTxKeeper next_call{*state, Txid::FromUint256(m_rng.rand256()), {{first, {Key(1)}}}};
+    BOOST_CHECK(next_call.ReserveForInput(first, Key(1), Message(2), std::nullopt, index));
+    BOOST_CHECK(index == 1U);
+    BOOST_CHECK(!state->LastWriteFailed());
 }
 
 BOOST_AUTO_TEST_CASE(fifo_at_the_temporary_name)
@@ -980,10 +1015,11 @@ BOOST_AUTO_TEST_CASE(generation_against_the_database)
         BOOST_CHECK((*ahead)->GetMode() == ShrincsState::Mode::STATEFUL);
     }
 
-    // A record that cannot be committed: no one-time key is given, and the key counts as used.
+    // A record that cannot be committed: no one-time key is given (the input is signed
+    // statelessly), and the key counts as used.
     record_ok = false;
     std::optional<uint64_t> index;
-    BOOST_CHECK(!state->Reserve(Key(1), Message(3), std::nullopt, index));
+    BOOST_CHECK(state->Reserve(Key(1), Message(3), std::nullopt, index));
     BOOST_CHECK(!index);
     BOOST_CHECK_EQUAL(*state->NextIndex(Key(1)), 3U);
 

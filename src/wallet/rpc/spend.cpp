@@ -115,7 +115,7 @@ static UniValue FinishTransaction(const std::shared_ptr<CWallet> pwallet, const 
     const auto refuse_too_large{[&] {
         LOCK(pwallet->cs_wallet);
         for (const COutPoint& outpoint : locked_by_call) pwallet->UnlockCoin(outpoint);
-        return JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+        return JSONRPCError(RPC_WALLET_ERROR, ShrincsSignedTooLarge(*pwallet));
     }};
     bool can_anti_fee_snipe = !options.exists("locktime");
 
@@ -1204,7 +1204,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
         const std::optional<int64_t> max_vsize{pwallet->GetShrincsState() ? std::optional{funded_vsize} : std::nullopt};
         if (!feebumper::SignTransaction(*pwallet, mtx, coin_control.m_pq_rules, /*shrincs_stateless=*/false, max_vsize)) {
             if (max_vsize && GetVirtualTransactionSize(CTransaction(mtx)) > *max_vsize) {
-                throw JSONRPCError(RPC_WALLET_ERROR, SHRINCS_SIGNED_TOO_LARGE);
+                throw JSONRPCError(RPC_WALLET_ERROR, ShrincsSignedTooLarge(*pwallet));
             }
             if (pwallet->IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
                 throw JSONRPCError(RPC_WALLET_ERROR, "Transaction incomplete. Try psbtbumpfee instead.");

@@ -49,6 +49,7 @@ public:
      * The one-time key for a signature of `sighash` by `pubkey`, recorded as used, on the disk,
      * before this returns; `index` is nothing for the stateless path. With a `limit`, a one-time
      * key past it, and the stateless path, are refused. Returns false if no signature may be made.
+     * A one-time key that cannot be recorded gives the stateless path (refused under a limit).
      */
     virtual bool Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, std::optional<uint64_t> limit, std::optional<uint64_t>& index) = 0;
     //! Reserve() for the input that spends `prevout`.

@@ -1707,6 +1707,44 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         assert_equal(signed([confirmed], 0.0025), [None])
         assert_equal(s.state()["next"][key], 4)
 
+    def test_state_file_cannot_be_written(self):
+        node = self.nodes[0]
+        dest = self.receiver.getnewaddress("", "p2mr")
+        s = Signer(self, node, "unwritable")
+        address = s.w.getnewaddress("", "p2mr")
+        coins = [{"txid": txid, "vout": vout} for txid, vout in self.fund_many(address, 3)]
+        self.mine()
+        # A directory with a file in it at the name of the temporary state file: no write succeeds.
+        blocked = s.wallet_dir() / "wallet.dat.shrincs.new"
+        blocked.mkdir()
+        (blocked / "kept").write_bytes(b"k")
+
+        def stateless_lines():
+            return node.debug_log_path.read_text().count("this input is signed with the stateless path")
+
+        self.log.info("A state file that cannot be written: walletprocesspsbt signs both inputs statelessly in the same call, and logs the failure once")
+        before = stateless_lines()
+        with node.assert_debug_log(expected_msgs=["SHRINCS state: cannot create", "wallet.dat.shrincs.new: "]):
+            res = s.w.walletprocesspsbt(node.createpsbt(coins[:2], [{dest: 0.019}]))
+        assert res["complete"]
+        assert_equal(self.sig_indexes(s.w, res["psbt"]), [None, None])
+        assert node.testmempoolaccept([res["hex"]])[0]["allowed"]
+        assert_equal(stateless_lines() - before, 1)
+
+        self.log.info("A call that funds and signs refuses, and names the state file write as the cause")
+        assert_raises_rpc_error(-6, "The SHRINCS state file could not be written", s.w.sendtoaddress, dest, 0.005, fee_rate=FEE_RATE)
+        assert_raises_rpc_error(-4, "The SHRINCS state file could not be written", s.w.send, outputs=[{dest: 0.005}], inputs=[coins[2]], add_inputs=False, fee_rate=FEE_RATE)
+        assert_equal(s.state()["next"], {})
+        assert_equal(s.w.getwalletinfo()["shrincs_signing"], {"mode": "stateful"})
+
+        self.log.info("Once it can be written, the next signature takes the one-time key after the three counted while it could not")
+        (blocked / "kept").unlink()
+        blocked.rmdir()
+        res = s.w.sendall([dest], inputs=[coins[2]], fee_rate=FEE_RATE)
+        assert_equal([index for *_, index in shrincs_signatures(tx_from_hex(s.w.gettransaction(res["txid"])["hex"]))], [3])
+        assert_equal(s.state()["next"], {s.pubkey(0, 0).hex(): 4})
+        self.mine()
+
     def test_w9_psbt(self):
         dest = self.receiver.getnewaddress("", "p2mr")
         s = Signer(self, self.nodes[0], "w9")
@@ -1864,6 +1902,7 @@ class WalletPQCompareSHRINCSTest(BitcoinTestFramework):
         self.test_raw_of_another_party()
         self.test_hash_types()
         self.test_coins_that_take_a_key()
+        self.test_state_file_cannot_be_written()
         if self.options.keypool1000:
             self.test_keypool_1000()
         self.test_w5_crash_points()

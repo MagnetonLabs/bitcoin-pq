@@ -601,6 +601,18 @@ std::string ShrincsState::StatelessReason() const
     return m_reason;
 }
 
+uint64_t ShrincsState::WriteFailures() const
+{
+    LOCK(m_mutex);
+    return m_write_failures;
+}
+
+bool ShrincsState::LastWriteFailed() const
+{
+    LOCK(m_mutex);
+    return m_last_write_failed;
+}
+
 std::optional<uint64_t> ShrincsState::NextIndex(const ShrincsPubKey& pubkey) const
 {
     LOCK(m_mutex);
@@ -727,7 +739,16 @@ bool ShrincsState::Reserve(const ShrincsPubKey& pubkey, const uint256& sighash, 
     // (In this process only: a reload before a later write can read the old file and give the
     // key again, which is safe for the same reason.)
     m_next[pubkey] = next + 1;
-    if (!WriteLocked()) return false;
+    if (!WriteLocked()) {
+        // The one-time key cannot be written: the input is signed statelessly in this call, as no
+        // one-time key is used and nothing has to be on the disk (unless a limit asks for a
+        // one-time key). The wallet stays stateful; the next signature tries the write again.
+        ++m_write_failures;
+        m_last_write_failed = true;
+        LogWarning("SHRINCS: the state file %s cannot be written (the error is logged above); this input is signed with the stateless path", fs::PathToString(m_file));
+        return !limit;
+    }
+    m_last_write_failed = false;
     MaybeCrash(ShrincsCrashPoint::BEFORE_SIGN);
     m_signed.emplace(std::make_pair(pubkey, sighash), next);
     if (coin) m_signed_coin.emplace(pubkey, coin->first, coin->second);
@@ -749,7 +770,13 @@ bool ShrincsTxKeeper::ReserveForInput(const COutPoint& prevout, const ShrincsPub
     // An input that spends no coin in `own`, or not by one of that coin's keys: the stateless path.
     const auto coin{m_own.find(prevout)};
     if (coin == m_own.end() || !coin->second.contains(pubkey)) return !limit;
-    return m_state.Reserve(pubkey, sighash, std::make_pair(m_txid, prevout), limit, index);
+    // After a write that failed in this call, the later inputs are signed statelessly without
+    // another try: one failure, logged once, and one one-time key counted per call.
+    if (m_write_failed) return !limit;
+    const uint64_t failures{m_state.WriteFailures()};
+    const bool reserved{m_state.Reserve(pubkey, sighash, std::make_pair(m_txid, prevout), limit, index)};
+    if (m_state.WriteFailures() != failures) m_write_failed = true;
+    return reserved;
 }
 
 void ShrincsState::SignatureMade()
