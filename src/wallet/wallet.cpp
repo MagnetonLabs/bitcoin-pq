@@ -702,7 +702,9 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
             }
             // A SHRINCS state file there is another wallet's: loading the restored wallet would
             // rewrite it. Anything at that name counts, also a link that leads nowhere. Where
-            // pqshrincs cannot be active, nothing changes.
+            // pqshrincs cannot be active the restore is not refused: on main, testnet3, testnet4
+            // and signet the load opens no state file, and on regtest with pqshrincs off the load
+            // of a backup with SHRINCS records replaces that file with a stateless-only state.
             if (const fs::path state_file{ShrincsState::FileFor(wallet_file)}; ShrincsCanBeActive() && ShrincsState::Present(state_file)) {
                 error = Untranslated(strprintf("Failed to restore wallet. A SHRINCS state file exists at '%s'; move it away first.", fs::PathToString(state_file)));
                 status = DatabaseStatus::FAILED_ALREADY_EXISTS;
