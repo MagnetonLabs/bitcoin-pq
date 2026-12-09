@@ -2216,7 +2216,10 @@ statelessly; the wallet's other keys stay stateful.
   `restorewallet` that fails removes only the files it made: its copy (and the journal SQLite
   may leave beside it), and, as in v32.1, the `wallet.dat` and the directory it made; a removal
   that fails is added to its error, after the error that made it fail
-  (`shrincsstate_tests_wallet/failed_restore_keeps_what_it_did_not_make`). A restore into a
+  (`shrincsstate_tests_wallet/failed_restore_keeps_what_it_did_not_make`). A restore whose copy
+  of the backup or whose mark fails returns `RPC_WALLET_ERROR` ("... cannot copy the backup",
+  "... cannot record in the copy of the backup that the wallet was restored";
+  `wallet_shrincs_restore.py`, `shrincsstate_tests_wallet/failed_restore_sets_its_status`). A restore into a
   directory that holds a state file (`wallet.dat.shrincs`, another wallet's) is refused before it
   writes anything ("Failed to restore wallet. A SHRINCS state file exists at '<path>'; move it
   away first.", `FAILED_ALREADY_EXISTS`), because loading the restored wallet would rewrite that

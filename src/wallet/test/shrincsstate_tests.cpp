@@ -12,6 +12,7 @@
 #include <wallet/walletdb.h>
 #include <wallet/walletutil.h>
 
+#include <chainparams.h>
 #include <coins.h>
 #include <hash.h>
 #include <interfaces/chain.h>
@@ -1763,6 +1764,43 @@ BOOST_AUTO_TEST_CASE(failed_restore_keeps_what_it_did_not_make)
     BOOST_CHECK(!fs::exists(wallet_path / "wallet.dat"));
     BOOST_CHECK(ReadAll(state_file) == theirs);
     BOOST_CHECK(ReadAll(tmp) == theirs);
+}
+
+BOOST_AUTO_TEST_CASE(failed_restore_sets_its_status)
+{
+    // A restore whose copy or mark fails sets a failure status, whatever the caller's variable
+    // held before: the RPC maps it to its error code.
+    auto source{CreateSQLiteWallet("source")};
+    const fs::path backup{m_args.GetDataDirNet() / "restore_backup.dat"};
+    BOOST_REQUIRE(source->BackupWallet(fs::PathToString(backup)));
+    TestUnloadWallet(std::move(source));
+    std::vector<bilingual_str> warnings;
+
+    // The copy fails: the wallet's directory cannot be written.
+    const fs::path readonly{GetWalletDir() / "readonly"};
+    fs::create_directories(readonly);
+    fs::permissions(readonly, fs::perms::owner_read | fs::perms::owner_exec);
+    DatabaseStatus status{DatabaseStatus::SUCCESS};
+    bilingual_str error;
+    BOOST_CHECK(!RestoreWallet(context, backup, "readonly", /*load_on_start=*/std::nullopt, status, error, warnings));
+    fs::permissions(readonly, fs::perms::owner_all);
+    BOOST_CHECK_MESSAGE(error.original.find("cannot copy the backup") != std::string::npos, error.original);
+    BOOST_CHECK(status == DatabaseStatus::FAILED_CREATE);
+
+    // The mark fails: a file with the header and the application id of a wallet database of the
+    // network, which SQLite cannot open.
+    std::vector<char> fake(4096, 0);
+    const std::string magic{"SQLite format 3\000", 16};
+    std::copy(magic.begin(), magic.end(), fake.begin());
+    std::copy(Params().MessageStart().begin(), Params().MessageStart().end(), fake.begin() + 68);
+    const fs::path fake_backup{m_args.GetDataDirNet() / "fake_backup.dat"};
+    WriteAll(fake_backup, fake);
+    status = DatabaseStatus::SUCCESS;
+    error = {};
+    BOOST_CHECK(!RestoreWallet(context, fake_backup, "fake", /*load_on_start=*/std::nullopt, status, error, warnings));
+    BOOST_CHECK_MESSAGE(error.original.find("cannot record in the copy of the backup") != std::string::npos, error.original);
+    BOOST_CHECK(status == DatabaseStatus::FAILED_CREATE);
+    BOOST_CHECK(!fs::exists(GetWalletDir() / "fake"));
 }
 
 BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)

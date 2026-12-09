@@ -155,6 +155,7 @@ BASE_SCRIPTS = [
     'wallet_shrincs_create.py',
     'wallet_shrincs_spend.py',
     'wallet_shrincs_samekey.py',
+    'wallet_shrincs_restore.py',
     'wallet_pqsunset.py',
     'wallet_pqsunset.py --pqshrincsoff',
     'feature_bip68_sequence.py',

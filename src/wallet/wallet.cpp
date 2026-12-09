@@ -541,6 +541,9 @@ bool MarkRestoredCopy(const fs::path& file, const DatabaseOptions& options, cons
 // If 'load_after_restore=true', the wallet object will be fully initialized and appended to the context.
 std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& backup_file, const std::string& wallet_name, std::optional<bool> load_on_start, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings, bool load_after_restore, bool allow_unnamed)
 {
+    // A failure that sets no status of its own (an exception while the backup is copied or
+    // marked) reports this one.
+    status = DatabaseStatus::FAILED_CREATE;
     // Error if the wallet name is empty and allow_unnamed == false
     // allow_unnamed == true is only used by migration to migrate an unnamed wallet
     if (!allow_unnamed && wallet_name.empty()) {
