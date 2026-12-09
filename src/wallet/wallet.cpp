@@ -10,6 +10,7 @@
 #include <addresstype.h>
 #include <blockfilter.h>
 #include <chain.h>
+#include <chainparams.h>
 #include <coins.h>
 #include <common/args.h>
 #include <common/messages.h>
@@ -477,10 +478,19 @@ void MaybeCrashInRestore(const ArgsManager& args)
 //! Where a SQLite file holds its application id, which IsSQLiteFile() compares with the network's.
 constexpr int64_t SQLITE_APPLICATION_ID_OFFSET{68};
 
-/** Copy the wallet database `from` to the new file `to` with its application id zeroed: no call
- *  takes the copy for a wallet database (IsSQLiteFile()), and none loads it, at any point until
- *  SetApplicationId() puts `app_id` back, also if the process stops before. */
-bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsigned char, 4>& app_id)
+/** What a restore decides on: the size of its copy of the backup, and the bytes of the backup
+ *  that IsSQLiteFile() reads, as the copy read them. */
+struct StagedBackup {
+    int64_t size{0};
+    std::array<unsigned char, 16> magic{};
+    std::array<unsigned char, 4> app_id{};
+};
+
+/** Copy the file `from` to the new file `to` with its application id zeroed: no call takes the
+ *  copy for a wallet database (IsSQLiteFile()), and none loads it, at any point until
+ *  SetApplicationId() puts it back, also if the process stops before. `from` is read once;
+ *  `staged` describes what was read. */
+bool CopyUnrecognized(const fs::path& from, const fs::path& to, StagedBackup& staged)
 {
     FILE* in{fsbridge::fopen(from, "rb")};
     if (!in) return false;
@@ -500,8 +510,9 @@ bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsig
         }
         for (size_t i{0}; i < n; ++i) {
             const int64_t at{pos + int64_t(i)};
+            if (at < int64_t(staged.magic.size())) staged.magic[at] = buffer[i];
             if (at >= SQLITE_APPLICATION_ID_OFFSET && at < SQLITE_APPLICATION_ID_OFFSET + 4) {
-                app_id[at - SQLITE_APPLICATION_ID_OFFSET] = buffer[i];
+                staged.app_id[at - SQLITE_APPLICATION_ID_OFFSET] = buffer[i];
                 buffer[i] = 0;
             }
         }
@@ -509,16 +520,28 @@ bool CopyUnrecognized(const fs::path& from, const fs::path& to, std::array<unsig
         ok = fwrite(buffer.data(), 1, n, out) == n;
     }
     fclose(in);
-    ok = ok && pos >= SQLITE_APPLICATION_ID_OFFSET + 4 && FileCommit(out);
+    staged.size = pos;
+    ok = ok && FileCommit(out);
     return fclose(out) == 0 && ok;
 }
 
-//! Put the application id back into the copy made by CopyUnrecognized(), and flush it.
-bool SetApplicationId(const fs::path& file, const std::array<unsigned char, 4>& app_id)
+//! Whether the copy is a wallet database of this network: the test of IsSQLiteFile(), made on the
+//! bytes that the copy read.
+bool IsWalletDatabaseOfNetwork(const StagedBackup& staged)
 {
+    return staged.size >= 512 && std::ranges::equal(staged.magic, std::string_view{"SQLite format 3\000", 16}) &&
+           std::ranges::equal(staged.app_id, Params().MessageStart());
+}
+
+//! Put the bytes of the application id that CopyUnrecognized() zeroed back into the copy, and
+//! flush it.
+bool SetApplicationId(const fs::path& file, const StagedBackup& staged)
+{
+    const int64_t count{std::clamp<int64_t>(staged.size - SQLITE_APPLICATION_ID_OFFSET, 0, int64_t(staged.app_id.size()))};
+    if (count == 0) return true;
     FILE* f{fsbridge::fopen(file, "r+b")};
     if (!f) return false;
-    const bool ok{fseek(f, long{SQLITE_APPLICATION_ID_OFFSET}, SEEK_SET) == 0 && fwrite(app_id.data(), 1, app_id.size(), f) == app_id.size() && FileCommit(f)};
+    const bool ok{fseek(f, long{SQLITE_APPLICATION_ID_OFFSET}, SEEK_SET) == 0 && fwrite(staged.app_id.data(), 1, size_t(count), f) == size_t(count) && FileCommit(f)};
     return fclose(f) == 0 && ok;
 }
 
@@ -614,17 +637,20 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // call does at the same time, is without it. Until the mark is written the copy's
         // application id is zeroed, so that not even a call given the copy's own path loads
         // it. The copy gets its name by a hard link, which fails if a database file is there
-        // already (where the file system has no hard links, by a copy that fails then too). Where pqshrincs cannot be active, and for a backup that is
-        // not a wallet database of this network (no wallet loads from it), the backup is copied
-        // as in v32.1.
-        if (ShrincsCanBeActive() && IsSQLiteFile(backup_file)) {
+        // already (where the file system has no hard links, by a copy that fails then too). The
+        // backup is read once, into that copy, and whether it is a wallet database of this
+        // network is decided on the bytes copied: a backup that changes meanwhile, or that cannot
+        // be read, publishes nothing unmarked. A backup that is not one (no wallet loads from
+        // it) gets no mark: its copy has the same bytes. Where pqshrincs cannot be active, the
+        // backup is copied as in v32.1.
+        if (ShrincsCanBeActive()) {
             marked_copy = wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)));
             // Until the mark is in it, the copy is not a wallet database that any call recognizes.
-            std::array<unsigned char, 4> app_id{};
-            if (!CopyUnrecognized(backup_file, marked_copy, app_id)) {
+            StagedBackup staged;
+            if (!CopyUnrecognized(backup_file, marked_copy, staged)) {
                 throw std::runtime_error("cannot copy the backup");
             }
-            if (!MarkRestoredCopy(marked_copy, options, "the wallet was restored from a backup") || !SetApplicationId(marked_copy, app_id)) {
+            if ((IsWalletDatabaseOfNetwork(staged) && !MarkRestoredCopy(marked_copy, options, "the wallet was restored from a backup")) || !SetApplicationId(marked_copy, staged)) {
                 throw std::runtime_error("cannot record in the copy of the backup that the wallet was restored");
             }
             std::error_code ec;

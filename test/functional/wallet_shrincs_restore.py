@@ -5,6 +5,7 @@
 """Test restorewallet where pqshrincs can be active, when it fails.
 
 - A restore whose copy of the backup or whose mark fails returns RPC_WALLET_ERROR, every time.
+- A backup that cannot be read is an error of the restore: no wallet.dat is made.
 - A restore that fails after the load wrote a SHRINCS state file (a rescan that reaches pruned
   blocks) removes that file, so that the same restore can be tried again.
 
@@ -22,7 +23,12 @@ from test_framework.util import (
 )
 
 RPC_WALLET_ERROR = -4
+RESTORED = "the wallet was restored from a backup"
 PRUNED = "Prune: last wallet synchronisation goes beyond pruned data"
+
+
+def refused(reason):
+    return f"shrincs_stateful is refused: {reason}. Another wallet may hold the same SHRINCS keys, and two stateful copies would sign two messages with one one-time key"
 
 
 class WalletShrincsRestoreTest(BitcoinTestFramework):
@@ -45,6 +51,7 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         node.get_wallet_rpc("source").backupwallet(self.backup)
         node.unloadwallet("source")
         self.test_error_codes()
+        self.test_unreadable_backup()
         self.test_late_load_failure()
 
     def test_error_codes(self):
@@ -65,6 +72,21 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         assert_equal(os.listdir(readonly), [])
         assert not self.wallet_dir("fake").exists()
 
+
+    def test_unreadable_backup(self):
+        self.log.info("A backup that cannot be read: an error, and no wallet.dat")
+        node = self.nodes[0]
+        unreadable = os.path.join(self.options.tmpdir, "unreadable.bak")
+        with open(self.backup, "rb") as f, open(unreadable, "wb") as g:
+            g.write(f.read())
+        os.chmod(unreadable, 0)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, "cannot copy the backup", node.restorewallet, "unreadable", unreadable)
+        assert not self.wallet_dir("unreadable").exists()
+        # Readable again: restored, and marked.
+        os.chmod(unreadable, stat.S_IRUSR | stat.S_IWUSR)
+        node.restorewallet("unreadable", unreadable)
+        assert_raises_rpc_error(RPC_WALLET_ERROR, refused(RESTORED), node.get_wallet_rpc("unreadable").createwalletdescriptor, "p2mr", shrincs_stateful=True)
+        node.unloadwallet("unreadable")
 
     def test_late_load_failure(self):
         self.log.info("A restore that fails after its load wrote a state file (a rescan into pruned blocks) removes it: the retry fails the same way")

@@ -30,6 +30,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -1801,6 +1802,96 @@ BOOST_AUTO_TEST_CASE(failed_restore_sets_its_status)
     BOOST_CHECK_MESSAGE(error.original.find("cannot record in the copy of the backup") != std::string::npos, error.original);
     BOOST_CHECK(status == DatabaseStatus::FAILED_CREATE);
     BOOST_CHECK(!fs::exists(GetWalletDir() / "fake"));
+}
+
+BOOST_AUTO_TEST_CASE(restore_decides_on_the_bytes_it_copies)
+{
+    // The backup path names a wallet database of the network and another file in turn while
+    // restores of it run: every restored wallet.dat that is a wallet database of the network
+    // carries the mark, whichever file each read saw.
+    auto source{CreateSQLiteWallet("source")};
+    const fs::path wallet_backup{m_args.GetDataDirNet() / "wallet_backup.dat"};
+    BOOST_REQUIRE(source->BackupWallet(fs::PathToString(wallet_backup)));
+    TestUnloadWallet(std::move(source));
+    const fs::path other{m_args.GetDataDirNet() / "other.dat"};
+    WriteAll(other, std::vector<char>(4096, 'x'));
+    const fs::path backup{m_args.GetDataDirNet() / "changing.dat"};
+    const fs::path next{m_args.GetDataDirNet() / "changing.next"};
+    fs::create_symlink(wallet_backup, backup);
+    std::atomic<bool> stop{false};
+    std::thread changer{[&] {
+        for (bool to_wallet{false}; !stop; to_wallet = !to_wallet) {
+            std::error_code ec;
+            fs::remove(next, ec);
+            fs::create_symlink(to_wallet ? wallet_backup : other, next, ec);
+            fs::rename(next, backup, ec);
+        }
+    }};
+    int marked{0}, unmarked{0};
+    for (int i{0}; i < 300; ++i) {
+        const std::string name{strprintf("changing_%d", i)};
+        DatabaseStatus status;
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        RestoreWallet(context, backup, name, /*load_on_start=*/std::nullopt, status, error, warnings, /*load_after_restore=*/false);
+        const fs::path file{GetWalletDir() / fs::u8path(name) / "wallet.dat"};
+        if (!IsSQLiteFile(file)) continue;
+        DatabaseOptions options;
+        options.require_existing = true;
+        SQLiteDatabase database{file.parent_path(), file, options};
+        if (WalletBatch{database}.ReadShrincsStatelessOnly().value_or(std::nullopt)) {
+            ++marked;
+        } else {
+            ++unmarked;
+        }
+    }
+    stop = true;
+    changer.join();
+    BOOST_TEST_MESSAGE("restored wallet databases: " << marked << " marked, " << unmarked << " not marked");
+    BOOST_CHECK_EQUAL(unmarked, 0);
+    BOOST_CHECK(marked > 0);
+}
+
+BOOST_AUTO_TEST_CASE(restore_classifies_the_copied_bytes)
+{
+    // What a restore decides on is the copy it made: a wallet database of the network is marked;
+    // any other file (another network's wallet database, a file too short for a database, one
+    // that ends inside the application id) gets the same bytes under wallet.dat, unmarked.
+    auto source{CreateSQLiteWallet("source")};
+    const fs::path wallet_backup{m_args.GetDataDirNet() / "wallet_backup.dat"};
+    BOOST_REQUIRE(source->BackupWallet(fs::PathToString(wallet_backup)));
+    TestUnloadWallet(std::move(source));
+    const std::vector<char> wallet_bytes{ReadAll(wallet_backup)};
+    std::vector<char> other_network{wallet_bytes};
+    other_network[68] ^= 0x01;
+    std::vector<std::pair<std::string, std::vector<char>>> others{
+        {"other_network", other_network},
+        {"short", std::vector<char>(70, 'x')},
+        {"header_only", std::vector<char>(wallet_bytes.begin(), wallet_bytes.begin() + 100)},
+        {"empty", {}},
+    };
+    for (const auto& [name, bytes] : others) {
+        BOOST_TEST_MESSAGE("backup: " << name);
+        const fs::path backup{m_args.GetDataDirNet() / fs::u8path(name + ".dat")};
+        WriteAll(backup, bytes);
+        DatabaseStatus status;
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_CHECK(!RestoreWallet(context, backup, name, /*load_on_start=*/std::nullopt, status, error, warnings, /*load_after_restore=*/false));
+        BOOST_CHECK_MESSAGE(error.empty(), error.original);
+        BOOST_CHECK(ReadAll(GetWalletDir() / fs::u8path(name) / "wallet.dat") == bytes);
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(GetWalletDir() / fs::u8path(name))) files.push_back(entry.path().filename());
+        BOOST_CHECK_EQUAL(files.size(), 1U);
+    }
+    DatabaseStatus status;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    BOOST_CHECK(!RestoreWallet(context, wallet_backup, "wallet", /*load_on_start=*/std::nullopt, status, error, warnings, /*load_after_restore=*/false));
+    BOOST_REQUIRE_MESSAGE(error.empty(), error.original);
+    auto restored{LoadSQLiteWallet("wallet")};
+    BOOST_CHECK_EQUAL(restored->ShrincsStatelessOnlyReason().value_or(""), "the wallet was restored from a backup");
+    TestUnloadWallet(std::move(restored));
 }
 
 BOOST_AUTO_TEST_CASE(unreadable_record_fails_closed)

@@ -2205,12 +2205,16 @@ statelessly; the wallet's other keys stay stateful.
   `shrincs_stateful`, as can the wallet it was made from, and neither can detect the other unless
   both are loaded in the same process. Two stateful holders can sign two messages with one
   one-time key. It needs that setup done by hand; it is not fixed.
-* Where `pqshrincs` can be active, `restorewallet` of a backup that is a wallet database of the
-  network copies it to `wallet.dat.restore-<16 hex digits>` in the wallet's directory with the
-  application id zeroed, writes the mark ("the wallet was restored from a backup") into that
-  copy, puts the application id back, and gives the copy the name `wallet.dat` by a hard link
-  (by a copy where the file system has no hard links); both fail if a `wallet.dat` is there. It
-  writes no state file. A process stopped before the link leaves only that copy, which no call
+* Where `pqshrincs` can be active, `restorewallet` reads the backup once: it copies it to
+  `wallet.dat.restore-<16 hex digits>` in the wallet's directory with the application id zeroed,
+  and decides on the bytes it copied whether the backup is a wallet database of the network (the
+  test of `IsSQLiteFile()`). If it is, it writes the mark ("the wallet was restored from a
+  backup") into that copy. It puts the application id back, and gives the copy the name
+  `wallet.dat` by a hard link (by a copy where the file system has no hard links); both fail if
+  a `wallet.dat` is there. A backup that changes while it is restored therefore never gives an
+  unmarked wallet database (`shrincsstate_tests_wallet/restore_decides_on_the_bytes_it_copies`),
+  and one that cannot be read is an error of the restore ("... cannot copy the backup"), with no
+  `wallet.dat` made (`wallet_shrincs_restore.py`). It writes no state file. A process stopped before the link leaves only that copy, which no call
   loads; one stopped after it leaves the copy beside the marked wallet; delete it by hand (each
   load of the wallet logs it). A
   `restorewallet` that fails removes only the files it made: its copy (and the journal SQLite
@@ -2229,7 +2233,9 @@ statelessly; the wallet's other keys stay stateful.
   cannot be active this check is not made, as in v32.1. A load logs each such copy that a stopped
   restore left beside the database. A backup that is not
   a wallet database of the network (a legacy wallet, which no call loads, or a file of another
-  network) is copied as in v32.1. A restored wallet whose database holds a SHRINCS instance id
+  network) gets no mark: `wallet.dat` has its bytes, as in v32.1
+  (`shrincsstate_tests_wallet/restore_classifies_the_copied_bytes`). Where `pqshrincs` cannot
+  be active, the backup is copied as in v32.1. A restored wallet whose database holds a SHRINCS instance id
   and has no state file gives the mark as its reason.
 * The leaf of a coin of the tree of three leaves is chosen per descriptor: an input is sized
   through the SLH-DSA leaf if any descriptor of the wallet with that script gives the SLH-DSA
