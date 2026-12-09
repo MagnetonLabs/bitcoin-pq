@@ -3000,10 +3000,11 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, co
 
     RemoveUnnecessaryTransactions(psbtx);
 
-    // Complete if every input is now signed
+    // Complete if every input is now signed. A witness that is there is checked under the chain's
+    // rules, whether or not the wallet has a leaf it signs through.
     complete = true;
     for (size_t i = 0; i < psbtx.inputs.size(); ++i) {
-        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, options.p2mr_active, pq_sunset, options.shrincs_active);
+        complete &= PSBTInputSignedAndVerified(psbtx, i, &txdata, rules.p2mr_active, pq_sunset, options.shrincs_active);
     }
 
     return {};

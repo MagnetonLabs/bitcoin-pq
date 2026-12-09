@@ -138,6 +138,7 @@ class WalletP2MRTest(BitcoinTestFramework):
         self.test_foreign_input_and_change_type()
         self.test_spend_option()
         self.test_coins_with_deployment_off()
+        self.test_finalized_psbt_where_the_wallet_has_no_leaf()
 
     def test_no_p2mr_until_asked(self):
         self.log.info("A new wallet has no P2MR descriptor and makes no P2MR address")
@@ -691,6 +692,37 @@ class WalletP2MRTest(BitcoinTestFramework):
         self.generate(node, 1)
         assert_equal(wallet.gettransaction(txid)["confirmations"], 1)
         assert_equal(restored.getbalance(), 0)
+
+    def test_finalized_psbt_where_the_wallet_has_no_leaf(self):
+        self.log.info("-p2mrspend=shrincs while pqshrincs is not active: a P2MR spend finalized elsewhere is complete, signed or not")
+        node = self.nodes[0]
+        node.createwallet("p2mr_finalized")
+        wallet = node.get_wallet_rpc("p2mr_finalized")
+        wallet.createwalletdescriptor("p2mr")
+        funder = node.get_wallet_rpc(self.default_wallet_name)
+        for _ in range(2):
+            funder.sendtoaddress(wallet.getnewaddress("", "p2mr"), 1)
+        self.generate(node, 1)
+        destination = funder.getnewaddress()
+        finalized = {}
+        for leaf in ("schnorr", "slhdsa"):
+            self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF, f"-p2mrspend={leaf}"])
+            node.loadwallet("p2mr_finalized")
+            wallet = node.get_wallet_rpc("p2mr_finalized")
+            coin = [c for c in wallet.listunspent() if (c["txid"], c["vout"]) not in [k for k, _ in finalized.values()]][0]
+            psbt = wallet.walletcreatefundedpsbt([{"txid": coin["txid"], "vout": coin["vout"]}], [{destination: Decimal("0.5")}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})["psbt"]
+            res = wallet.walletprocesspsbt(psbt)
+            assert res["complete"]
+            finalized[leaf] = ((coin["txid"], coin["vout"]), res)
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF, "-p2mrspend=shrincs"])
+        node.loadwallet("p2mr_finalized")
+        wallet = node.get_wallet_rpc("p2mr_finalized")
+        for leaf, (_, signed) in finalized.items():
+            for sign in (True, False):
+                res = wallet.walletprocesspsbt(signed["psbt"], sign)
+                assert_equal((leaf, sign, res["complete"]), (leaf, sign, True))
+                assert_equal(res["hex"], signed["hex"])
+            assert_equal(node.finalizepsbt(signed["psbt"])["hex"], signed["hex"])
 
 
 if __name__ == '__main__':

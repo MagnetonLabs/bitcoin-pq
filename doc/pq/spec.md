@@ -1823,7 +1823,10 @@ through the SHRINCS leaf of the three-leaf tree `{Schnorr, {SHRINCS, SLH-DSA}}`.
 SLH-DSA leaves are at depth 2, so their control blocks are 65 bytes; the Schnorr leaf is at depth
 1 (33 bytes). The size that the fee is set for is taken from the tree of the coin. While
 `pqshrincs` is not active, a wallet started with `-p2mrspend=shrincs` spends no P2MR coin, also not
-through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. The exception is
+through the SLH-DSA leaf of a two-leaf tree; start it with `-p2mrspend=slhdsa`. It still checks
+the witnesses that are there under the chain's rules: `walletprocesspsbt` of a P2MR spend finalized
+elsewhere, through the Schnorr or the SLH-DSA leaf, reports it complete, with or without `sign`
+(`wallet_p2mr.py` `test_finalized_psbt_where_the_wallet_has_no_leaf`). The exception is
 Phase B of `pqsunset`, where every wallet spends through the SLH-DSA leaf while `pqshrincs` is not
 active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it with
 `-p2mrspend=shrincs` too.
