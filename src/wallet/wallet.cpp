@@ -2474,6 +2474,39 @@ static bool VerifyPQSunsetPhaseB(const CMutableTransaction& tx, const std::map<C
     return valid;
 }
 
+/** Put back the witness that each input in `witnesses` had before the signer ran, and check it
+ *  under the rules of the next block: the inputs that spend a P2MR output while the P2MR rules
+ *  apply but the wallet has no leaf to sign them through. The signer checks and keeps the witness
+ *  of such an input only where it signs it, and otherwise replaces it with an empty one. An input
+ *  whose witness is valid has no error; any other gets the error of the check. */
+static void KeepP2MRWitnesses(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, std::map<unsigned int, CScriptWitness>& witnesses, std::map<int, bilingual_str>& input_errors, bool shrincs_active)
+{
+    for (auto& [i, witness] : witnesses) tx.vin[i].scriptWitness = std::move(witness);
+    std::vector<CTxOut> spent_outputs;
+    for (const CTxIn& txin : tx.vin) {
+        const auto coin{coins.find(txin.prevout)};
+        if (coin == coins.end() || coin->second.IsSpent()) break;
+        spent_outputs.push_back(coin->second.out);
+    }
+    const bool all_spent_known{spent_outputs.size() == tx.vin.size()};
+    const CTransaction tx_const{tx};
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx_const, all_spent_known ? std::move(spent_outputs) : std::vector<CTxOut>{}, /*force=*/true);
+    for (const auto& entry : witnesses) {
+        const unsigned int i{entry.first};
+        const CTxOut& spent{coins.at(tx_const.vin[i].prevout).out};
+        ScriptError serror{SCRIPT_ERR_OK};
+        if (VerifyScript(tx_const.vin[i].scriptSig, spent.scriptPubKey, &tx_const.vin[i].scriptWitness, ExistingWitnessScriptVerifyFlags(/*p2mr_active=*/true, shrincs_active),
+                         TransactionSignatureChecker(&tx_const, i, spent.nValue, txdata, MissingDataBehavior::FAIL), &serror)) {
+            input_errors.erase(i);
+        } else if (!all_spent_known && (serror == SCRIPT_ERR_SCHNORR_SIG_HASHTYPE || serror == SCRIPT_ERR_SLHDSA_SIG_HASHTYPE || serror == SCRIPT_ERR_SHRINCS_SIG_HASHTYPE)) {
+            input_errors[i] = Untranslated("Unable to check the signature: an output spent by another input is not known");
+        } else {
+            input_errors[i] = Untranslated(ScriptErrorString(serror));
+        }
+    }
+}
+
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors, const std::optional<PQRules>& rules_in, bool shrincs_stateless) const
 {
     // The leaf and the check below follow the same rules: in Phase B of pqsunset the leaf is the
@@ -2500,6 +2533,16 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         tx_keeper.emplace(*m_shrincs_state, unsigned_tx.GetHash(), ShrincsKeysOfOwnInputs(unsigned_tx));
         options.shrincs_keeper = &*tx_keeper;
     }
+    // Whether the P2MR rules apply is the chain's to say, not the leaf's: without a leaf to sign
+    // through (the SHRINCS leaf while pqshrincs is not active), an input that spends a P2MR output
+    // is not signed, but the witness it has is checked and kept.
+    std::map<unsigned int, CScriptWitness> p2mr_witnesses;
+    if (!leaf && rules.p2mr_active) {
+        for (unsigned int i{0}; i < tx.vin.size(); ++i) {
+            const auto coin{coins.find(tx.vin[i].prevout)};
+            if (coin != coins.end() && !coin->second.IsSpent() && coin->second.out.scriptPubKey.IsPayToMerkleRoot()) p2mr_witnesses.emplace(i, tx.vin[i].scriptWitness);
+        }
+    }
     // Try to sign with all ScriptPubKeyMans
     for (ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
         // spk_man->SignTransaction will return true if the transaction is complete,
@@ -2508,6 +2551,10 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
             complete = true;
             break;
         }
+    }
+    if (!p2mr_witnesses.empty()) {
+        KeepP2MRWitnesses(tx, coins, p2mr_witnesses, input_errors, rules.shrincs_active);
+        complete = input_errors.empty();
     }
 
     // While the next block is in Phase B of pqsunset, an input with an ECDSA or Schnorr signature

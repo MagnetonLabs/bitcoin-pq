@@ -696,13 +696,26 @@ class WalletP2MRTest(BitcoinTestFramework):
     def test_finalized_psbt_where_the_wallet_has_no_leaf(self):
         self.log.info("-p2mrspend=shrincs while pqshrincs is not active: a P2MR spend finalized elsewhere is complete, signed or not")
         node = self.nodes[0]
+        self.log.info("A spend through the SHRINCS leaf, signed while pqshrincs is active")
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", "-p2mrspend=shrincs"])
+        node.createwallet("p2mr_shrincs")
+        shrincs = node.get_wallet_rpc("p2mr_shrincs")
+        shrincs.createwalletdescriptor("p2mr")
+        node.get_wallet_rpc(self.default_wallet_name).sendtoaddress(shrincs.getnewaddress("", "p2mr"), 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        coin = shrincs.listunspent()[0]
+        psbt = shrincs.walletcreatefundedpsbt([{"txid": coin["txid"], "vout": coin["vout"]}], [{shrincs.getnewaddress("", "p2mr"): Decimal("0.5")}], 0, {"add_inputs": False, "fee_rate": FEE_RATE})["psbt"]
+        shrincs_signed = shrincs.walletprocesspsbt(psbt)
+        assert shrincs_signed["complete"]
+        assert_equal(node.decoderawtransaction(shrincs_signed["hex"])["vin"][0]["txinwitness"][1][-2:], "81")
+        self.restart_node(0, extra_args=[f"-keypool={KEYPOOL}", SHRINCS_OFF])
         node.createwallet("p2mr_finalized")
         wallet = node.get_wallet_rpc("p2mr_finalized")
         wallet.createwalletdescriptor("p2mr")
         funder = node.get_wallet_rpc(self.default_wallet_name)
         for _ in range(2):
             funder.sendtoaddress(wallet.getnewaddress("", "p2mr"), 1)
-        self.generate(node, 1)
+        self.generate(node, 1, sync_fun=self.no_op)
         destination = funder.getnewaddress()
         finalized = {}
         for leaf in ("schnorr", "slhdsa"):
@@ -723,6 +736,17 @@ class WalletP2MRTest(BitcoinTestFramework):
                 assert_equal((leaf, sign, res["complete"]), (leaf, sign, True))
                 assert_equal(res["hex"], signed["hex"])
             assert_equal(node.finalizepsbt(signed["psbt"])["hex"], signed["hex"])
+            res = wallet.signrawtransactionwithwallet(signed["hex"])
+            assert_equal((leaf, res["complete"], res.get("errors")), (leaf, True, None))
+            assert_equal(res["hex"], signed["hex"])
+        self.log.info("A spend through the SHRINCS leaf is not complete while pqshrincs is not active")
+        node.loadwallet("p2mr_shrincs")
+        shrincs = node.get_wallet_rpc("p2mr_shrincs")
+        for sign in (True, False):
+            assert not shrincs.walletprocesspsbt(shrincs_signed["psbt"], sign)["complete"]
+        res = shrincs.signrawtransactionwithwallet(shrincs_signed["hex"])
+        assert not res["complete"]
+        assert_equal(len(res["errors"]), 1)
 
 
 if __name__ == '__main__':

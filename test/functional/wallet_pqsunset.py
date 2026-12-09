@@ -284,6 +284,9 @@ class WalletPQSunsetTest(BitcoinTestFramework):
         (signature,) = node.decodepsbt(partial["psbt"])["inputs"][0]["taproot_script_path_sigs"]
         assert_equal(len(bytes.fromhex(signature["sig"])), SCHNORR_SIGNATURE_SIZE)
         self.schnorr_partial = partial["psbt"]
+        finished = self.mr.walletprocesspsbt(psbt=funded["psbt"])
+        assert finished["complete"]
+        self.schnorr_finished = finished["hex"]
 
         self.log.info("A spend of the P2WPKH coin into P2MR is in the mempool when the next block is the last of Phase A")
         self.destination = self.mr.getnewaddress()
@@ -385,6 +388,12 @@ class WalletPQSunsetTest(BitcoinTestFramework):
             assert_equal(len(bytes.fromhex(node.decoderawtransaction(hex_tx)["vin"][0]["txinwitness"][0])), self.phase_b_signature)
             assert node.testmempoolaccept([hex_tx])[0]["allowed"]
         assert signed["complete"] and processed["complete"]
+
+        self.log.info("signrawtransactionwithwallet keeps a finished spend through the Schnorr leaf, which is not complete")
+        signed = self.mr.signrawtransactionwithwallet(self.schnorr_finished)
+        assert not signed["complete"]
+        assert_equal([error["error"] for error in signed["errors"]], [SUNSET_SCRIPT_ERROR])
+        assert_equal(signed["hex"], self.schnorr_finished)
 
         self.log.info(f"walletprocesspsbt completes the PSBT with the Schnorr signature through the {self.phase_b_leaf} leaf")
         processed = self.mr.walletprocesspsbt(self.schnorr_partial)
