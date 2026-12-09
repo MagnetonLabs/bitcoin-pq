@@ -8,6 +8,8 @@
 - A backup that cannot be read is an error of the restore: no wallet.dat is made.
 - restorewallet racing loadwallet of the same name: afterwards the restored wallet is loaded, its
   database is on the disk and it loads again, or nothing was made.
+- restorewallet racing createwallet of the same name: afterwards the wallet of the one that
+  succeeded is loaded, its database is on the disk and it loads again with the same descriptors.
 - A restore that fails after the load wrote a SHRINCS state file (a rescan that reaches pruned
   blocks) removes that file, so that the same restore can be tried again.
 
@@ -15,8 +17,10 @@ The node prunes by hand (-prune=1, -fastprune) for the last of these, which runs
 """
 
 import os
+import random
 import stat
 import threading
+import time
 
 from test_framework.authproxy import JSONRPCException
 from test_framework.messages import MAGIC_BYTES
@@ -28,12 +32,17 @@ from test_framework.util import (
 
 RPC_WALLET_ERROR = -4
 LOAD_RACES = 200
+CREATE_RACES = 400
 RESTORED = "the wallet was restored from a backup"
 PRUNED = "Prune: last wallet synchronisation goes beyond pruned data"
 
 
 def refused(reason):
     return f"shrincs_stateful is refused: {reason}. Another wallet may hold the same SHRINCS keys, and two stateful copies would sign two messages with one one-time key"
+
+
+def descriptors(wallet):
+    return sorted(d["desc"] for d in wallet.listdescriptors()["descriptors"])
 
 
 class WalletShrincsRestoreTest(BitcoinTestFramework):
@@ -54,10 +63,12 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         node.createwallet("source")
         self.backup = os.path.join(self.options.tmpdir, "source.bak")
         node.get_wallet_rpc("source").backupwallet(self.backup)
+        self.backup_descriptors = descriptors(node.get_wallet_rpc("source"))
         node.unloadwallet("source")
         self.test_error_codes()
         self.test_unreadable_backup()
         self.test_restore_and_load_race()
+        self.test_restore_and_create_race()
         self.test_late_load_failure()
 
     def test_error_codes(self):
@@ -152,6 +163,68 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
             assert_raises_rpc_error(RPC_WALLET_ERROR, refused(RESTORED), node.get_wallet_rpc(name).createwalletdescriptor, "p2mr", shrincs_stateful=True)
             node.unloadwallet(name)
         self.log.info(f"  outcomes (restore, last loadwallet): {outcomes}")
+        assert_equal(broken, [])
+
+    def test_restore_and_create_race(self):
+        self.log.info(f"restorewallet and createwallet of one name at once, {CREATE_RACES} times: the wallet of the one that succeeds is loaded with its database on the disk")
+        node = self.nodes[0]
+        conns = [node.create_new_rpc_connection() for _ in range(2)]
+        outcomes = {}
+        broken = []
+        for i in range(CREATE_RACES):
+            name = f"create_race_{i}"
+            done = threading.Event()
+            results = [None, None]
+
+            def restore():
+                try:
+                    results[0] = conns[0].restorewallet(name, self.backup)
+                except JSONRPCException as e:
+                    results[0] = e.error["message"]
+                finally:
+                    done.set()
+
+            def create():
+                time.sleep(random.uniform(0, 0.004))
+                while True:
+                    finished = done.is_set()
+                    try:
+                        results[1] = conns[1].createwallet(name)
+                        return
+                    except JSONRPCException as e:
+                        results[1] = e.error["message"]
+                    if finished:
+                        return
+
+            threads = [threading.Thread(target=restore), threading.Thread(target=create)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            kind = tuple("ok" if isinstance(r, dict) else r.replace(name, "<name>")[:60] for r in results)
+            outcomes[kind] = outcomes.get(kind, 0) + 1
+            restored, created = (isinstance(r, dict) for r in results)
+            database = self.wallet_dir(name) / "wallet.dat"
+            if restored == created:
+                broken.append((name, "both or neither succeeded", kind))
+            if name not in node.listwallets():
+                broken.append((name, "not loaded", kind))
+                continue
+            if not database.exists():
+                broken.append((name, "loaded without its database", kind))
+                node.unloadwallet(name)
+                continue
+            held = descriptors(node.get_wallet_rpc(name))
+            if restored and held != self.backup_descriptors:
+                broken.append((name, "restored, but not the backup's descriptors", kind))
+            if created and set(held) & set(self.backup_descriptors):
+                broken.append((name, "created, but holds the backup's descriptors", kind))
+            node.unloadwallet(name)
+            node.loadwallet(name)
+            if descriptors(node.get_wallet_rpc(name)) != held:
+                broken.append((name, "other descriptors after loading again", kind))
+            node.unloadwallet(name)
+        self.log.info(f"  outcomes (restore, last createwallet): {outcomes}")
         assert_equal(broken, [])
 
     def test_late_load_failure(self):

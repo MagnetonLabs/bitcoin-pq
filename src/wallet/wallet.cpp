@@ -401,6 +401,34 @@ std::shared_ptr<CWallet> LoadWallet(WalletContext& context, const std::string& n
     return wallet;
 }
 
+namespace {
+/** The reservation of a wallet name that LoadWallet() makes. A restore that loads holds it from
+ *  before its copy of the backup is made until its cleanup is done, and where pqshrincs can be
+ *  active CreateWallet() holds it while it makes the wallet: no loadwallet or createwallet of that
+ *  name opens the database meanwhile, so that a failed restore removes no database another call
+ *  has open. */
+class LoadingReservation
+{
+public:
+    explicit LoadingReservation(const std::string& name)
+    {
+        LOCK(g_loading_wallet_mutex);
+        std::tie(m_it, m_held) = g_loading_wallet_set.insert(name);
+    }
+    LoadingReservation(const LoadingReservation&) = delete;
+    LoadingReservation& operator=(const LoadingReservation&) = delete;
+    ~LoadingReservation()
+    {
+        if (m_held) WITH_LOCK(g_loading_wallet_mutex, g_loading_wallet_set.erase(m_it));
+    }
+    bool Held() const { return m_held; }
+
+private:
+    std::set<std::string>::iterator m_it;
+    bool m_held{false};
+};
+} // namespace
+
 std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string& name, std::optional<bool> load_on_start, DatabaseOptions& options, DatabaseStatus& status, bilingual_str& error, std::vector<bilingual_str>& warnings)
 {
     // Wallet must have a non-empty name
@@ -431,6 +459,16 @@ std::shared_ptr<CWallet> CreateWallet(WalletContext& context, const std::string&
         error = Untranslated("Passphrase provided but private keys are disabled. A passphrase is only used to encrypt private keys, so cannot be used for wallets with private keys disabled.");
         status = DatabaseStatus::FAILED_CREATE;
         return nullptr;
+    }
+
+    std::optional<LoadingReservation> reservation;
+    if (ShrincsCanBeActive()) {
+        reservation.emplace(name);
+        if (!reservation->Held()) {
+            error = Untranslated("Wallet already loading.");
+            status = DatabaseStatus::FAILED_LOAD;
+            return nullptr;
+        }
     }
 
     // Wallet::Verify will check if we're trying to create a wallet with a duplicate name.
@@ -483,31 +521,6 @@ void MaybeCrashInRestore(const ArgsManager& args)
     LogError("Simulating a crash at the SHRINCS point restore. Goodbye.");
     std::_Exit(EXIT_SUCCESS);
 }
-
-/** The reservation of a wallet name that LoadWallet() makes. A restore that loads holds it from
- *  before its copy of the backup is made until its cleanup is done: no loadwallet of that name
- *  opens the database meanwhile, so that a failed restore removes no database another call has
- *  open. */
-class LoadingReservation
-{
-public:
-    explicit LoadingReservation(const std::string& name)
-    {
-        LOCK(g_loading_wallet_mutex);
-        std::tie(m_it, m_held) = g_loading_wallet_set.insert(name);
-    }
-    LoadingReservation(const LoadingReservation&) = delete;
-    LoadingReservation& operator=(const LoadingReservation&) = delete;
-    ~LoadingReservation()
-    {
-        if (m_held) WITH_LOCK(g_loading_wallet_mutex, g_loading_wallet_set.erase(m_it));
-    }
-    bool Held() const { return m_held; }
-
-private:
-    std::set<std::string>::iterator m_it;
-    bool m_held{false};
-};
 
 //! Where a SQLite file holds its application id, which IsSQLiteFile() compares with the network's.
 constexpr int64_t SQLITE_APPLICATION_ID_OFFSET{68};
@@ -648,6 +661,15 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
             return nullptr;
         }
 
+        // A restore that cannot hold the name changes nothing on the disk (see LoadingReservation).
+        if (ShrincsCanBeActive() && load_after_restore) {
+            reservation.emplace(wallet_name);
+            if (!reservation->Held()) {
+                status = DatabaseStatus::FAILED_LOAD;
+                throw std::runtime_error("Wallet already loading.");
+            }
+        }
+
         // Wallet directories are allowed to exist, but must not contain a .dat file.
         // Any existing wallet database is treated as a hard failure to prevent overwriting.
         if (fs::exists(wallet_path)) {
@@ -696,13 +718,6 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // it) gets no mark: its copy has the same bytes. Where pqshrincs cannot be active, the
         // backup is copied as in v32.1.
         if (ShrincsCanBeActive()) {
-            if (load_after_restore) {
-                reservation.emplace(wallet_name);
-                if (!reservation->Held()) {
-                    status = DatabaseStatus::FAILED_LOAD;
-                    throw std::runtime_error("Wallet already loading.");
-                }
-            }
             // The copy is this attempt's only once it has created it: a file already there under
             // the name drawn is not touched, and another name is drawn.
             FILE* out{nullptr};
