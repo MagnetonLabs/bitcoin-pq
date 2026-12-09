@@ -1662,10 +1662,11 @@ and the PSBT fields (input subtypes `0x04` and `0x05`) in Part 3, PSBT.
 ### Wallet: SHRINCS keys
 
 While `pqshrincs` is active for the next block, `createwalletdescriptor "p2mr"` makes a tree of
-three leaves instead of two. While it is not active on regtest (where the table under Deployment
-above says it is not), it makes the tree of two leaves of Part 3. On main, testnet3, testnet4 and
-signet the address type `p2mr` does not exist: the call fails with "Unknown address type 'p2mr'",
-as in v32.1 (difference 10).
+three leaves instead of two. While it is not active and `pq` is (on regtest with
+`-vbparams=pqshrincs:-2:...`, or with `pqshrincs` scheduled and not active yet), it makes the tree
+of two leaves of Part 3. Where `pq` is not active (main, testnet3, testnet4, signet, and regtest
+with `pq` off or not active yet), the address type `p2mr` does not exist: the call fails with
+"Unknown address type 'p2mr'", as in v32.1 (difference 10).
 
 | Leaf | Depth | Key, with `c` 0 for receiving and 1 for change |
 |---|---|---|
@@ -1867,9 +1868,9 @@ active, whatever `-p2mrspend` says: a two-leaf coin is then spent through it wit
    conflicted, abandoned or replaced, that is not a coinbase output before it is mature, and that
    no confirmed transaction other than the one being signed spends, takes a one-time key
    (`wallet_shrincs.py` `test_coins_that_take_a_key`, `wallet_shrincs_samekey.py`
-   `test_immature_coinbase`). The wallet sizes every other coin stateless. A spend still in the
-   mempool does not count, as it can be replaced: the replacement that `bumpfee` signs, or that
-   `walletprocesspsbt` signs after `psbtbumpfee`, takes a new one-time key. A
+   `test_immature_coinbase`). A spend still in the mempool does not count, as it can be replaced:
+   the replacement that `bumpfee` signs, or that `walletprocesspsbt` signs after `psbtbumpfee`,
+   takes a new one-time key. The wallet sizes every other coin stateless. A
    transaction that is signed in the call that funds it
    (`sendtoaddress`, `sendmany`, `bumpfee`, `sendall`, and `send`, also with `psbt: true` or
    `add_to_wallet: false`, which return it signed) is sized from the state under the same hold of
@@ -2014,7 +2015,7 @@ sign two messages.
 | A wallet that did not opt in | **Guaranteed**: it never signs statefully | stateless unless told otherwise | `wallet_shrincs_create.py` `test_three_leaves` and `test_restored_backup_on_second_node` |
 | `wallet.dat` put back to an older copy, the state file kept | **Guaranteed**: the state file wins; the next payment uses the next one-time key. A `wallet.dat` from before the opt-in has no instance id and signs statelessly ("the wallet database has no SHRINCS instance id, but a SHRINCS state file is there") | the state file is the authority | `wallet_shrincs.py` `test_w3_stale_backup` (b) |
 | A second process that opens the same wallet directory | **Guaranteed**: refused | SQLite's exclusive lock | `wallet_shrincs.py` `test_w8_cloned_signer` |
-| Where `pqshrincs` cannot be active | **Guaranteed**: no event writes a mark. On main, testnet3, testnet4 and signet no wallet writes a state file or a SHRINCS record, and a `wallet.dat.shrincs` already there (a file or a FIFO) is not opened and stays as it was. On regtest with it off, the same holds for a wallet without SHRINCS records, also one that `restorewallet` restores into a directory that holds such a file. On regtest with it off, a wallet with SHRINCS records loads and writes its state file (difference 10), and a restored backup with SHRINCS records gets a stateless-only state file, which replaces a file already at that name | the events write only where it can be active; the load returns before the state file where `pqshrincs` can never be active, and, where it is only off, for a wallet without SHRINCS records | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`, `stray_state_file_left_alone_where_shrincs_cannot_be_active` (main: a file, a FIFO, a restore); `wallet_shrincs.py` `test_deployment_off_and_on` (regtest with `pqshrincs` off: the same three); `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
+| Where `pqshrincs` cannot be active | **Guaranteed**: no event writes a mark. On main, testnet3, testnet4 and signet no wallet writes a state file or a SHRINCS record, and a `wallet.dat.shrincs` already there (a file or a FIFO) is not opened and stays as it was. On regtest with it off, the same holds for a wallet without SHRINCS records, also one that `restorewallet` restores into a directory that holds such a file. On regtest with it off, a wallet with SHRINCS records loads a state file that is there and reconciles it (difference 10); the load of a restored backup with a SHRINCS instance id writes a stateless-only state file, and the load of one with any SHRINCS record replaces a file already at that name with one | the events write only where it can be active; the load returns before the state file where `pqshrincs` can never be active, and, where it is only off, for a wallet without SHRINCS records | `shrincsstate_tests_main/nothing_written_where_shrincs_cannot_be_active`, `stray_state_file_left_alone_where_shrincs_cannot_be_active` (main: a file, a FIFO, a restore); `wallet_shrincs.py` `test_deployment_off_and_on` (regtest with `pqshrincs` off: the same three); `wallet_shrincs_create.py` `test_restore_where_shrincs_cannot_be_active` (no state file) |
 | The events of the table under Wallet: SHRINCS keys (restore, migration, import of private keys without `shrincs_stateful`, `addhdkey` with a key, `createfromdump`), where `pqshrincs` can be active | **Detected**: stateless for good, recorded in the database | the record is kept when the state file is deleted or put back | `wallet_shrincs_create.py`, `wallet_shrincs.py` `test_w3_stale_backup` (a), `shrincsstate_tests_wallet/migrated_wallet_never_signs_statefully` and `first_mark_is_kept` |
 | The state file missing, torn, unreadable, of another wallet instance, or there while the database has no instance id | **Detected** at load | checksum, version, instance id | `shrincsstate_tests/torn_write`, `wrong_instance_id`, `missing_file`, `file_without_instance_in_database`; `wallet_shrincs.py` `test_w8_cloned_signer` (a: only `wallet.dat` copied) |
 | A SHRINCS record of the database there but unreadable, beside a state file that matches | **Detected** at load: stateless for good; the record is not overwritten | absent, readable and unreadable records are told apart | `shrincsstate_tests_wallet/unreadable_record_fails_closed` |
@@ -2275,9 +2276,9 @@ statelessly; the wallet's other keys stay stateful.
   a wallet database of the network (a legacy wallet, which no call loads, or a file of another
   network) gets no mark: `wallet.dat` has its bytes, as in v32.1
   (`shrincsstate_tests_wallet/restore_classifies_the_copied_bytes`). Where `pqshrincs` cannot
-  be active, the backup is copied as in v32.1. The load of a restored database that holds a SHRINCS
-  instance id writes a stateless-only state file with the mark as its reason; the load of one
-  without an instance id writes none.
+  be active, the backup is copied as in v32.1. Where `pqshrincs` can be active, the load of a
+  restored database that holds a SHRINCS instance id writes a stateless-only state file with the
+  mark as its reason, and the load of one without an instance id writes none.
 * The leaf of a coin of the tree of three leaves is chosen per descriptor: an input is sized
   through the SLH-DSA leaf if any descriptor of the wallet with that script gives the SLH-DSA
   private key and not the SHRINCS one, and each descriptor signs through the leaf its own keys
@@ -2341,10 +2342,12 @@ statelessly; the wallet's other keys stay stateful.
 | The flag in every combination of the script assets tests | `src/test/script_assets_tests.cpp`, `src/test/fuzz/script_assets_test_minimizer.cpp` |
 | Key generation, signing (stateful at the first, tenth and deepest one-time key, and stateless) and verification, also with portable SHA-256 (benchmarks, not tests: the numbers of Cost) | `src/bench/shrincs.cpp` |
 
-With `pqshrincs` off, these are checked: the six tests of the two rows above, run with it off; the
-cases with it off in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off` and
-`test_deployment_off_and_on`) and
-`wallet_shrincs_create.py`; and `checkshrincs_tests.cpp` and `pqsignet_tests.cpp` for the
-deployment. No other test runs with it off. Any other functional test can be run so by hand with
+With `pqshrincs` off, these are checked: the six tests of the rows "The tree of two leaves with
+`pqshrincs` off" and "Parts 1 to 3 with `pqshrincs` off", run with it off; the cases with it off
+in `feature_shrincs.py`, `wallet_shrincs.py` (`test_deployment_off` and
+`test_deployment_off_and_on`) and `wallet_shrincs_create.py`; and `checkshrincs_tests.cpp` and
+`pqsignet_tests.cpp` for the deployment. `wallet_shrincs_spend.py` (`two_leaf_wallet_of_its_own`)
+and `feature_shrincs_deployment.py` (the node in Phase B) also start a node with it off. No other
+test runs with it off. Any other functional test can be run so by hand with
 `--pqshrincsoff`, but a test that asserts the tree of three leaves then fails at that assertion
 and checks nothing after it.
