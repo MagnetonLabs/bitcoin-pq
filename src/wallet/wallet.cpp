@@ -475,6 +475,31 @@ void MaybeCrashInRestore(const ArgsManager& args)
     std::_Exit(EXIT_SUCCESS);
 }
 
+/** The reservation of a wallet name that LoadWallet() makes. A restore that loads holds it from
+ *  before its copy of the backup is made until its cleanup is done: no loadwallet of that name
+ *  opens the database meanwhile, so that a failed restore removes no database another call has
+ *  open. */
+class LoadingReservation
+{
+public:
+    explicit LoadingReservation(const std::string& name)
+    {
+        LOCK(g_loading_wallet_mutex);
+        std::tie(m_it, m_held) = g_loading_wallet_set.insert(name);
+    }
+    LoadingReservation(const LoadingReservation&) = delete;
+    LoadingReservation& operator=(const LoadingReservation&) = delete;
+    ~LoadingReservation()
+    {
+        if (m_held) WITH_LOCK(g_loading_wallet_mutex, g_loading_wallet_set.erase(m_it));
+    }
+    bool Held() const { return m_held; }
+
+private:
+    std::set<std::string>::iterator m_it;
+    bool m_held{false};
+};
+
 //! Where a SQLite file holds its application id, which IsSQLiteFile() compares with the network's.
 constexpr int64_t SQLITE_APPLICATION_ID_OFFSET{68};
 
@@ -588,6 +613,8 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
     fs::path marked_copy;
     // Whether a SHRINCS state file was beside the database before the load.
     bool state_file_was_there{true};
+    // Held until this function returns, after the cleanup (see LoadingReservation).
+    std::optional<LoadingReservation> reservation;
 
     try {
         if (!fs::exists(backup_file)) {
@@ -644,6 +671,13 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // it) gets no mark: its copy has the same bytes. Where pqshrincs cannot be active, the
         // backup is copied as in v32.1.
         if (ShrincsCanBeActive()) {
+            if (load_after_restore) {
+                reservation.emplace(wallet_name);
+                if (!reservation->Held()) {
+                    status = DatabaseStatus::FAILED_LOAD;
+                    throw std::runtime_error("Wallet already loading.");
+                }
+            }
             marked_copy = wallet_path / fs::u8path(strprintf("wallet.dat.restore-%s", GetRandHash().GetHex().substr(0, 16)));
             // Until the mark is in it, the copy is not a wallet database that any call recognizes.
             StagedBackup staged;
@@ -672,7 +706,8 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
             // The load may write a SHRINCS state file (a restored database with an instance id): a
             // failed load removes it if it was not there before, so that a retry is not refused.
             state_file_was_there = fs::exists(ShrincsState::FileFor(wallet_file));
-            wallet = LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
+            wallet = reservation ? LoadWalletInternal(context, wallet_name, load_on_start, options, status, error, warnings) :
+                                   LoadWallet(context, wallet_name, load_on_start, options, status, error, warnings);
         }
     } catch (const std::exception& e) {
         assert(!wallet);
