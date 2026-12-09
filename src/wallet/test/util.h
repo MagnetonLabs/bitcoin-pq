@@ -82,6 +82,8 @@ public:
     }
     void FailNextErase(std::string record_type) { m_fail_erase = {std::move(record_type)}; }
     void FailNextCommit() { m_fail_commit = true; }
+    //! The next prefix cursor cannot be made, as when the database cannot prepare its statement.
+    void FailNextCursor() { m_fail_cursor = true; }
 
     std::optional<SerializeData> GetRecordValue(const std::string& record_type)
     {
@@ -128,6 +130,12 @@ private:
             return SQLiteBatch::TxnCommit();
         }
 
+        std::unique_ptr<DatabaseCursor> GetNewPrefixCursor(std::span<const std::byte> prefix) override
+        {
+            if (std::exchange(m_owner.m_fail_cursor, false)) return nullptr;
+            return SQLiteBatch::GetNewPrefixCursor(prefix);
+        }
+
         bool WriteKey(DataStream&& key, DataStream&& value, bool overwrite = true) override
         {
             if (ShouldFail(m_owner.m_fail_write, key)) return false;
@@ -146,6 +154,7 @@ private:
     std::optional<Failure> m_fail_write;
     std::optional<Failure> m_fail_erase;
     bool m_fail_commit{false};
+    bool m_fail_cursor{false};
 };
 
 std::unique_ptr<WalletDatabase> CreateMockableWalletDatabase();

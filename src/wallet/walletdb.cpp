@@ -344,6 +344,13 @@ util::Result<std::optional<std::string>> WalletBatch::ReadShrincsStatelessOnly()
     return ReadShrincsRecord<std::string>(*m_batch, DBKeys::SHRINCS_STATELESS_ONLY);
 }
 
+bool WalletBatch::MarkShrincsStatelessOnly(const std::string& reason)
+{
+    const auto mark{ReadShrincsStatelessOnly()};
+    if (mark && *mark) return true;
+    return WriteShrincsStatelessOnly(reason);
+}
+
 util::Result<std::optional<uint64_t>> WalletBatch::ReadShrincsGeneration()
 {
     return ReadShrincsRecord<uint64_t>(*m_batch, DBKeys::SHRINCS_GENERATION);

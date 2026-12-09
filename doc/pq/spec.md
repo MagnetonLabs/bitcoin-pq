@@ -1751,7 +1751,11 @@ state file beside `wallet.dat`.
   | `bitcoin-wallet createfromdump` | the wallet was made from a dump file |
 
   The record stays when the state file is deleted or put back from before. A wallet that loads
-  with a stateless-only state file and no record writes the record.
+  with a stateless-only state file and no record writes the record. An event succeeds only if it
+  read a mark that is there (which it keeps) or wrote its own: a read of the record that fails
+  is not taken for a mark, and the event then writes REASON, also over a record that cannot be
+  read; if that write fails, the event fails
+  (`shrincsstate_tests_wallet/failed_read_is_not_a_mark`).
 
   **The events are recorded only where `pqshrincs` can be active:** where the chain parameters of
   the node's network do not make `pqshrincs` never active (`ShrincsCanBeActive()` in
@@ -2035,7 +2039,9 @@ Every event that makes a wallet stateless-only:
    stateless-only record) is there but cannot be read or decoded ("the SHRINCS instance id in the
    wallet database cannot be read", "the SHRINCS state generation in the wallet database cannot be
    read", "the SHRINCS stateless-only record in the wallet database cannot be read"). The wallet
-   still loads, so that its coins can be spent statelessly, and leaves that record as it is. A
+   still loads, so that its coins can be spent statelessly, and leaves that record as it is (an
+   event of the table under Wallet: SHRINCS keys later replaces a stateless-only record that
+   cannot be read with its own mark). A
    wallet with no SHRINCS keys and no state file whose records cannot be read (also when the
    database cannot open a cursor) gets no state, no file and no record, on every network; nothing
    it holds signs through a SHRINCS leaf, and an opt-in to stateful signing is refused while any

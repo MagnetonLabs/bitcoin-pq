@@ -1457,6 +1457,49 @@ BOOST_AUTO_TEST_CASE(first_mark_is_kept)
     CheckMarked(wallet, "first");
 }
 
+BOOST_AUTO_TEST_CASE(failed_read_is_not_a_mark)
+{
+    // A read of the stateless-only record that fails once (the database cannot make a cursor) is
+    // neither a mark that is there nor one that was written: the mark is written, and if it
+    // cannot be, the call fails.
+    {
+        auto database{std::make_unique<FaultInjectingDatabase>()};
+        FaultInjectingDatabase& db{*database};
+        CWallet wallet(m_node.chain.get(), "", std::move(database));
+        LOCK(wallet.cs_wallet);
+        db.FailNextCursor();
+        BOOST_REQUIRE(wallet.MarkShrincsStatelessOnly("a descriptor with private keys was imported"));
+        BOOST_CHECK_EQUAL(WalletBatch{wallet.GetDatabase()}.ReadShrincsStatelessOnly().value().value_or(""), "a descriptor with private keys was imported");
+        CheckMarked(wallet, "a descriptor with private keys was imported");
+    }
+    {
+        auto database{std::make_unique<FaultInjectingDatabase>()};
+        FaultInjectingDatabase& db{*database};
+        CWallet wallet(m_node.chain.get(), "", std::move(database));
+        LOCK(wallet.cs_wallet);
+        db.FailNextCursor();
+        db.FailNextWrite(DBKeys::SHRINCS_STATELESS_ONLY);
+        BOOST_CHECK(!wallet.MarkShrincsStatelessOnly("a descriptor with private keys was imported"));
+        BOOST_CHECK(WalletBatch{wallet.GetDatabase()}.ReadShrincsStatelessOnly().value() == std::nullopt);
+    }
+    // The same rule for the copy of a backup that a restore marks.
+    {
+        FaultInjectingDatabase db;
+        WalletBatch batch{db};
+        db.FailNextCursor();
+        BOOST_REQUIRE(batch.MarkShrincsStatelessOnly("the wallet was restored from a backup"));
+        BOOST_CHECK_EQUAL(batch.ReadShrincsStatelessOnly().value().value_or(""), "the wallet was restored from a backup");
+        // A mark that is there is kept.
+        BOOST_REQUIRE(batch.MarkShrincsStatelessOnly("second"));
+        BOOST_CHECK_EQUAL(batch.ReadShrincsStatelessOnly().value().value_or(""), "the wallet was restored from a backup");
+        FaultInjectingDatabase fresh;
+        WalletBatch fresh_batch{fresh};
+        fresh.FailNextCursor();
+        fresh.FailNextWrite(DBKeys::SHRINCS_STATELESS_ONLY);
+        BOOST_CHECK(!fresh_batch.MarkShrincsStatelessOnly("the wallet was restored from a backup"));
+    }
+}
+
 namespace {
 //! A second copy of the wallet's keys, which signs with one-time key `index` whatever its state.
 struct SecondCopy final : public ShrincsStateKeeper {

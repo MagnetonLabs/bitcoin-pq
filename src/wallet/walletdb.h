@@ -279,6 +279,10 @@ public:
     //! Why the wallet may never sign SHRINCS keys statefully (CWallet::MarkShrincsStatelessOnly).
     bool WriteShrincsStatelessOnly(const std::string& reason);
     util::Result<std::optional<std::string>> ReadShrincsStatelessOnly();
+    /** Make sure that the stateless-only record is there: a mark that is read is kept, and
+     *  otherwise `reason` is written, also over a record that cannot be read (a read that fails is
+     *  not taken for a mark). True only if a mark was read or written. */
+    bool MarkShrincsStatelessOnly(const std::string& reason);
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
 
     bool WriteLockedUTXO(const COutPoint& output);

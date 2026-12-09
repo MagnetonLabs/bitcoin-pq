@@ -523,16 +523,13 @@ bool SetApplicationId(const fs::path& file, const std::array<unsigned char, 4>& 
 }
 
 //! Record in the wallet database `file`, not loaded and not visible as a wallet, that the wallet
-//! signs SHRINCS keys statelessly, for good. A mark already there, or a record that may be one,
-//! is kept.
+//! signs SHRINCS keys statelessly, for good. A mark already there is kept; true only if a mark
+//! was read or written.
 bool MarkRestoredCopy(const fs::path& file, const DatabaseOptions& options, const std::string& reason)
 {
     try {
         SQLiteDatabase database{file.parent_path(), file, options};
-        WalletBatch batch{database};
-        const auto mark{batch.ReadShrincsStatelessOnly()};
-        if (!mark || *mark) return true;
-        return batch.WriteShrincsStatelessOnly(reason);
+        return WalletBatch{database}.MarkShrincsStatelessOnly(reason);
     } catch (const std::runtime_error& e) {
         LogError("Cannot open the copy %s of the backup: %s", fs::PathToString(file), e.what());
         return false;
@@ -2603,7 +2600,7 @@ util::Result<void> CWallet::MarkShrincsStatelessOnly(const std::string& reason)
 {
     AssertLockHeld(cs_wallet);
     if (!ShrincsCanBeActive()) return {};
-    if (!ShrincsStatelessOnlyReason() && !WalletBatch(GetDatabase()).WriteShrincsStatelessOnly(reason)) {
+    if (!WalletBatch(GetDatabase()).MarkShrincsStatelessOnly(reason)) {
         return util::Error{Untranslated("Cannot record in the wallet database that the wallet signs SHRINCS keys statelessly")};
     }
     if (m_shrincs_state && !m_shrincs_state->SetStatelessOnly(reason)) return util::Error{Untranslated("Cannot write the SHRINCS state file")};
