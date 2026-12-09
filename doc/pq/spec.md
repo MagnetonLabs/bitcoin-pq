@@ -1758,9 +1758,9 @@ state file beside `wallet.dat`.
   The record stays when the state file is deleted or put back from before. A wallet that loads
   with a stateless-only state file and no record writes the record. An event succeeds only if it
   read a mark that is there (which it keeps) or wrote its own: a read of the record that fails
-  is not taken for a mark, and the event then writes REASON, also over a record that cannot be
-  read; if that write fails, the event fails
-  (`shrincsstate_tests_wallet/failed_read_is_not_a_mark`).
+  is not taken for a mark; the event reads it once more, keeps a mark (and its reason) that this
+  read finds, and otherwise writes REASON, also over a record that cannot be read; if that write
+  fails, the event fails (`shrincsstate_tests_wallet/failed_read_is_not_a_mark`).
 
   **The events are recorded only where `pqshrincs` can be active:** where the chain parameters of
   the node's network do not make `pqshrincs` never active (`ShrincsCanBeActive()` in
@@ -2221,7 +2221,10 @@ statelessly; the wallet's other keys stay stateful.
   a `wallet.dat` is there. A backup that changes while it is restored therefore never gives an
   unmarked wallet database (`shrincsstate_tests_wallet/restore_decides_on_the_bytes_it_copies`),
   and one that cannot be read is an error of the restore ("... cannot copy the backup"), with no
-  `wallet.dat` made (`wallet_shrincs_restore.py`). It writes no state file. A restore that loads
+  `wallet.dat` made (`wallet_shrincs_restore.py`). A backup that is not a regular file (a
+  directory, a FIFO, a device) is refused before anything is read from it or made, with the error
+  that v32.1 gives for it (`fs::copy_file`: "... Operation not supported ..."); a symbolic link to
+  a backup is restored (`wallet_shrincs_restore.py` `test_backup_that_is_not_a_file`). It writes no state file. A restore that loads
   holds the wallet's name as `loadwallet` does, from before it makes its directory or its copy
   until its cleanup is done, and `createwallet` holds it too while it makes the wallet (where
   `pqshrincs` cannot be active, `createwallet` is as in v32.1): a

@@ -6,6 +6,8 @@
 
 - A restore whose copy of the backup or whose mark fails returns RPC_WALLET_ERROR, every time.
 - A backup that cannot be read is an error of the restore: no wallet.dat is made.
+- A backup that is not a regular file (a directory, a FIFO, a device) is refused at once, as in
+  v32.1; a symbolic link to a backup is restored.
 - restorewallet racing loadwallet of the same name: afterwards the restored wallet is loaded, its
   database is on the disk and it loads again, or nothing was made.
 - restorewallet racing createwallet of the same name: afterwards the wallet of the one that
@@ -67,6 +69,7 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         node.unloadwallet("source")
         self.test_error_codes()
         self.test_unreadable_backup()
+        self.test_backup_that_is_not_a_file()
         self.test_restore_and_load_race()
         self.test_restore_and_create_race()
         self.test_late_load_failure()
@@ -104,6 +107,50 @@ class WalletShrincsRestoreTest(BitcoinTestFramework):
         node.restorewallet("unreadable", unreadable)
         assert_raises_rpc_error(RPC_WALLET_ERROR, refused(RESTORED), node.get_wallet_rpc("unreadable").createwalletdescriptor, "p2mr", shrincs_stateful=True)
         node.unloadwallet("unreadable")
+
+    def test_backup_that_is_not_a_file(self):
+        self.log.info("A backup that is not a regular file is refused before anything is read from it or made")
+        node = self.nodes[0]
+        tmpdir = self.options.tmpdir
+        directory = os.path.join(tmpdir, "backup_directory")
+        os.mkdir(directory)
+        cases = [("from_directory", directory)]
+        if os.name != "nt":
+            fifo = os.path.join(tmpdir, "backup.fifo")
+            os.mkfifo(fifo)
+            cases += [("from_fifo", fifo), ("from_device", os.devnull)]
+        for name, path in cases:
+            conn = node.create_new_rpc_connection()
+            result = {}
+
+            def restore():
+                try:
+                    result["ok"] = conn.restorewallet(name, path)
+                except JSONRPCException as e:
+                    result["error"] = e.error
+
+            thread = threading.Thread(target=restore)
+            thread.start()
+            thread.join(10)
+            blocked = thread.is_alive()
+            if blocked:
+                # A restore that opened the FIFO waits for a writer: give it one that writes nothing.
+                os.close(os.open(fifo, os.O_WRONLY))
+                thread.join()
+            assert_equal((name, blocked), (name, False))
+            assert_equal((name, result.get("error", {}).get("code")), (name, RPC_WALLET_ERROR))
+            message = result["error"]["message"]
+            assert message.startswith("Unexpected exception: filesystem error"), message
+            if os.name != "nt":
+                assert "Operation not supported" in message, message
+            assert not self.wallet_dir(name).exists()
+        if os.name != "nt":
+            self.log.info("A symbolic link to a backup is restored")
+            link = os.path.join(tmpdir, "link.bak")
+            os.symlink(self.backup, link)
+            node.restorewallet("from_link", link)
+            assert_equal(descriptors(node.get_wallet_rpc("from_link")), self.backup_descriptors)
+            node.unloadwallet("from_link")
 
     def test_restore_and_load_race(self):
         self.log.info(f"restorewallet and loadwallet of one name at once, {LOAD_RACES} times: the wallet is loaded with its database on the disk, or nothing is made")

@@ -346,8 +346,13 @@ util::Result<std::optional<std::string>> WalletBatch::ReadShrincsStatelessOnly()
 
 bool WalletBatch::MarkShrincsStatelessOnly(const std::string& reason)
 {
-    const auto mark{ReadShrincsStatelessOnly()};
-    if (mark && *mark) return true;
+    // A read that fails is tried once more, so that a read that fails once does not replace the
+    // reason of a mark that is there.
+    for (int attempt{0}; attempt < 2; ++attempt) {
+        const auto mark{ReadShrincsStatelessOnly()};
+        if (mark && *mark) return true;
+        if (mark) break;
+    }
     return WriteShrincsStatelessOnly(reason);
 }
 

@@ -1495,6 +1495,10 @@ BOOST_AUTO_TEST_CASE(failed_read_is_not_a_mark)
         // A mark that is there is kept.
         BOOST_REQUIRE(batch.MarkShrincsStatelessOnly("second"));
         BOOST_CHECK_EQUAL(batch.ReadShrincsStatelessOnly().value().value_or(""), "the wallet was restored from a backup");
+        // Also after a read of it that fails once: the record is read again.
+        db.FailNextCursor();
+        BOOST_REQUIRE(batch.MarkShrincsStatelessOnly("third"));
+        BOOST_CHECK_EQUAL(batch.ReadShrincsStatelessOnly().value().value_or(""), "the wallet was restored from a backup");
         FaultInjectingDatabase fresh;
         WalletBatch fresh_batch{fresh};
         fresh.FailNextCursor();

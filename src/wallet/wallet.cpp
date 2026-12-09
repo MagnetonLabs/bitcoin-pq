@@ -541,12 +541,26 @@ FILE* CreateNewFile(const fs::path& path)
     const int fd{_wopen(path.wstring().c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE)};
     if (fd < 0) return nullptr;
     FILE* file{_fdopen(fd, "wb")};
-    if (!file) _close(fd);
+    if (!file) {
+        // The file is this call's: remove it. The caller reads errno.
+        const int error{errno};
+        _close(fd);
+        std::error_code ec;
+        fs::remove(path, ec);
+        errno = error;
+    }
 #else
     const int fd{open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666)};
     if (fd < 0) return nullptr;
     FILE* file{fdopen(fd, "wb")};
-    if (!file) close(fd);
+    if (!file) {
+        // The file is this call's: remove it. The caller reads errno.
+        const int error{errno};
+        close(fd);
+        std::error_code ec;
+        fs::remove(path, ec);
+        errno = error;
+    }
 #endif
     return file;
 }
@@ -718,6 +732,15 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         // it) gets no mark: its copy has the same bytes. Where pqshrincs cannot be active, the
         // backup is copied as in v32.1.
         if (ShrincsCanBeActive()) {
+            // A backup that is not a regular file (a directory, a FIFO, a device) is refused as in
+            // v32.1, by fs::copy_file, which reads nothing from it and makes nothing. Only if the
+            // path became a regular file meanwhile does it copy, and that unmarked copy is removed.
+            if (!fs::is_regular_file(backup_file)) {
+                fs::copy_file(backup_file, wallet_file, fs::copy_options::none);
+                std::error_code ec;
+                fs::remove(wallet_file, ec);
+                throw std::runtime_error("cannot copy the backup");
+            }
             // The copy is this attempt's only once it has created it: a file already there under
             // the name drawn is not touched, and another name is drawn.
             FILE* out{nullptr};
